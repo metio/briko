@@ -157,7 +157,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;; => true, false or :briko.sshsig/unsupported
 ```
 
-- `briko.ssh-sign` signs bytes through `ssh-keygen -Y sign` and verifies them: in process through `briko.sshsig` where it can, through `ssh-keygen -Y verify` for the key types it cannot judge. A verdict is true, false, or nil when neither could judge. The signing namespace is always an explicit argument.
+- `briko.ssh-sign` signs bytes through `ssh-keygen -Y sign` and verifies them: in process through `briko.sshsig` where it can, through `ssh-keygen -Y verify` for the key types it cannot judge. A verdict is true, false, or nil when neither could judge. The signing namespace is always an explicit argument. `generate-key!` makes an Ed25519 (or ECDSA or RSA) key pair through `ssh-keygen` in an existing directory, refusing a name at which anything exists, a symbolic link included: ssh-keygen writes into a private directory inside it and each file is hard-linked to its name, so the private key is owner-only from the start and nothing planted meanwhile is replaced or written through. The comment is empty and the passphrase empty unless given; a passphrase reaches ssh-keygen on stdin, never on its command line. `with-temporary-key` hands a throwaway key pair to a function and removes it afterwards. Every function takes a `briko.process/Runner` as `:runner`.
 
 ```clojure
 (require '[briko.ssh-sign :as ssh-sign])
@@ -165,6 +165,10 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (def sig (ssh-sign/sign-bytes "/path/to/key" message-bytes "my-app-event"))
 (ssh-sign/verify-bytes "/path/to/allowed_signers" message-bytes sig "alice" "my-app-event")
 (ssh-sign/fingerprint (ssh-sign/pubkey "/path/to/key"))  ;; => "SHA256:..."
+(ssh-sign/generate-key! "/path/to/dir" {:comment "my-app"})
+;; => {:key-file "/path/to/dir/id_ed25519" :pubkey-file "/path/to/dir/id_ed25519.pub"
+;;     :pubkey "ssh-ed25519 AAAA... my-app"}
+(ssh-sign/with-temporary-key (fn [{:keys [key-file]}] (ssh-sign/sign-bytes key-file message-bytes "my-app-batch")))
 ```
 
 - `briko.mcp` handles the messages of a Model Context Protocol server, whatever carries them: the legacy `initialize` handshake and the modern revisions whose every request names its version and capabilities in `_meta`, the header check of modern Streamable HTTP requests, and request dispatch over handlers and a tool registry the caller supplies. A notification gets no response, and a failing handler answers with a JSON-RPC error instead of ending the session. Messages are read and written by `briko.json`: a message is exactly one JSON value within `:max-message-bytes` (16 MiB by default), without duplicate keys, nesting over 64 levels or number literals over 100 characters, and anything else answers -32700 with a message and `data.rule` naming the rule it broke, never the text. `write-response` writes an answer with hidden code points escaped, and answers -32603 for a result JSON cannot hold. `serve-stdio` answers over stdin and stdout and refuses a line over `:max-message-bytes` without holding it whole; the HTTP server stays with the caller.
