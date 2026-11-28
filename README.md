@@ -138,6 +138,21 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (terminal/color? :stderr {:terminal (fake/terminal {:env {"NO_COLOR" "1"} :tty {:stderr true}})})  ;; => false
 ```
 
+- `briko.git` runs git through `briko.process` so that it never waits for a human: stdin closed, `GIT_TERMINAL_PROMPT=0`, no askpass program (`GIT_ASKPASS` empty, `SSH_ASKPASS` removed, `SSH_ASKPASS_REQUIRE=never`), `GCM_INTERACTIVE=never`, `GIT_EDITOR=:`, `GIT_PAGER=cat`, `LC_ALL=C`, and ssh in batch mode unless the user set `GIT_SSH`, `GIT_SSH_COMMAND` or `core.sshCommand`. A call has no deadline and keeps 64 MiB of stdout and the last 64 KiB of stderr unless the caller says otherwise. `git` returns the result map of `briko.process/run`; `git!` returns stdout untrimmed, or throws `:briko.git/failed` (data `:exit`, `:subcommand` and a bounded, printable `:err` excerpt) or `:briko.git/truncated` for stdout cut at its limit. The system and global git config stay in effect. Every call takes the `:runner` of `briko.process`, and the environment its decisions read is the `:env` option, so tests pass a map and a `briko.process.fake`. `operand` refuses a ref or URL that starts with `-`; a path goes after `--`. `parse-url` reads scp-style, `ssh://` and `https://` remotes into `{:scheme :user :host :port :path}` and refuses local paths and `file://` (unless `:allow-local? true`), unencrypted schemes, every `transport::address` and other remote-helper URL, and a password in the URL. `clone-url` writes a repository record's URL.
+
+```clojure
+(require '[briko.git :as git])
+
+(git/git! ["-C" "/src/briko" "rev-parse" "HEAD"])
+;; => "f0f4eeec59a8468bf5caf8cbfd130fd51c79ac28\n"
+(git/git! ["-C" "/src/briko" "add" "--" "-odd-name"])
+(git/git! ["ls-remote" "--refs" (git/operand url)])
+(git/parse-url "git@github.com:metio/briko.git")
+;; => {:scheme "ssh" :user "git" :host "github.com" :port nil :path "metio/briko"}
+(git/clone-url {:host "github.com" :path "metio/briko"})
+;; => "github.com:metio/briko"
+```
+
 - `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output.
 
 ```clojure
