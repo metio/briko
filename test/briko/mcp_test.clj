@@ -32,21 +32,19 @@
 (def ^:private server
   (mcp/server
    {:server-info {:name "demo" :version "1"}
-    :capabilities {:tools {} :resources {} :extensions {skills-extension {}}}
+    :capabilities {:resources {} :extensions {skills-extension {}}}
     :instructions "Read skill://demo/SKILL.md first."
-    :discover {:ttlMs 300000 :cacheScope "public"}
-    :handlers (merge (mcp/tool-handlers tools)
-                     {"resources/templates/list" (fn [_ _] {:resourceTemplates []})
-                      "resources/read" (fn [params _]
-                                         (let [uri (get params "uri")]
-                                           (if (= "skill://demo/SKILL.md" uri)
-                                             {:contents [{:uri uri :text "# Demo"}]}
-                                             (mcp/rpc-error! mcp/invalid-params (str "no resource at " uri)))))})}))
+    :cache {:ttlMs 300000 :cacheScope "public"}
+    :features [(mcp/tools tools)]
+    :handlers {"resources/read" (fn [params _]
+                                  (let [uri (get params "uri")]
+                                    (if (= "skill://demo/SKILL.md" uri)
+                                      {:contents [{:uri uri :text "# Demo"}]}
+                                      (mcp/rpc-error! mcp/invalid-params (str "no resource at " uri)))))}}))
 
 (def ^:private bare-server
   (mcp/server {:server-info {:name "bare" :version "1"}
-               :capabilities {:tools {}}
-               :handlers (mcp/tool-handlers [])}))
+               :features [(mcp/tools [])]}))
 
 (def ^:private modern-meta
   {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
@@ -368,12 +366,28 @@
   (is (nil? (mcp/header-value nil))))
 
 (deftest a-server-map-is-checked
-  (doseq [bad [{} {:server-info {:name ""} :capabilities {} :handlers {}}
-               {:server-info {:name "x"} :handlers {}}
-               {:server-info {:name "x"} :capabilities {} :handlers {:tools/list identity}}
-               {:server-info {:name "x"} :capabilities {} :handlers {"a" "not a fn"}}]]
-    (is (thrown? clojure.lang.ExceptionInfo (mcp/server bad)) (pr-str bad)))
-  (is (map? (mcp/server {:server-info {:name "x"} :capabilities {} :handlers {}}))))
+  (doseq [bad [{} nil {:server-info {:name ""}}
+               {:server-info {:name "x"} :capabilities []}
+               {:server-info {:name "x"} :handlers {:tools/list identity}}
+               {:server-info {:name "x"} :handlers {"a" "not a fn"}}
+               {:server-info {:name "x"} :discover {:ttlMs 1}}
+               {:server-info {:name "x"} :instructions 7}
+               {:server-info {:name "x"} :features {:handlers {}}}
+               {:server-info {:name "x"} :features [{:handlers {} :other 1}]}
+               {:server-info {:name "x"} :features [{:handlers {"a" 1}}]}
+               {:server-info {:name "x"} :cache {:ttlMs -1 :cacheScope "public"}}
+               {:server-info {:name "x"} :cache {:ttlMs 1 :cacheScope "shared"}}
+               {:server-info {:name "x"} :cache {:ttlMs 1.5 :cacheScope "public"}}
+               {:server-info {:name "x"} :cache {:ttlMs 1}}
+               {:server-info {:name "x"} :features [(mcp/tools []) (mcp/tools [])]}
+               {:server-info {:name "x"} :handlers {"tools/list" (fn [_ _] {})} :features [(mcp/tools [])]}]]
+    (is (= ::mcp/invalid-arguments
+           (:type (ex-data (try (mcp/server bad) nil (catch clojure.lang.ExceptionInfo e e)))))
+        (pr-str bad)))
+  (testing "negative control: the smallest server is taken and caches nothing"
+    (let [s (mcp/server {:server-info {:name "x"}})]
+      (is (= {} (:capabilities s)))
+      (is (= mcp/default-cache (:cache s))))))
 
 (deftest rpc-errors-carry-code-data-and-status
   (let [e (try (mcp/rpc-error! -32602 "no" {:data {:a 1} :status 400}) (catch clojure.lang.ExceptionInfo e e))]

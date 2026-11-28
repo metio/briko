@@ -16,33 +16,44 @@
    HTTP request's `MCP-Protocol-Version` header names a modern revision;
    an `initialize` is always the handshake.
 
-   A server is a map:
+   A server is built by `server` from a map:
 
    - :server-info, `{:name … :version …}`, required.
-   - :capabilities, the capabilities map both eras announce, required.
    - :instructions, the server instructions, left out when nil.
-   - :discover, extra keys of the `server/discover` result, such as
-     `{:ttlMs 300000 :cacheScope \"public\"}`.
-   - :handlers, method name to `(fn [params request] result)`. `params`
-     is the message's params (string keys, as parsed); `request` is
-     `{:era :legacy|:modern :id … :method … :headers …}`, where
-     :headers is nil on stdio. `ping` is answered without a handler, and
-     `tool-handlers` builds `tools/list` and `tools/call` from a tool
-     registry.
+   - :cache, `{:ttlMs n :cacheScope \"public\"|\"private\"}`, the caching
+     hints every cacheable result carries (`cacheable-methods`, and
+     `server/discover`); `{:ttlMs 0 :cacheScope \"private\"}` unless
+     given, which tells a client to cache nothing.
+   - :features, a sequence of features. A feature is a map of
+     :capabilities, merged into what both eras announce, and :handlers,
+     method name to `(fn [params request] result)`. `tools` builds the
+     feature of a tool registry; briko.skill-catalog builds the one of a
+     skill catalog.
+   - :capabilities and :handlers, a feature of the server's own.
 
-   A handler refuses a request with `rpc-error!`, which answers with a
-   JSON-RPC error object instead of a result. Any other exception,
-   an Error included, answers -32603, so the session survives whatever
-   the client sends.
+   `params` is the message's params (string keys, as parsed); `request` is
+   `{:era :legacy|:modern :id … :method … :headers …}`, where :headers is
+   nil on stdio. Two features answering one method are refused when the
+   server is built. `ping` is answered without a handler, and so is
+   `resources/templates/list` (with no templates) when the capabilities
+   name :resources.
+
+   Every list (`list-methods`) answers in one page: no result carries a
+   `nextCursor`, so a request naming a cursor names one this server never
+   issued and answers -32602. A handler refuses a request with
+   `rpc-error!`, which answers with a JSON-RPC error object instead of a
+   result. Any other exception, an Error included, answers -32603, so the
+   session survives whatever the client sends.
 
    Notifications (messages without an `id`) never get a response and run
    no handler. Over HTTP the caller answers 202 for one that was
    accepted; a modern notification that fails the `_meta` or header
    checks carries the status of the refusal.
 
-   Messages are read and written by briko.json. A message is exactly one
-   JSON value of RFC 8259 no longer than :max-message-bytes in UTF-8
-   (16 MiB unless the caller sets it), nesting at most 64 levels, with no
+   Messages are read and written by briko.json. A message, as text or as
+   UTF-8 bytes, is exactly one JSON value of RFC 8259 in valid UTF-8, no
+   longer than :max-message-bytes in UTF-8 (16 MiB unless the caller sets
+   it), nesting at most 64 levels, with no
    key named twice and no number literal over 100 characters; anything
    else answers -32700 with a message and :data naming the rule it broke,
    never the text. Answers are written with every hidden code point
@@ -57,6 +68,7 @@
    caller, because com.sun.net.httpserver is not in babashka; it reads
    with `handle-line` and writes with `write-response`."
   (:require [briko.json :as json]
+            [clojure.math :as math]
             [clojure.string :as str])
   (:import (clojure.lang ExceptionInfo)
            (java.io Reader)
@@ -92,6 +104,32 @@
 (def unsupported-version
   "A modern request naming a revision the server does not speak."
   -32022)
+
+(def refusal-types
+  "Every :type of an ex-info this namespace throws or hands to a tool's
+   :refusal function. ::invalid-arguments refuses a call of this API
+   with arguments it cannot take; ::invalid-tool-arguments refuses a
+   `tools/call` whose arguments do not fit the tool's input schema, and
+   its data names the tool, the :parameter and the :reason
+   (::unknown-parameter, ::missing-parameter or ::wrong-type)."
+  #{::invalid-arguments ::invalid-tool-arguments})
+
+(def list-methods
+  "The methods that list something. Each answers in one page, and a
+   request naming a cursor answers -32602."
+  #{"tools/list" "prompts/list" "resources/list" "resources/templates/list" "skills/list"})
+
+(def cacheable-methods
+  "The methods whose result carries the server's :cache hints: those
+   revision 2026-07-28 requires them on, beside `server/discover`, and
+   the Skills extension's two reads."
+  #{"tools/list" "prompts/list" "resources/list" "resources/templates/list" "resources/read"
+    "skills/list" "skills/get"})
+
+(def default-cache
+  "The caching hints of a server that names none: stale at once, and
+   never shared between callers."
+  {:ttlMs 0 :cacheScope "private"})
 
 ;; Errors
 
@@ -142,10 +180,14 @@
     opts))
 
 (defn- read-message
-  "The JSON value `s` holds, or the briko.json refusal of it."
+  "The JSON value `s` holds, or the briko.json refusal of it. `s` is a
+   String or a byte array of UTF-8, which is refused unless it is valid
+   UTF-8."
   [s max-message-bytes]
   (try
-    (json/parse-string s {:max-bytes max-message-bytes})
+    (if (bytes? s)
+      (json/parse-bytes s {:max-bytes max-message-bytes})
+      (json/parse-string s {:max-bytes max-message-bytes}))
     (catch ExceptionInfo e
       (if (json/refusal? e) e (throw e)))))
 
@@ -217,6 +259,13 @@
 (def ^:private named-param
   {"tools/call" "name" "resources/read" "uri" "prompts/get" "name"})
 
+(defn- header-text?
+  "Whether a header value holds only what RFC 9110 lets a field value
+   carry: visible ASCII, space and horizontal tab. A value outside it is
+   one a client had to send in the Base64 sentinel form."
+  [v]
+  (or (nil? v) (some? (re-matches #"[\t\x20-\x7E]*" v))))
+
 (defn- check-headers!
   "The Streamable HTTP rule of the modern revisions: the version, method
    and name the body carries must stand in the headers, unchanged, so
@@ -224,6 +273,9 @@
    that runs."
   [headers method params version]
   (let [mismatch #(rpc-error! header-mismatch (str "header mismatch: " %) {:status 400})]
+    (doseq [h ["mcp-protocol-version" "mcp-method" "mcp-name"]]
+      (when-not (header-text? (one-header headers h))
+        (mismatch (str h " holds a character a header value may not carry"))))
     (when-not (= version (one-header headers "mcp-protocol-version"))
       (mismatch "MCP-Protocol-Version must equal the request's protocol version"))
     (when-not (= method (one-header headers "mcp-method"))
@@ -244,10 +296,18 @@
            (boolean (some #{(one-header headers "mcp-protocol-version")} modern-versions)))))
 
 (defn- answer
-  "The result of a method both eras answer, or ::unknown."
-  [{:keys [handlers]} method params request]
+  "The result of a method both eras answer, or ::unknown. A list refuses
+   a cursor before its handler runs, and a cacheable result gets the
+   server's caching hints where it names none of its own."
+  [{:keys [handlers cache]} method params request]
   (if-let [f (get handlers method)]
-    (f params request)
+    (do
+      (when (and (list-methods method) (some? (get params "cursor")))
+        (rpc-error! invalid-params "invalid cursor: this server answers every list in one page"))
+      (let [r (f params request)]
+        (if (and (cacheable-methods method) (map? r))
+          (merge cache r)
+          r)))
     (if (= "ping" method) {} ::unknown)))
 
 (defn- modern-result
@@ -272,7 +332,7 @@
   [server id method params request]
   (if (= "server/discover" method)
     (result-object id (modern-result server
-                                     (cond-> (merge (:discover server)
+                                     (cond-> (merge (:cache server)
                                                     {:supportedVersions modern-versions
                                                      :capabilities (:capabilities server)})
                                        (:instructions server) (assoc :instructions (:instructions server)))))
@@ -347,9 +407,10 @@
                       :status 200}))))))))
 
 (defn handle-line
-  "`{:response r :status s}` for one JSON-RPC message as text, as
-   handle-message answers it. Text that briko.json refuses (see the
-   namespace doc) answers -32700 with a null id. `opts`: :headers, as
+  "`{:response r :status s}` for one JSON-RPC message, as a String or as
+   a byte array of UTF-8, as handle-message answers it. A message that
+   briko.json refuses (see the namespace doc), bytes that are not valid
+   UTF-8 included, answers -32700 with a null id. `opts`: :headers, as
    handle-message takes them; :max-message-bytes."
   ([server line] (handle-line server line nil))
   ([server line opts]
@@ -362,42 +423,229 @@
 
 ;; Tools
 
-(defn tool-handlers
-  "The `tools/list` and `tools/call` handlers over `tools`, a sequence of
-   maps with :name, :description, :inputSchema and :call. :call is
-   `(fn [arguments request] {:text s :error? b})`: the tool's answer as
-   text, and whether it is a tool error, which the client sees as
-   `isError` in the result. tools/list lists every key but :call.
+(defn- field
+  "The value of a JSON Schema keyword `k` (a string) in schema map `m`,
+   whose keys may be keywords or strings; `absent` (nil unless given)
+   when `m` holds neither."
+  ([m k] (field m k nil))
+  ([m k absent]
+   (let [v (get m (keyword k) ::absent)]
+     (if (= ::absent v) (get m k absent) v))))
 
-   A call naming no known tool, or carrying arguments that are not an
+(def ^:private json-types
+  #{"string" "integer" "number" "boolean" "object" "array" "null"})
+
+(defn- json-type
+  "The JSON Schema type name of a parsed JSON value."
+  [v]
+  (cond
+    (nil? v) "null"
+    (string? v) "string"
+    (boolean? v) "boolean"
+    (integer? v) "integer"
+    (number? v) "number"
+    (map? v) "object"
+    (sequential? v) "array"
+    :else (.getName (class v))))
+
+(defn- type-names
+  "The type names a property schema's `type` keyword allows: one string
+   or a collection of them; nil when it names none."
+  [prop]
+  (let [t (field prop "type")]
+    (cond (nil? t) nil (string? t) [t] :else (vec t))))
+
+(defn- fits?
+  "Whether value v is of one of the JSON Schema types `types`. An
+   integer is a number, and a number with no fraction is an integer, as
+   JSON Schema reads them."
+  [types v]
+  (let [t (json-type v)]
+    (boolean (some #(or (= % t)
+                        (and (= "number" %) (= "integer" t))
+                        (and (= "integer" %) (= "number" t)
+                             (Double/isFinite (double v)) (== (double v) (math/rint (double v)))))
+                   types))))
+
+(defn- properties
+  "The property schemas of an input schema as property name (string) to
+   schema."
+  [schema]
+  (update-keys (or (field schema "properties") {}) name))
+
+(defn- check-tool!
+  "Refuses a tool definition `tools` cannot serve: a name outside the
+   characters and length the specification asks for, no :call function,
+   or an input schema that is no object schema, names an unknown type or
+   requires a parameter it does not describe."
+  [{tool-name :name :keys [call inputSchema]}]
+  (let [bad #(throw (ex-info (str "tool " (pr-str tool-name) ": " %) {:type ::invalid-arguments :tool tool-name}))]
+    (when-not (and (string? tool-name) (re-matches #"[A-Za-z0-9_.-]{1,128}" tool-name))
+      (bad "a tool name is 1 to 128 of A-Z a-z 0-9 _ . -"))
+    (when-not (fn? call) (bad "needs a :call function"))
+    (when-not (and (map? inputSchema) (= "object" (field inputSchema "type")))
+      (bad "needs an :inputSchema of type object"))
+    (let [props (field inputSchema "properties")
+          required (field inputSchema "required")]
+      (when-not (or (nil? props) (and (map? props) (every? map? (vals props))))
+        (bad "properties must map names to schemas"))
+      (doseq [[k prop] (properties inputSchema)
+              :let [types (type-names prop)]]
+        (when-not (and (every? string? types) (every? json-types types))
+          (bad (str "property " k " names an unknown type"))))
+      (when-not (or (nil? required) (and (sequential? required) (every? (set (keys (properties inputSchema))) required)))
+        (bad "required must list described properties")))))
+
+(defn- advertised
+  "A tool as tools/list lists it: every key but :call, with an input
+   schema that does not say whether it takes other properties saying it
+   takes none, as the argument check enforces."
+  [tool]
+  (-> (dissoc tool :call)
+      (update :inputSchema #(if (= ::absent (field % "additionalProperties" ::absent))
+                              (assoc % :additionalProperties false)
+                              %))))
+
+(defn- refuse-arguments!
+  [tool-name reason parameter message]
+  (throw (ex-info message {:type ::invalid-tool-arguments :reason reason :tool tool-name :parameter parameter})))
+
+(defn- check-arguments!
+  "Refuses `args` (string keys) for a tool whose input schema does not
+   take them: a parameter it does not describe, unless its
+   additionalProperties allows more; a required parameter that is
+   absent or null; or a value of another JSON type than its property
+   names. Checks in that order, each over the parameters in name order,
+   so the refusal is the same on every call. A null optional parameter
+   counts as absent."
+  [{tool-name :name schema :inputSchema} args]
+  (let [props (properties schema)
+        names (sort (keys props))
+        takes (if (seq names) (str "; it takes " (str/join ", " names)) "; it takes none")
+        extra (field schema "additionalProperties" ::absent)
+        open? (not (or (= ::absent extra) (false? extra)))]
+    (when-not open?
+      (doseq [k (sort (keys args)) :when (not (contains? props k))]
+        (refuse-arguments! tool-name ::unknown-parameter k (str tool-name " has no parameter " k takes))))
+    (doseq [k (field schema "required") :when (nil? (get args k))]
+      (refuse-arguments! tool-name ::missing-parameter k (str tool-name " needs the parameter " k takes)))
+    (doseq [k (sort (keys args))
+            :let [v (get args k)
+                  types (type-names (get props k))]
+            :when (and (some? v) (seq types) (not (fits? types v)))]
+      (refuse-arguments! tool-name ::wrong-type k
+                         (str tool-name " takes " k " as " (str/join " or " types) ", not " (json-type v))))))
+
+(defn tools
+  "The feature of a tool registry: the `tools` capability and the
+   `tools/list` and `tools/call` handlers over `defs`, a sequence of maps
+   with :name, :inputSchema and :call, and any other key of a tool
+   definition (:title, :description, :annotations, :outputSchema …),
+   which tools/list lists as given. A definition is refused with
+   ::invalid-arguments when its name is outside 1 to 128 of
+   `A-Za-z0-9_.-` or repeats another's, it has no :call, or its input
+   schema is no object schema, names an unknown type or requires an
+   undescribed parameter.
+
+   :call is `(fn [arguments request] {:text s :error? b})`: the tool's
+   answer as text, and whether it is a tool error, which the client sees
+   as `isError` in the result. It runs only once the arguments fit the
+   input schema (see `check-arguments!`); arguments that do not are a
+   tool error whose text is `(refusal e)` for the ::invalid-tool-arguments
+   ex-info e, its message unless `opts` names a :refusal function. A
+   call naming no known tool, or carrying arguments that are not an
    object, answers -32602; absent arguments are an empty object."
-  [tools]
-  (let [by-name (zipmap (map :name tools) tools)
-        listed (mapv #(dissoc % :call) tools)]
-    {"tools/list" (fn [_ _] {:tools listed})
-     "tools/call" (fn [params request]
-                    (let [tool-name (get params "name")
-                          args (get params "arguments" {})
-                          tool (when (string? tool-name) (get by-name tool-name))]
-                      (cond
-                        (not (string? tool-name)) (rpc-error! invalid-params "tools/call needs a tool name")
-                        (nil? tool) (rpc-error! invalid-params (str "unknown tool " tool-name))
-                        (not (map? args)) (rpc-error! invalid-params "tool arguments must be an object")
-                        :else (let [{:keys [text error?]} ((:call tool) args request)]
-                                {:content [{:type "text" :text (str text)}]
-                                 :isError (boolean error?)}))))}))
+  ([defs] (tools defs nil))
+  ([defs {:keys [refusal] :or {refusal ex-message}}]
+   (when-not (sequential? defs)
+     (throw (ex-info "tools takes a sequence of tool definitions" {:type ::invalid-arguments})))
+   (when-not (fn? refusal)
+     (throw (ex-info ":refusal must be a function" {:type ::invalid-arguments})))
+   (run! check-tool! defs)
+   (when-let [dupe (some (fn [[n c]] (when (< 1 c) n)) (frequencies (map :name defs)))]
+     (throw (ex-info (str "two tools are named " dupe) {:type ::invalid-arguments :tool dupe})))
+   (let [by-name (zipmap (map :name defs) defs)
+         listed (mapv advertised defs)
+         text-result (fn [text error?] {:content [{:type "text" :text (str text)}] :isError (boolean error?)})]
+     {:capabilities {:tools {}}
+      :handlers
+      {"tools/list" (fn [_ _] {:tools listed})
+       "tools/call" (fn [params request]
+                      (let [tool-name (get params "name")
+                            args (get params "arguments" {})
+                            tool (when (string? tool-name) (get by-name tool-name))]
+                        (cond
+                          (not (string? tool-name)) (rpc-error! invalid-params "tools/call needs a tool name")
+                          (nil? tool) (rpc-error! invalid-params (str "unknown tool " tool-name))
+                          (not (map? args)) (rpc-error! invalid-params "tool arguments must be an object")
+                          :else (if-let [e (try (check-arguments! tool args) nil
+                                                (catch ExceptionInfo e e))]
+                                  (text-result (refusal e) true)
+                                  (let [{:keys [text error?]} ((:call tool) args request)]
+                                    (text-result text error?))))))}})))
+
+;; Servers
+
+(defn- invalid! [message] (throw (ex-info message {:type ::invalid-arguments})))
+
+(defn- merge-capabilities
+  "Capability maps merged key by key, maps within maps merged too, so
+   two features may each add an extension."
+  [a b]
+  (merge-with (fn [x y] (if (and (map? x) (map? y)) (merge-capabilities x y) y)) a b))
+
+(defn- check-feature!
+  [{:keys [capabilities handlers] :as feature}]
+  (when-not (and (map? feature) (every? #{:capabilities :handlers} (keys feature)))
+    (invalid! "a feature is a map of :capabilities and :handlers"))
+  (when-not (or (nil? capabilities) (map? capabilities))
+    (invalid! "a feature's :capabilities must be a map"))
+  (when-not (or (nil? handlers)
+                (and (map? handlers) (every? string? (keys handlers)) (every? fn? (vals handlers))))
+    (invalid! "a feature's :handlers map method names to functions")))
+
+(defn- check-cache!
+  [cache]
+  (when-not (or (nil? cache)
+                (and (map? cache) (= #{:ttlMs :cacheScope} (set (keys cache)))
+                     (int? (:ttlMs cache)) (not (neg? (long (:ttlMs cache))))
+                     (#{"public" "private"} (:cacheScope cache))))
+    (invalid! ":cache is {:ttlMs n :cacheScope s}, n an int of at least 0 and s \"public\" or \"private\"")))
 
 (defn server
-  "A server map from `opts` (see the namespace doc), checking the
-   required keys."
-  [{:keys [server-info capabilities handlers] :as opts}]
+  "A server from `opts` (see the namespace doc): the capabilities of
+   every feature merged, the handlers of every feature joined, and the
+   caching hints. Refused with ::invalid-arguments: a key outside the
+   documented ones, :server-info without a :name, instructions that are
+   no string, an invalid :cache or feature, and two features answering
+   one method."
+  [{:keys [server-info instructions cache capabilities handlers features] :as opts}]
+  (when-not (map? opts) (invalid! "a server is built from a map"))
+  (when-let [unknown (seq (remove #{:server-info :instructions :cache :capabilities :handlers :features} (keys opts)))]
+    (invalid! (str "a server takes no " (str/join ", " (map pr-str unknown)))))
   (when-not (and (map? server-info) (string? (:name server-info)) (not (str/blank? (:name server-info))))
-    (throw (ex-info "a server needs :server-info with a :name" {:type ::invalid-arguments})))
-  (when-not (map? capabilities)
-    (throw (ex-info "a server needs a :capabilities map" {:type ::invalid-arguments})))
-  (when-not (and (map? handlers) (every? string? (keys handlers)) (every? fn? (vals handlers)))
-    (throw (ex-info "a server needs :handlers, method names to functions" {:type ::invalid-arguments})))
-  opts)
+    (invalid! "a server needs :server-info with a :name"))
+  (when-not (or (nil? instructions) (string? instructions))
+    (invalid! ":instructions must be a string"))
+  (when-not (or (nil? features) (sequential? features))
+    (invalid! ":features must be a sequence of features"))
+  (check-cache! cache)
+  (let [all (cons {:capabilities capabilities :handlers handlers} features)
+        _ (run! check-feature! all)
+        joined (reduce (fn [acc {:keys [handlers]}]
+                         (when-let [twice (seq (filter #(contains? acc %) (keys handlers)))]
+                           (invalid! (str "two features answer " (str/join ", " (sort twice)))))
+                         (merge acc handlers))
+                       {} all)
+        caps (reduce merge-capabilities {} (keep :capabilities all))
+        resources? (or (contains? caps :resources) (contains? caps "resources"))]
+    (cond-> {:server-info server-info
+             :cache (or cache default-cache)
+             :capabilities caps
+             :handlers (cond-> joined
+                         (and resources? (not (contains? joined "resources/templates/list")))
+                         (assoc "resources/templates/list" (fn [_ _] {:resourceTemplates []})))}
+      instructions (assoc :instructions instructions))))
 
 (defn- line-reader
   "A function returning the next line of `r` on each call: the line
