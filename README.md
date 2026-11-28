@@ -167,17 +167,19 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (ssh-sign/fingerprint (ssh-sign/pubkey "/path/to/key"))  ;; => "SHA256:..."
 ```
 
-- `briko.mcp` handles the messages of a Model Context Protocol server, whatever carries them: the legacy `initialize` handshake and the modern revisions whose every request names its version and capabilities in `_meta`, the header check of modern Streamable HTTP requests, and request dispatch over handlers and a tool registry the caller supplies. A notification gets no response, and a failing handler answers with a JSON-RPC error instead of ending the session. Messages are read and written by `briko.json`: a message is exactly one JSON value within `:max-message-bytes` (16 MiB by default), without duplicate keys, nesting over 64 levels or number literals over 100 characters, and anything else answers -32700 with a message and `data.rule` naming the rule it broke, never the text. `write-response` writes an answer with hidden code points escaped, and answers -32603 for a result JSON cannot hold. `serve-stdio` answers over stdin and stdout and refuses a line over `:max-message-bytes` without holding it whole; the HTTP server stays with the caller.
+- `briko.mcp` handles the messages of a Model Context Protocol server, whatever carries them: the legacy `initialize` handshake and the modern revisions whose every request names its version and capabilities in `_meta`, the header check of modern Streamable HTTP requests, and request dispatch. A server is composed from features, each a map of capabilities and method handlers: `tools` builds the feature of a tool registry, and checks every call against the tool's input schema (unknown, missing and mistyped parameters are a tool error the model can correct) before the tool runs; `briko.skill-catalog` builds the one of a skill catalog. Every list answers in one page and refuses a cursor with -32602, and every cacheable result carries the server's `:cache` hints (`ttlMs`, `cacheScope`). A notification gets no response, and a failing handler answers with a JSON-RPC error instead of ending the session. Messages are read and written by `briko.json`: a message, as text or as bytes, is exactly one JSON value of valid UTF-8 within `:max-message-bytes` (16 MiB by default), without duplicate keys, nesting over 64 levels or number literals over 100 characters, and anything else answers -32700 with a message and `data.rule` naming the rule it broke, never the text. `write-response` writes an answer with hidden code points escaped, and answers -32603 for a result JSON cannot hold. `serve-stdio` answers over stdin and stdout and refuses a line over `:max-message-bytes` without holding it whole; the HTTP server stays with the caller.
 
 ```clojure
 (require '[briko.mcp :as mcp])
 
 (def server
   (mcp/server {:server-info {:name "demo" :version "1"}
-               :capabilities {:tools {}}
-               :handlers (mcp/tool-handlers
-                          [{:name "echo" :description "Echoes text." :inputSchema {:type "object"}
-                            :call (fn [args _request] {:text (get args "text")})}])}))
+               :cache {:ttlMs 300000 :cacheScope "public"}
+               :features [(mcp/tools
+                           [{:name "echo" :description "Echoes text."
+                             :annotations {:readOnlyHint true}
+                             :inputSchema {:type "object" :properties {:text {:type "string"}} :required ["text"]}
+                             :call (fn [args _request] {:text (get args "text")})}])]}))
 
 (let [{:keys [response status]} (mcp/handle-line server line {:headers lower-cased-headers
                                                                :max-message-bytes 1048576})]
