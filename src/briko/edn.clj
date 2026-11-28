@@ -25,16 +25,27 @@
      - the text holds exactly one form unless :one-form? is false, and
        every form satisfies :expect when it is given.
 
+   `write-string` is the other direction: EDN text that read-string reads
+   back to an equal value, printed the same whatever print vars the
+   calling thread binds, with every hidden code point (briko.json/hidden?)
+   escaped, and refusing anything EDN cannot carry.
+
    Every refusal is an ex-info whose data carries a stable :type, one of
    the keywords in `refusal-types`, so a caller can branch on it without
    parsing the message."
   (:refer-clojure :exclude [read-string])
   (:require [babashka.fs :as fs]
+            [briko.json :as json]
             [clojure.edn :as edn]
-            [clojure.java.io :as io])
+            [clojure.instant :as instant]
+            [clojure.java.io :as io]
+            [clojure.string :as str])
   (:import (java.io IOException InputStream PushbackReader StringReader)
+           (java.math BigDecimal BigInteger)
            (java.nio ByteBuffer CharBuffer)
-           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)))
+           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
+           (java.text SimpleDateFormat)
+           (java.util Date Locale TimeZone UUID)))
 
 (set! *warn-on-reflection* true)
 
@@ -60,7 +71,8 @@
   "Every :type a refusal carries."
   #{::invalid-options ::invalid-input ::too-large ::invalid-utf8 ::too-deep
     ::number-too-long ::tag-refused ::tag-failed ::malformed ::no-form
-    ::trailing-form ::unexpected ::not-a-file ::unreadable})
+    ::trailing-form ::unexpected ::not-a-file ::unreadable
+    ::not-edn ::unreadable-name})
 
 (defn- refuse!
   ([type message] (refuse! type message {} nil))
@@ -460,3 +472,190 @@
          (if (refusal? e)
            (throw (ex-info (str file ": " (ex-message e)) (assoc (ex-data e) :file file) e))
            (throw e)))))))
+
+;; The write
+
+(def ^:private named-chars
+  "The characters Clojure prints by name, which EDN reads back."
+  {\newline "\\newline" \space "\\space" \tab "\\tab"
+   \backspace "\\backspace" \formfeed "\\formfeed" \return "\\return"})
+
+(def ^:private string-escapes
+  "The escapes Clojure's printer writes inside a string literal."
+  {\" "\\\"" \\ "\\\\" \newline "\\n" \tab "\\t"
+   \return "\\r" \formfeed "\\f" \backspace "\\b"})
+
+(defn- not-edn!
+  [x]
+  (refuse! ::not-edn (str "EDN cannot represent " (describe x)) {:class (.getName (class x))}))
+
+(defn- frame!
+  "Refuses a collection or tagged value that would sit deeper than the
+   reader's default :max-depth, given the frames around it."
+  [^long depth]
+  (let [max-depth (long (:max-depth defaults))]
+    (when (>= depth max-depth)
+      (refuse! ::too-deep (format "the value nests deeper than %d levels" max-depth) {:limit max-depth}))))
+
+(defn- string-literal
+  "s as an EDN string literal: Clojure's escapes, then every remaining
+   hidden code point as \\uXXXX, which the string reads back as the same
+   character. Tab, newline and return never remain, so briko.json's
+   escaper, which leaves those three alone, covers the rest."
+  ^String [^String s]
+  (str "\"" (json/escape-hidden (str/escape s string-escapes)) "\""))
+
+(defn- char-literal
+  "c as an EDN character literal: by name where Clojure has one, as
+   \\uXXXX when hidden, and refused when it is half of a surrogate pair,
+   which the reader refuses as a character literal."
+  ^String [c]
+  (let [c (char c)]
+    (or (named-chars c)
+        (cond
+          (Character/isSurrogate c) (refuse! ::not-edn "EDN cannot represent a lone surrogate character"
+                                             {:class "java.lang.Character"})
+          (json/hidden? (int c)) (format "\\u%04X" (int c))
+          :else (str "\\" c)))))
+
+(defn- token-shaped?
+  "Whether text reads as one token: no whitespace, comma or character on
+   which the reader ends a token, and no # in front, which would start a
+   dispatch the reader recurses through."
+  [^String text]
+  (and (pos? (.length text))
+       (not= \# (.charAt text 0))
+       (not-any? terminating? text)))
+
+(defn- reads-back?
+  "Whether text holds exactly one form and it equals v."
+  [^String text v]
+  (let [eof (Object.)
+        in (PushbackReader. (StringReader. text))
+        opts {:eof eof :readers {} :default (fn [_ _] eof)}]
+    (try
+      (let [x (edn/read opts in)]
+        (and (= v x) (identical? eof (edn/read opts in))))
+      (catch Exception _ false))))
+
+(defn- name-text
+  "The text of the keyword or symbol x, refusing one the reader would not
+   read back as x, or that holds a hidden code point, for which EDN has
+   no escape. known is a volatile set of names already checked in this
+   write."
+  ^String [x known]
+  (let [text (str x)]
+    (when-not (contains? @known x)
+      (when-not (and (= text (json/escape-hidden text))
+                     (token-shaped? text)
+                     (reads-back? text x))
+        (refuse! ::unreadable-name
+                 (str "a " (if (keyword? x) "keyword" "symbol") " does not print as EDN that reads back as itself")
+                 {:kind (if (keyword? x) :keyword :symbol)}))
+      (vswap! known conj x))
+    text))
+
+(defn- double-text
+  ^String [^double d ^long depth]
+  (cond
+    (Double/isNaN d) (do (frame! depth) "##NaN")
+    (= Double/POSITIVE_INFINITY d) (do (frame! depth) "##Inf")
+    (= Double/NEGATIVE_INFINITY d) (do (frame! depth) "##-Inf")
+    :else (Double/toString d)))
+
+(defn- number-text
+  "The EDN text of the number x as Clojure prints it. Refuses ratios and
+   floats, which EDN cannot carry exactly, and a literal longer than the
+   reader's default :max-number-chars."
+  ^String [x ^long depth]
+  (let [text (cond
+               (or (instance? Long x) (instance? Integer x) (instance? Short x) (instance? Byte x)
+                   (instance? BigInteger x)) (str x)
+               (instance? clojure.lang.BigInt x) (str x "N")
+               (instance? Double x) (double-text x depth)
+               (instance? BigDecimal x) (str x "M")
+               :else (not-edn! x))
+        limit (long (:max-number-chars defaults))]
+    (when (> (.length ^String text) limit)
+      (refuse! ::number-too-long (format "a number literal is longer than %d characters" limit) {:limit limit}))
+    text))
+
+(defn- instant-text
+  "d as an #inst literal in the form Clojure prints, refused unless
+   clojure.instant reads it back to the same moment (a year outside 1 to
+   9999 does not)."
+  ^String [^Date d ^long depth]
+  (frame! depth)
+  (let [text (.format (doto (SimpleDateFormat. "yyyy-MM-dd'T'HH:mm:ss.SSS-00:00" Locale/US)
+                        (.setTimeZone (TimeZone/getTimeZone "GMT")))
+                      d)
+        back (try (instant/read-instant-date text) (catch Exception _ nil))]
+    (when-not (and back (= (.getTime d) (.getTime ^Date back)))
+      (refuse! ::not-edn "an #inst cannot represent this date" {:class "java.util.Date"}))
+    (str "#inst \"" text "\"")))
+
+(defn- separated!
+  "Calls (f x) for every x of xs, appending sep to sb between two calls."
+  [^StringBuilder sb ^String sep xs f]
+  (when-let [s (seq xs)]
+    (f (first s))
+    (doseq [x (rest s)]
+      (.append sb sep)
+      (f x))))
+
+(defn- emit!
+  "Appends the EDN text of x, which sits inside depth frames, to sb."
+  [^StringBuilder sb x ^long depth known]
+  (let [inner (inc depth)
+        item! (fn [item] (emit! sb item inner known))
+        items! (fn [^String open xs ^String close]
+                 (frame! depth)
+                 (.append sb open)
+                 (separated! sb " " xs item!)
+                 (.append sb close))]
+    (cond
+      (nil? x) (.append sb "nil")
+      (boolean? x) (.append sb (if x "true" "false"))
+      (string? x) (.append sb (string-literal x))
+      (or (keyword? x) (symbol? x)) (.append sb (name-text x known))
+      (char? x) (.append sb (char-literal x))
+      (number? x) (.append sb (number-text x depth))
+      (instance? UUID x) (do (frame! depth) (.append sb (str "#uuid \"" x "\"")))
+      (= Date (class x)) (.append sb (instant-text x depth))
+      (record? x) (not-edn! x)
+      (map? x) (do (frame! depth)
+                   (.append sb "{")
+                   (separated! sb ", " x (fn [[k v]] (item! k) (.append sb " ") (item! v)))
+                   (.append sb "}"))
+      (vector? x) (items! "[" x "]")
+      (set? x) (items! "#{" x "}")
+      (seq? x) (items! "(" x ")")
+      :else (not-edn! x))))
+
+(defn write-string
+  "x as EDN text that `read-string` reads back to an equal value, given
+   readers for #inst and #uuid when x holds a date or a UUID.
+
+   The text is the same whatever print vars the calling thread binds, and
+   equals what pr-str prints with *print-namespace-maps* false when x holds
+   no hidden code point: namespaced maps print in full, never as #:ns{}.
+   Every hidden code point (briko.json/hidden?) in a string or character
+   is written as \\uXXXX.
+
+   Accepts nil, booleans, strings, characters, keywords, symbols, longs
+   and the smaller integers, BigInt, BigInteger, doubles, BigDecimal,
+   java.util.Date, UUID, and maps, vectors, sets, lists and sequences of
+   those; metadata is left out. A lazy sequence is realised in full, so an
+   infinite one never returns. Refuses with ::not-edn a record, a ratio,
+   a float, a lone surrogate character, a date outside the years 1 to
+   9999 and every other object; with ::unreadable-name a keyword or
+   symbol that would not read back as itself, such as (keyword \"a b\"),
+   or that holds a hidden code point; with ::too-deep a value nesting
+   deeper than the reader's default :max-depth; and with
+   ::number-too-long a number longer than its default :max-number-chars.
+   The text is not held to :max-bytes; a caller reading it back names the
+   limit that fits."
+  ^String [x]
+  (let [sb (StringBuilder.)]
+    (emit! sb x 0 (volatile! #{}))
+    (str sb)))
