@@ -90,8 +90,9 @@
 ;; kajero test/kajero/mcp_test.clj (origin/main 4cf5f6a and 866cde7).
 
 (deftest initialize-answers-in-the-clients-revision-else-the-newest
-  (doseq [[asked answered] [["2025-06-18" "2025-06-18"] ["2025-03-26" "2025-03-26"] ["2024-11-05" "2024-11-05"]
-                            ["1999-01-01" "2025-06-18"] ["2026-07-28" "2025-06-18"] [nil "2025-06-18"]]]
+  (doseq [[asked answered] [["2025-11-25" "2025-11-25"] ["2025-06-18" "2025-06-18"] ["2025-03-26" "2025-03-26"]
+                            ["2024-11-05" "2024-11-05"]
+                            ["1999-01-01" "2025-11-25"] ["2026-07-28" "2025-11-25"] [nil "2025-11-25"]]]
     (is (= answered (get-in (rpc "initialize" (when asked {"protocolVersion" asked})) ["result" "protocolVersion"]))
         (pr-str asked)))
   (let [r (get (rpc "initialize" {"protocolVersion" "2025-06-18"}) "result")]
@@ -253,14 +254,15 @@
       "a legacy request over HTTP answers 200")
   (is (= -32601 (get-in (modern "nope/nothing" {}) ["error" "code"])))
   (is (= 404 (:status (http "prompts/list" {} (mirrored "prompts/list" {})))))
-  (testing "negative control: ping is answered without a handler"
-    (is (= {} (get (rpc "ping" nil) "result")))
-    (is (= "complete" (get-in (modern "ping" {}) ["result" "resultType"])))))
+  (testing "negative control: ping is answered without a handler in the legacy era"
+    (is (= {} (get (rpc "ping" nil) "result"))))
+  (testing "revision 2026-07-28 removed ping"
+    (is (= -32601 (get-in (modern "ping" {}) ["error" "code"])))))
 
 (deftest server-discover-names-versions-capabilities-and-instructions
   (let [r (get (modern "server/discover" {}) "result")]
     (is (= "complete" (get r "resultType")))
-    (is (= ["2026-07-28"] (get r "supportedVersions")))
+    (is (= ["2026-07-28" "2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05"] (get r "supportedVersions")))
     (is (= 300000 (get r "ttlMs")))
     (is (= "public" (get r "cacheScope")))
     (is (= {} (get-in r ["capabilities" "extensions" skills-extension])))
@@ -276,7 +278,7 @@
   (let [e (get (rpc "tools/list" {"_meta" (assoc modern-meta "io.modelcontextprotocol/protocolVersion" "1900-01-01")}) "error")]
     (is (= -32022 (get e "code")))
     (is (= "Unsupported protocol version" (get e "message")))
-    (is (= {"supported" ["2026-07-28"] "requested" "1900-01-01"} (get e "data"))))
+    (is (= {"supported" ["2026-07-28" "2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05"] "requested" "1900-01-01"} (get e "data"))))
   (is (= -32602 (get-in (rpc "tools/list" {"_meta" (dissoc modern-meta "io.modelcontextprotocol/clientCapabilities")})
                         ["error" "code"])))
   (is (= -32602 (get-in (rpc "tools/list" {"_meta" (assoc modern-meta "io.modelcontextprotocol/protocolVersion" 7)})
