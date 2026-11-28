@@ -131,6 +131,8 @@
     ::unreadable ::not-encodable})
 
 (defn- refuse!
+  "Throws an ex-info with message whose data is data with :type type, and
+   cause as its cause when given."
   ([type message] (refuse! type message {} nil))
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
@@ -161,17 +163,26 @@
           (require (symbol (namespace sym)) :reload))
         v))))
 
-(defn- cheshire-fn [sym] (loaded-var sym))
+(defn- cheshire-fn
+  "The loaded var of cheshire's function sym, to call as a function."
+  [sym]
+  (loaded-var sym))
 
-(defn- factory-var ^clojure.lang.Var [] (loaded-var 'cheshire.factory/*json-factory*))
+(defn- factory-var
+  "The loaded var cheshire.factory/*json-factory*, to bind around a read."
+  ^clojure.lang.Var []
+  (loaded-var 'cheshire.factory/*json-factory*))
 
 ;; Options
 
 (defn- pos-int-below?
+  "Whether x is a positive int below limit."
   [limit x]
   (and (int? x) (pos? (long x)) (< (long x) (long limit))))
 
 (defn- keys-option?
+  "Whether k is a valid :keys option: :string, :keyword, a set of strings
+   or a function."
   [k]
   (or (contains? #{:string :keyword} k)
       (and (set? k) (every? string? k))
@@ -195,6 +206,9 @@
    :escape-hidden? [boolean? "a boolean"]})
 
 (defn- options
+  "opts merged over known, the defaults of the call, refused with
+   ::invalid-options when opts is not a map, names an option known lacks,
+   or gives a value its check in `option-checks` rejects."
   [opts known]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-options "the options must be a map" {:options opts}))
@@ -216,6 +230,7 @@
   (some? (System/getProperty "babashka.version")))
 
 (defn- too-large!
+  "Refuses with ::too-large, naming the limit max-bytes."
   [max-bytes]
   (refuse! ::too-large (format "the input is larger than %d bytes" max-bytes) {:limit max-bytes}))
 
@@ -320,6 +335,7 @@
         (judge-number! n max-number-chars)))))
 
 (defn- digit?
+  "Whether the character code c is an ASCII digit."
   [^long c]
   (<= 48 c 57))
 
@@ -365,6 +381,10 @@
             (recur (inc i))))))))
 
 (defn- screen-pattern
+  "A pattern that walks JSON text holding no surrogate standing alone and
+   no number literal longer than max-number-chars (at most 200) or with an
+   exponent of three digits, so a text it walks to its end needs no
+   number scan."
   [^long max-number-chars]
   (re-pattern
    (str "(?:"
@@ -404,6 +424,8 @@
     {}))
 
 (defn- at
+  "The \" at line L, column C\" suffix of a refusal message for a position,
+   or the empty string without one."
   [{:keys [line column]}]
   (if line (format " at line %d, column %d" line column) ""))
 
@@ -437,6 +459,9 @@
           (refuse! ::malformed (str "the input is not valid JSON" (at pos)) pos))))))
 
 (defn- key-fn
+  "The cheshire key function of the :keys option k: false for strings, true
+   for keywords, a function keywording the names of a set, or k wrapped so
+   that its failure is marked ::key-failed."
   [k]
   (cond
     (= k :string) false
@@ -449,6 +474,9 @@
                 (throw (ex-info "the :keys function failed" {::key-failed true} e)))))))
 
 (defn- factory
+  "A strict Jackson factory for a read with these options: RFC 8259 only,
+   duplicate keys refused unless allowed, nesting and number length
+   bounded, and string and name lengths bounded by :max-bytes."
   [{:keys [max-depth max-number-chars max-bytes allow-duplicate-keys?]}]
   ((cheshire-fn 'cheshire.factory/make-json-factory)
    {:strict-duplicate-detection (not allow-duplicate-keys?)
@@ -468,6 +496,7 @@
     :max-input-name-length max-bytes}))
 
 (defn- describe
+  "What kind of JSON value x is, as a phrase for a refusal message."
   [x]
   (cond
     (nil? x) "null"
@@ -503,6 +532,8 @@
         (catch Exception e (classify! e opts))))))
 
 (defn- expect!
+  "value, refused with ::unexpected when the predicate expect is given and
+   rejects it."
   [expect value]
   (when (and expect (not (expect value)))
     (refuse! ::unexpected (str "the input holds " (describe value) ", which is not what was expected")
@@ -510,6 +541,10 @@
   value)
 
 (defn- read-text
+  "The value of text, or with :one-value? false the vector of its values,
+   each checked against :expect. Number literals are judged first unless
+   the screen already passed text (screened?); no value is refused with
+   ::no-value."
   [^String text screened? {:keys [one-value? expect] :as opts}]
   (cond
     screened? nil
@@ -662,6 +697,7 @@
   (some-fn (partial instance? java.util.Map) (partial instance? java.util.Collection) seq?))
 
 (defn- children
+  "The nested values of v one level down: a map's values, or v itself."
   [v]
   (if (instance? java.util.Map v) (.values ^java.util.Map v) v))
 
