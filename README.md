@@ -216,6 +216,16 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   (map first (fake/steps ops)))                            ; => (:write :force :link :force-directory)
 ```
 
+- `briko.tar` reads tar archives that may come from anywhere, plain or gzip-compressed (detected by magic): ustar, GNU long names and sparse files, and pax headers. `reduce-entries` and `entries` give the members as data over an InputStream or bytes, without touching a file system; `unpack!` writes them below an existing directory through `briko.fs`, so no member is written through a symbolic link or a file on its way. A name that is absolute or holds `..` or NUL, a symbolic link that could resolve outside the root (absolute, or with a `..` after another component or above the root), a hard link to anything but a file unpacked before it, devices, FIFOs and unknown entry types are refused, as is every type left out of `:types`. Caps hold by default and are checked from the headers before data is read: 20000 headers, 64 MiB in total, 16 MiB per entry and 4096-byte names (`defaults`). Every header checksum and a gzip stream's own checksum are verified, and an archive without its end-of-archive marker is refused as truncated. Permissions keep the rwx bits with the owner always able to read and write; owner, times, setuid, setgid and sticky bits are not restored.
+
+```clojure
+(require '[briko.tar :as tar])
+
+(tar/unpack! "node.tar.gz" scratch {:strip 1 :max-bytes (* 1024 1024 1024)}) ; => {:entries 5123 :bytes 98304512}
+(tar/unpack! "bundle.tgz" dir {:types #{:file :dir}})                         ; links refused
+(map :path (tar/entries archive-bytes))
+```
+
 - `briko.digest` computes SHA-256 and SHA-512 of bytes, text (UTF-8), streams and files, the last two in bounded memory, and prints digests as lowercase hex without a prefix; a format that writes `sha256-` or `sha256:` adds its own. `checksum-hex`, `checksum-hex-stream` and `checksum-hex-file` take `:md5`, `:sha1`, `:sha256` or `:sha512` for comparing a download with the checksum its publisher printed; MD5 and SHA-1 are offered only there.
 
 ```clojure
