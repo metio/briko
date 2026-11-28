@@ -75,6 +75,8 @@
     ::not-edn ::unreadable-name})
 
 (defn- refuse!
+  "Throws an ex-info with message, whose data is data with :type set to
+   type, and cause as its cause."
   ([type message] (refuse! type message {} nil))
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
@@ -88,6 +90,7 @@
 ;; Options
 
 (defn- pos-int-below?
+  "Whether x is an integer above zero and below limit."
   [limit x]
   (and (int? x) (pos? (long x)) (< (long x) (long limit))))
 
@@ -103,6 +106,8 @@
    :expect [(fn [p] (or (nil? p) (ifn? p))) "nil or a predicate"]})
 
 (defn- options
+  "opts merged over `defaults`. Refuses opts that are not a map, an
+   unknown key and a value that fails its check in option-checks."
   [opts]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-options "the options must be a map" {:options opts}))
@@ -117,6 +122,7 @@
 ;; Bytes and characters
 
 (defn- too-large!
+  "Refuses input longer than max-bytes."
   [max-bytes]
   (refuse! ::too-large (format "the input is larger than %d bytes" max-bytes) {:limit max-bytes}))
 
@@ -171,6 +177,7 @@
 (def ^:private one-form 5)
 
 (defn- whitespace?
+  "Whether c is whitespace to the reader, which counts the comma."
   [c]
   (let [c (char c)]
     (or (Character/isWhitespace c) (= c \,))))
@@ -207,6 +214,8 @@
         n))))
 
 (defn- line-end
+  "The index of the line break at or after i, or the length of s, where
+   a comment that starts before i ends."
   ^long [^String s ^long i]
   (let [n (.length s)]
     (loop [j i]
@@ -215,6 +224,7 @@
         j))))
 
 (defn- digit?
+  "Whether c is a digit."
   [c]
   (Character/isDigit (char c)))
 
@@ -230,6 +240,7 @@
                (digit? (.charAt s (inc i))))))))
 
 (defn- too-deep!
+  "Refuses input that nests deeper than max-depth."
   [max-depth]
   (refuse! ::too-deep (format "the input nests deeper than %d levels" max-depth) {:limit max-depth}))
 
@@ -321,12 +332,16 @@
 ;; The read
 
 (defn- refusing-reader
+  "A tag reader for the tag t that throws, marking the exception with
+   ::tag-refused for classify!."
   [t]
   (fn [_]
     (throw (ex-info (str "the input holds the tagged literal #" t ", and no reader is given for it")
                     {::tag-refused t}))))
 
 (defn- guarded-reader
+  "The caller's reader f for the tag t, with any exception it throws
+   wrapped and marked with ::tag-failed for classify!."
   [t f]
   (fn [v]
     (try
@@ -337,6 +352,8 @@
                         e))))))
 
 (defn- read-options
+  "The options for clojure.edn/read: the caller's readers, guarded, and
+   every other tag refused, #inst and #uuid included."
   [readers]
   ;; :readers shadows the two tags clojure.edn reads on its own; :default
   ;; refuses every other tag. The scan has refused unnamed tags already,
@@ -346,6 +363,9 @@
    :default (fn [t _] ((refusing-reader t) nil))})
 
 (defn- classify!
+  "Rethrows e, an exception of the reader, as a refusal: ::tag-refused
+   or ::tag-failed when a tag reader marked its cause chain, else
+   ::malformed."
   [e]
   (let [chain (take-while some? (iterate ex-cause e))
         marked (fn [k] (some #(when (contains? (ex-data %) k) %) chain))]
@@ -377,6 +397,8 @@
         (classify! e)))))
 
 (defn- describe
+  "A short phrase naming the kind of x, such as \"a map\", for refusal
+   messages that must not quote the value."
   [x]
   (cond
     (nil? x) "nil"
@@ -390,6 +412,8 @@
     :else (str "a " (.getName (class x)))))
 
 (defn- expect!
+  "form, refused with ::unexpected when expect is given and form does not
+   satisfy it."
   [expect form]
   (when (and expect (not (expect form)))
     (refuse! ::unexpected (str "the input holds " (describe form) ", which is not what was expected")
@@ -397,6 +421,8 @@
   form)
 
 (defn- read-text
+  "The form, or with :one-form? false the vector of forms, text holds,
+   after the scan; refuses no form or a trailing one."
   [^String text opts]
   (scan! text opts)
   (let [{:keys [one-form? expect]} opts
@@ -486,6 +512,7 @@
    \return "\\r" \formfeed "\\f" \backspace "\\b"})
 
 (defn- not-edn!
+  "Refuses x as a value EDN cannot represent, naming its class."
   [x]
   (refuse! ::not-edn (str "EDN cannot represent " (describe x)) {:class (.getName (class x))}))
 
@@ -556,6 +583,8 @@
     text))
 
 (defn- double-text
+  "The EDN text of the double d: ##NaN, ##Inf or ##-Inf, each a frame
+   at depth, or Double/toString as Clojure prints it."
   ^String [^double d ^long depth]
   (cond
     (Double/isNaN d) (do (frame! depth) "##NaN")

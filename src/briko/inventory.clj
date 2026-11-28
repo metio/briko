@@ -74,6 +74,8 @@
     ::unreadable ::too-large})
 
 (defn- refuse!
+  "Throws an ex-info with message, whose data is data with :type set to
+   type, and cause as its cause."
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
    (throw (ex-info message (assoc data :type type) cause))))
@@ -84,6 +86,8 @@
   (contains? refusal-types (:type (ex-data e))))
 
 (defn- options
+  "opts merged over `defaults`. Refuses opts that are not a map, a key
+   outside allowed and an invalid :max-bytes, :missing or :fsync?."
   [opts allowed]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-options "the options must be a map" {}))
@@ -106,10 +110,14 @@
 
 ;; Shape
 
-(defn- non-blank-string? [x]
+(defn- non-blank-string?
+  "Whether x is a string holding something other than whitespace."
+  [x]
   (and (string? x) (not (str/blank? x))))
 
-(defn- strings? [x]
+(defn- strings?
+  "Whether x is a vector of strings."
+  [x]
   (and (vector? x) (every? string? x)))
 
 (def ^:private value-checks
@@ -126,10 +134,14 @@
                 "a map from keyword to a string or a vector of strings"]})
 
 (defn- shape!
+  "Refuses an inventory whose shape is wrong, with ::invalid-shape."
   [message data]
   (refuse! ::invalid-shape message data))
 
 (defn- check-record!
+  "record, the index-th record of source, refused with ::invalid-shape
+   unless it is a map holding the required keys of `record-keys`, no
+   other key, and values of their types."
   [source index record]
   (let [where {:source source :index index}
         at (str "record " index " of source " (pr-str source))]
@@ -150,6 +162,9 @@
     record))
 
 (defn- check-sources!
+  "sources, refused unless it maps non-blank string ids to vectors of
+   valid records, with ::duplicate-id for a source listing one
+   repository twice."
   [sources]
   (when-not (map? sources)
     (shape! "the inventory is not a map from source id to records" {:problem :not-a-map}))
@@ -167,10 +182,14 @@
                {:source source :id twice})))
   sources)
 
-(defn- header-line? [line]
+(defn- header-line?
+  "Whether line belongs to the header: blank or a comment."
+  [line]
   (or (str/blank? line) (str/starts-with? (str/triml line) ";")))
 
 (defn- check-inventory!
+  "inventory, refused unless it is a map of a :header of comment and
+   blank lines and :sources that check-sources! accepts."
   [inventory]
   (when-not (map? inventory)
     (refuse! ::invalid-input "the inventory must be a map of :header and :sources" {}))
@@ -192,6 +211,7 @@
     [(str/join "\n" header) (str/join "\n" (drop (count header) lines))]))
 
 (defn- edn-options
+  "The briko.edn read options for an inventory of at most max-bytes."
   [max-bytes one-form?]
   {:max-bytes max-bytes :max-depth max-depth :one-form? one-form?})
 
@@ -266,6 +286,8 @@
 ;; Writing
 
 (defn- render-record
+  "The one-line text of record: its keys in `record-keys` order, with a
+   map value sorted by key."
   [record]
   ;; a map read back from the file is a hash map above eight entries and
   ;; prints in hash order, so maps are sorted to render the same either way
