@@ -13,6 +13,8 @@
            briko.ssh-sign-test/with-temp-dir clojure.core/fn
            briko.paths-test/with-temp-dir clojure.core/fn
            briko.fs-test/with-temp-dir clojure.core/fn
+           briko.fs-create-test/with-temp-dir clojure.core/fn
+           briko.fs-within-test/with-temp-dir clojure.core/fn
            briko.digest-test/with-temp-dir clojure.core/fn
            briko.inventory-test/with-temp-dir clojure.core/fn
            briko.http-file-test/with-temp-dir clojure.core/fn

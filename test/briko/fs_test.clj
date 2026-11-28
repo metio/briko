@@ -4,6 +4,7 @@
 (ns briko.fs-test
   (:require [babashka.fs :as fs]
             [briko.fs :as bfs]
+            [briko.fs.fake :as fake]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -139,15 +140,13 @@
   (with-temp-dir [dir]
     (let [f (str dir "/f")]
       (spit f "old")
-      (with-redefs-fn {#'briko.fs/move! (fn [from _]
-                                          (when (= :same-device (cross-device-move! from))
-                                            (throw (ex-info "no second file system" {}))))}
-        (fn []
-          (let [outcome (refusal #(bfs/atomic-write! f "new"))]
-            (when-not (= [:foreign "no second file system"] outcome)
-              (is (= ::bfs/not-atomic outcome))))))
-      (with-redefs-fn {#'briko.fs/move! (fn [_ _] (throw (IOException. "EIO")))}
-        (fn [] (is (= ::bfs/failed (refusal #(bfs/atomic-write! f "new"))))))
+      (let [ops (fake/scripted (fn [step [from] _]
+                                 (when (and (= :move step) (= :same-device (cross-device-move! (str from))))
+                                   (throw (ex-info "no second file system" {})))))
+            outcome (refusal #(bfs/atomic-write! f "new" {:ops ops}))]
+        (when-not (= [:foreign "no second file system"] outcome)
+          (is (= ::bfs/not-atomic outcome))))
+      (is (= ::bfs/failed (refusal #(bfs/atomic-write! f "new" {:ops (fake/failing :move 1)}))))
       (is (= "old" (slurp f)))
       (is (= ["f"] (names dir))))))
 
@@ -172,22 +171,22 @@
 
 (deftest fsync-forces-the-file-and-the-directory
   (with-temp-dir [dir]
-    (let [forced (atom [])
-          f (str dir "/f")]
-      (with-redefs-fn {#'briko.fs/force-directory! (fn [d] (swap! forced conj (str d)))}
-        (fn []
-          (bfs/atomic-write! f "x")
-          (is (= [dir] @forced))
-          (bfs/atomic-write! f "y" {:fsync? false})
-          (is (= [dir] @forced))))
+    (let [f (str dir "/f")
+          forced (fn [ops] (keep (fn [[step & args]] (when (#{:force :force-directory} step) [step (first args)]))
+                                 (fake/steps ops)))]
+      (let [ops (fake/scripted (constantly nil))]
+        (bfs/atomic-write! f "x" {:ops ops})
+        (is (= [[:force :channel] [:force-directory dir]] (forced ops))))
+      (let [ops (fake/scripted (constantly nil))]
+        (bfs/atomic-write! f "y" {:fsync? false :ops ops})
+        (is (= [] (forced ops))))
       (testing "the real directory force succeeds on this file system"
         (is (= f (bfs/atomic-write! f "z" {:fsync? true})))))))
 
 (deftest a-failing-directory-force-is-reported
   (with-temp-dir [dir]
     (let [f (str dir "/f")]
-      (with-redefs-fn {#'briko.fs/force-directory! (fn [_] (throw (IOException. "EIO")))}
-        (fn [] (is (= ::bfs/failed (refusal #(bfs/atomic-write! f "x")))))))))
+      (is (= ::bfs/failed (refusal #(bfs/atomic-write! f "x" {:ops (fake/failing :force-directory 1)})))))))
 
 (deftest temp-names-do-not-repeat
   (let [ns (repeatedly 20000 #(#'briko.fs/temp-name "f"))]
@@ -334,15 +333,13 @@
   (with-temp-dir [dir]
     (let [f (str dir "/f")
           at-rename (atom [])
-          real @#'briko.fs/move!]
-      (with-redefs-fn {#'briko.fs/move! (fn [from to]
-                                          (swap! at-rename conj [(bfs/permissions from) (slurp (str from))])
-                                          (real from to))}
-        (fn []
-          ;; rw-rw-rw- is wider than the umask lets a new file be under 022
-          ;; or 077, so the mode has to be added after creation
-          (bfs/atomic-write! f "one" {:mode "rw-rw-rw-"})
-          (bfs/atomic-write! f "two" {:mode "rwxr-x---" :fsync? false})))
+          ops (fake/scripted (fn [step [from] _]
+                               (when (= :move step)
+                                 (swap! at-rename conj [(bfs/permissions from) (slurp (str from))]))))]
+      ;; rw-rw-rw- is wider than the umask lets a new file be under 022
+      ;; or 077, so the mode has to be added after creation
+      (bfs/atomic-write! f "one" {:mode "rw-rw-rw-" :ops ops})
+      (bfs/atomic-write! f "two" {:mode "rwxr-x---" :fsync? false :ops ops})
       (is (= [["rw-rw-rw-" "one"] ["rwxr-x---" "two"]] @at-rename)))))
 
 (defn- watch-modes
@@ -485,7 +482,8 @@
     (let [home (str dir "/home")
           src (str dir "/src/dots")
           from-dirs (atom [])
-          real @#'briko.fs/move!]
+          ops (fake/scripted (fn [step [from] _]
+                               (when (= :move step) (swap! from-dirs conj (str (fs/parent from))))))]
       (fs/create-dirs home)
       (fs/create-dirs src)
       (spit (str src "/rc") "old")
@@ -493,10 +491,7 @@
       (fs/create-sym-link (str src "/../dots/rc.link") "rc")
       (fs/create-sym-link (str home "/.rc2") (str src "/../dots/rc.link"))
       (fs/create-sym-link (str home "/.rc") ".rc2")
-      (with-redefs-fn {#'briko.fs/move! (fn [from to]
-                                          (swap! from-dirs conj (str (fs/parent from)))
-                                          (real from to))}
-        (fn [] (bfs/atomic-write! (str home "/.rc") "new" {:symlink :follow :mode :keep})))
+      (bfs/atomic-write! (str home "/.rc") "new" {:symlink :follow :mode :keep :ops ops})
       (is (= "new" (slurp (str src "/rc"))))
       (is (= [(str (fs/real-path src))] @from-dirs))
       (is (every? fs/sym-link? [(str home "/.rc") (str home "/.rc2") (str src "/rc.link")]))
@@ -623,9 +618,8 @@
       (is (fs/directory? d))
       (testing "a directory that appears after the check fails the rename"
         (let [late (str dir "/late")
-              real @#'briko.fs/move!]
-          (with-redefs-fn {#'briko.fs/move! (fn [from to] (fs/create-dir late) (real from to))}
-            (fn [] (is (= ::bfs/failed (refusal #(bfs/replace-symlink! late "x"))))))
+              ops (fake/scripted (fn [step _ _] (when (= :move step) (fs/create-dir late))))]
+          (is (= ::bfs/failed (refusal #(bfs/replace-symlink! late "x" {:ops ops}))))
           (is (fs/directory? late))))
       (testing ":replace-file? replaces a regular file"
         (bfs/replace-symlink! f "elsewhere" {:replace-file? true})
@@ -647,8 +641,7 @@
   (with-temp-dir [dir]
     (let [link (str dir "/l")]
       (bfs/replace-symlink! link "old")
-      (with-redefs-fn {#'briko.fs/move! (fn [_ _] (throw (IOException. "EIO")))}
-        (fn [] (is (= ::bfs/failed (refusal #(bfs/replace-symlink! link "new"))))))
+      (is (= ::bfs/failed (refusal #(bfs/replace-symlink! link "new" {:ops (fake/failing :move 1)}))))
       (is (= "old" (str (fs/read-link link))))
       (is (= ["l"] (names dir))))))
 
@@ -694,9 +687,7 @@
   (is (not (bfs/staged? "/x/.f.briko-xyz.tmp")))
   (with-temp-dir [dir]
     (let [seen (atom [])
-          real @#'briko.fs/move!]
-      (with-redefs-fn {#'briko.fs/move! (fn [from to] (swap! seen conj (bfs/staged? from)) (real from to))}
-        (fn []
-          (bfs/atomic-write! (str dir "/f") "x")
-          (bfs/replace-symlink! (str dir "/l") "f")))
+          ops (fake/scripted (fn [step [from] _] (when (= :move step) (swap! seen conj (bfs/staged? from)))))]
+      (bfs/atomic-write! (str dir "/f") "x" {:ops ops})
+      (bfs/replace-symlink! (str dir "/l") "f" {:ops ops})
       (is (= [true true] @seen)))))
