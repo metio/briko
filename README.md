@@ -353,6 +353,25 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (concurrent/values {:pods #(get-pods ctx) :events #(get-events ctx)}) ;; => {:pods … :events …}
 ```
 
+- `briko.cli` parses a command line from one spec and renders the help text from the same spec, so the two cannot drift. Each option is declared once: name, single-letter `:aliases`, valued or a switch (`:coerce :boolean`), coercion (`:string`, `:long`, or a function, set or map), `:repeat?`, `:default`, `:desc` and a `:ref` placeholder. `parse` reads options anywhere among the positionals; a valued option takes `--name=value` or the next token unless that token looks like an option, `--no-name` turns a switch off, `--` ends the options and a lone `-` is a positional. With `:commands`, the first positional names the command, and a `:pass-through?` command hands on everything from its first argument unread. Unknown options and commands, a missing value, a value given to a switch, a repeated option and a value its coercion refuses are refused with a stable `:type`; no refusal carries an option value. `help` wraps to the width the caller passes, such as `briko.terminal/width`. Nothing prints or exits.
+
+```clojure
+(require '[briko.cli :as cli])
+
+(def spec {:usage "tool [OPTIONS] COMMAND [ARGS]"
+           :commands [{:name "fetch" :usage "fetch [SOURCE...]" :desc "Fetch the sources"}
+                      {:name "run" :desc "Run a command" :pass-through? true}]
+           :options [{:name :config :aliases [:c] :ref "FILE" :desc "The config file"}
+                     {:name :jobs :coerce :long :default 4 :desc "Parallel jobs"}
+                     {:name :dry-run :coerce :boolean :desc "Change nothing"}]})
+
+(cli/parse ["fetch" "a" "--dry-run" "-c" "x"] spec)
+;; => {:command "fetch" :args ["a"] :opts {:dry-run true :config "x" :jobs 4}}
+(cli/parse ["run" "--dry-run" "make" "--jobs" "x"] spec)
+;; => {:command "run" :args ["make" "--jobs" "x"] :opts {:dry-run true :jobs 4}}
+(print (cli/help spec {:width 80}))
+```
+
 ## Cryptography
 
 briko implements no cryptographic primitive. Hashes and signature checks are the JDK's (`java.security`: SHA-256, SHA-512, Ed25519), and signing is OpenSSH's (`ssh-keygen`), so briko never reads a private key. What briko implements itself is the parsing of the SSHSIG wire format and of allowed-signers lines, and the assembly of the bytes a signature covers. Its tests check those verdicts against `ssh-keygen` on signatures `ssh-keygen` made.
