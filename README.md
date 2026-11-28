@@ -153,6 +153,15 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;; => "github.com:metio/briko"
 ```
 
+- `briko.ssh-tunnel` holds an SSH local port forward open, `ssh -N -L 127.0.0.1:<port>:<target> -- <destination>` on a free loopback port, started and awaited through `briko.process` until the port accepts and ssh still runs a second later. ssh runs with `BatchMode`, `ExitOnForwardFailure`, keepalives, no agent or X11 forwarding and no connection sharing, so the forward ends with the ssh process `close` stops. The tunnel map holds `:ssh`, `:target` and optionally `:ssh-port`, and no ssh option: a destination or host starting with `-` or holding whitespace is refused. A port another program takes before ssh binds it is replaced by a fresh one, up to three in all; any other early exit is refused with `:briko.ssh-tunnel/exited` and the last line of ssh's stderr, made printable. `:runner` takes a `briko.process/Runner`, such as `briko.process.fake`.
+
+```clojure
+(require '[briko.ssh-tunnel :as tunnel])
+
+(tunnel/with-tunnel {:ssh "admin@git.example.org" :target "localhost:443"}
+  (fn [port] (http/request :get "https://git.example.org/api/v4/projects" (tunnel/connect-to port))))
+```
+
 - `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output.
 
 ```clojure
