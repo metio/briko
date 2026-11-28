@@ -27,6 +27,9 @@
    `refusal-types`."
   (:require [briko.loopback :as loopback]
             [briko.mcp :as mcp]
+            [briko.mcp.cancel :as cancel]
+            [briko.mcp.inflight :as inflight]
+            [briko.mcp.session :as session]
             [clojure.string :as str])
   (:import (java.io InputStream)
            (java.nio.charset StandardCharsets)))
@@ -108,3 +111,213 @@
                             (assoc "Mcp-Session-Id" (str (new-session))))
                  :body (mcp/write-response response)}
                 {:status status :headers {} :body ""})))))))
+
+;; Streaming
+
+(defprotocol Responder
+  "How `serve!` answers one HTTP request, over whatever HTTP server the
+   caller runs: a whole response, or a stream of Server-Sent Events."
+  (respond! [r response]
+    "Sends `{:status :headers :body}` as the whole response; at most
+     once, and never after open-stream!.")
+  (open-stream! [r headers]
+    "Sends status 200 with `headers` and keeps the response open for
+     events.")
+  (send-event! [r data]
+    "Writes one event whose data is the String `data` (one line of JSON)
+     as `data: <data>` and a blank line, and flushes. Returns true when
+     written, false once the client has gone.")
+  (close-stream! [r]
+    "Ends the stream."))
+
+(def sse-headers
+  "The headers of an event stream: no caching, and no buffering in a
+   reverse proxy, as revision 2026-07-28 asks."
+  {"Content-Type" "text/event-stream" "Cache-Control" "no-cache" "X-Accel-Buffering" "no"})
+
+(defn- json-response
+  "A whole response carrying the JSON-RPC message `msg` with `status`,
+   and `extra` headers."
+  ([status msg] (json-response status msg nil))
+  ([status msg extra]
+   {:status status :headers (merge {"Content-Type" "application/json"} extra) :body (mcp/write-response msg)}))
+
+(defn- rpc-failure
+  "A JSON-RPC error message for `id`."
+  [id code message data]
+  {:jsonrpc "2.0" :id id :error (cond-> {:code code :message message} data (assoc :data data))})
+
+(defn- accepts-events?
+  "Whether the request's Accept header lists text/event-stream."
+  [headers]
+  (let [v (get headers "accept")
+        vs (if (string? v) [v] v)]
+    (boolean (some #(and (string? %) (str/includes? (str/lower-case %) "text/event-stream")) vs))))
+
+(defn- one-value
+  "The single String value of header `h`, or nil when it is absent or
+   sent more than once."
+  [headers h]
+  (let [v (get headers h)]
+    (cond (string? v) v
+          (and (coll? v) (= 1 (count v)) (string? (first v))) (first v)
+          :else nil)))
+
+(defn- check-serve-opts!
+  "Refuses the options of `serve!` it does not take or cannot use."
+  [{:keys [guard inflight sessions signal max-message-bytes] :as opts}]
+  (when-let [unknown (seq (remove #{:guard :max-message-bytes :inflight :sessions :signal} (keys opts)))]
+    (invalid! (str "unknown options " (pr-str (vec unknown)))))
+  (when-not (fn? guard)
+    (invalid! "serve! needs a :guard function; pass (constantly nil) to admit every request"))
+  (when-not (or (nil? inflight) (inflight/registry? inflight))
+    (invalid! ":inflight must come from briko.mcp.inflight/registry"))
+  (when-not (or (nil? sessions) (session/registry? sessions))
+    (invalid! ":sessions must come from briko.mcp.session/registry"))
+  (when-not (or (nil? signal) (cancel/token? signal))
+    (invalid! ":signal must be a briko.mcp.cancel token"))
+  (when-not (or (nil? max-message-bytes) (and (int? max-message-bytes) (< 0 (long max-message-bytes) Integer/MAX_VALUE)))
+    (invalid! ":max-message-bytes must be a positive int below Integer/MAX_VALUE")))
+
+(defn- run-request
+  "The briko.mcp.inflight outcome of request `msg` (id `id`) on session
+   `sid`: run under `inflight` when given, else on this thread under a
+   token whose parent is `signal`. `run` is `(fn [token] response-map)`."
+  [inflight sid id signal run]
+  (if inflight
+    (let [started (inflight/start! inflight [sid id] run (cond-> {} signal (assoc :parent signal)))]
+      (if (keyword? started) {:outcome started} @started))
+    (let [t (cancel/token (cond-> {} signal (assoc :parent signal)))]
+      (try (let [v (run t)]
+             (if (cancel/cancelled? t)
+               {:outcome :cancelled :reason (cancel/reason t)}
+               {:outcome :done :value v}))
+           ;; handle-message answers every failure itself; this guards the transport.
+           #_{:splint/disable [lint/catch-throwable]}
+           (catch Throwable e {:outcome :failed :error e})))))
+
+(defn- serve-post!
+  "Answers a POST to the MCP endpoint through `r` (see `serve!`)."
+  [server {:keys [headers body]} r {:keys [inflight sessions signal max-message-bytes]}]
+  (let [max-bytes (or max-message-bytes (:max-message-bytes mcp/defaults))
+        bs (body-bytes body max-bytes)]
+    (if-not bs
+      (respond! r (:too-large loopback/refusals))
+      (let [msg (mcp/read-json bs {:max-message-bytes max-bytes})
+            {:keys [kind id method]} (if (= ::mcp/unreadable msg) {:kind :other} (mcp/classify msg))
+            legacy? (and (not= :other kind) (not (mcp/modern? msg headers)))
+            sid (when (and sessions legacy?) (one-value headers "mcp-session-id"))
+            hm-opts {:headers headers :session sid}]
+        (cond
+          (= :other kind)
+          (let [{:keys [response status]} (mcp/handle-line server bs {:headers headers :max-message-bytes max-bytes})]
+            (respond! r (json-response status response)))
+
+          (and sessions legacy? (not= "initialize" method) (nil? sid))
+          (respond! r (json-response 400 (rpc-failure id mcp/invalid-request "invalid request: Mcp-Session-Id is required" nil)))
+
+          (and sessions legacy? (not= "initialize" method) (nil? (session/state sessions sid)))
+          (respond! r (json-response 404 (rpc-failure id mcp/invalid-request "invalid request: the session has ended" nil)))
+
+          (= :notification kind)
+          (let [{:keys [status]} (mcp/handle-message server msg hm-opts)]
+            (respond! r {:status status :headers {} :body ""}))
+
+          :else
+          (let [events? (accepts-events? headers)
+                lock (Object.)
+                stream (volatile! :closed)
+                token-box (volatile! nil)
+                emit (fn [m]
+                       (and events?
+                            (locking lock
+                              (when (= :closed @stream)
+                                (open-stream! r sse-headers)
+                                (vreset! stream :open))
+                              (and (= :open @stream)
+                                   (or (send-event! r (mcp/write-response m))
+                                       (do (vreset! stream :gone)
+                                           ;; A modern client that closes the stream cancels the request.
+                                           (when (and (not legacy?) @token-box) (cancel/cancel! @token-box :disconnected))
+                                           false))))))
+                o (run-request inflight sid id signal
+                               (fn [t] (vreset! token-box t) (mcp/handle-message server msg (assoc hm-opts :emit emit :signal t))))
+                finish (fn [status msg extra]
+                         (locking lock
+                           (case @stream
+                             :closed (respond! r (json-response status msg extra))
+                             :open (do (send-event! r (mcp/write-response msg)) (close-stream! r))
+                             :gone (close-stream! r))
+                           (vreset! stream :done)))]
+            (case (:outcome o)
+              :done (let [{:keys [response status]} (:value o)
+                          new-sid (when (and sessions legacy? (= "initialize" method) (get-in response [:result :serverInfo]))
+                                    (session/open! sessions))]
+                      (finish status response (when new-sid {"Mcp-Session-Id" new-sid})))
+              :cancelled (locking lock
+                           (case @stream
+                             :closed (if events?
+                                       (do (open-stream! r sse-headers) (close-stream! r))
+                                       (respond! r {:status 204 :headers {} :body ""}))
+                             (:open :gone) (close-stream! r))
+                           (vreset! stream :done))
+              :deadline (finish 200 (rpc-failure id mcp/internal-error "internal error: the request ran past its deadline" {:reason "deadline"}) nil)
+              :failed (finish 200 (rpc-failure id mcp/internal-error "internal error: the request failed" nil) nil)
+              :busy (respond! r (json-response 503 (rpc-failure id mcp/internal-error "internal error: too many requests in flight" {:reason "busy"})))
+              :duplicate (respond! r (json-response 400 (rpc-failure id mcp/invalid-request "invalid request: a request with this id is in flight" nil))))))))))
+
+(defn serve!
+  "Answers `request` (as `exchange` takes it) on the MCP endpoint of
+   `server` through the Responder `r`, blocking until the answer is
+   written. Unlike `exchange`, a request may be answered with a stream:
+   once a handler sends a notification about its request (progress, a
+   log message), the answer becomes an event stream carrying those
+   notifications and then the response, when the client's Accept header
+   lists text/event-stream; otherwise notifications are dropped and the
+   response is JSON, as revisions 2025-11-25 and 2026-07-28 let the
+   server choose.
+
+   In order: the refusal `(guard request)` returns; 405 for a method
+   other than POST and DELETE; for DELETE, the end of the legacy session
+   it names (204, 404 for a session the server does not hold, 400
+   without Mcp-Session-Id, 405 without :sessions); 413 for a body over
+   :max-message-bytes; then the message.
+
+   `opts`:
+   - :guard, required, as `exchange` takes it;
+   - :max-message-bytes;
+   - :inflight, a briko.mcp.inflight registry the request runs under, so
+     `notifications/cancelled` from another POST reaches it and its
+     deadline holds; a request beyond the registry's bound answers 503;
+   - :sessions, a briko.mcp.session registry: a legacy `initialize`
+     opens a session and answers its id as Mcp-Session-Id, and every
+     other legacy request must name a session the registry holds (400
+     without the header, 404 for one it does not hold). Modern requests
+     carry no session, and an Mcp-Session-Id on them is ignored.
+   - :signal, a briko.mcp.cancel token the caller cancels when the client
+     disconnects; a modern request is cancelled with it, as revision
+     2026-07-28 treats a closed stream as cancellation. A stream whose
+     send-event! fails cancels a modern request too. A legacy request is
+     cancelled only by `notifications/cancelled`, as 2025-11-25 asks.
+
+   A cancelled request is answered nothing: its stream ends without a
+   response, or, when no stream was open, an empty stream (when the
+   client takes events) or 204. Options are refused as `exchange`
+   refuses them."
+  [server request r opts]
+  (check-serve-opts! opts)
+  (when-not (satisfies? Responder r)
+    (invalid! "serve! answers through a briko.mcp.http/Responder"))
+  (let [{:keys [guard sessions]} opts
+        m (some-> (:method request) name str/upper-case)]
+    (if-let [refusal (guard request)]
+      (respond! r refusal)
+      (case m
+        "POST" (serve-post! server request r opts)
+        "DELETE" (let [sid (one-value (:headers request) "mcp-session-id")]
+                   (respond! r (cond
+                                 (nil? sessions) (assoc-in method-not-allowed [:headers "Allow"] "POST")
+                                 (nil? sid) {:status 400 :headers {} :body ""}
+                                 (session/close! sessions sid) {:status 204 :headers {} :body ""}
+                                 :else {:status 404 :headers {} :body ""})))
+        (respond! r (cond-> method-not-allowed sessions (assoc-in [:headers "Allow"] "POST, DELETE")))))))

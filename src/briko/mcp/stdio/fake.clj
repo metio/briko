@@ -2,11 +2,14 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.mcp.stdio.fake
-  "A scripted briko.mcp.stdio Port for tests: it reads a fixed input in
-   chunks of a chosen size and records every line written."
+  "Scripted briko.mcp.stdio Ports for tests. `port` reads a fixed input
+   in chunks of a chosen size; `pipe` hands out what the test feeds it,
+   when it feeds it, so a test can send a line while the server runs an
+   earlier request. Both record every line written."
   (:require [briko.mcp.stdio :as stdio])
   (:import (java.io ByteArrayInputStream)
-           (java.nio.charset StandardCharsets)))
+           (java.nio.charset StandardCharsets)
+           (java.util.concurrent LinkedBlockingQueue)))
 
 (set! *warn-on-reflection* true)
 
@@ -31,3 +34,39 @@
    feeds."
   [port]
   @(:out port))
+
+(defrecord PipePort [^LinkedBlockingQueue queue out]
+  stdio/Port
+  (read-bytes [_ buf]
+    (let [^bytes chunk (.take queue)]
+      (if (zero? (alength chunk))
+        (do (.put queue chunk) -1)
+        (do (System/arraycopy chunk 0 buf 0 (alength chunk)) (alength chunk)))))
+  (write-line [_ line] (swap! out conj line)))
+
+(defn pipe
+  "A port whose reads block until the test calls `feed!` or `end!`."
+  []
+  (->PipePort (LinkedBlockingQueue.) (atom [])))
+
+(defn feed!
+  "Hands the String `line` and a line feed to the server reading `pipe`;
+   the line must fit one read (8192 bytes)."
+  [pipe ^String line]
+  (.put ^LinkedBlockingQueue (:queue pipe) (.getBytes (str line "\n") StandardCharsets/UTF_8)))
+
+(defn end!
+  "Ends the input of `pipe`."
+  [pipe]
+  (.put ^LinkedBlockingQueue (:queue pipe) (byte-array 0)))
+
+(defn await-written
+  "Waits up to `ms` milliseconds until `pred` holds for the lines written
+   to `port`, and returns those lines either way."
+  [port pred ms]
+  (let [until (+ (System/currentTimeMillis) (long ms))]
+    (loop []
+      (let [w @(:out port)]
+        (if (or (pred w) (< until (System/currentTimeMillis)))
+          w
+          (do (Thread/sleep 5) (recur)))))))
