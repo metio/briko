@@ -86,10 +86,22 @@
   (doseq [stream [:stdin :stdout :stderr]]
     (is (contains? #{true false nil} (terminal/tty? terminal/system stream)) stream))
   (testing "a size, when there is one, is two positive integers"
-    (let [size (terminal/size terminal/system)]
+    (let [size (terminal/window-size terminal/system)]
       (is (or (nil? size) (and (vector? size) (every? pos-int? size))) (pr-str size))))
   (is (int? (terminal/width)))
   (is (boolean? (terminal/color? :stdout))))
+
+(defrecord QuietTerminal []
+  terminal/Terminal
+  (env [_ _] nil)
+  (tty? [_ _] true)
+  (window-size [_] nil))
+
+(deftest a-record-extending-the-protocol-leaves-the-others-usable
+  (is (satisfies? terminal/Terminal terminal/system))
+  (is (boolean? (terminal/color? :stdout)))
+  (is (true? (terminal/color? :stdout {:terminal (->QuietTerminal)})))
+  (is (false? (terminal/color? :stdout (with {})))))
 
 (deftest refusals
   (doseq [bad [:out 1 "stdout" nil]]
