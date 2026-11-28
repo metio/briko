@@ -45,6 +45,7 @@
   #{::invalid-width ::invalid-columns ::invalid-sgr})
 
 (defn- refuse!
+  "Throws an ex-info with message whose data is data with :type type."
   [type message data]
   (throw (ex-info message (assoc data :type type))))
 
