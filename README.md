@@ -186,6 +186,35 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (mcp/serve-stdio server {:max-message-bytes 1048576})
 ```
 
+- `briko.skill-catalog` builds the catalog an MCP server serves through the Skills extension from each skill's files (a map of relative path to bytes the caller loads), and serves it as a `briko.mcp` feature: `skills/list` and `skills/get` with each manifest signed by the caller's function and the last 64 signatures remembered, `resources/list` and `resources/read` for clients without the extension. A read is an exact lookup in memory, and an unknown URI answers -32602 naming it. A skill is refused with a stable `:code` when its name or a path is outside the manifest grammar, its SKILL.md is missing or not UTF-8, the frontmatter names another skill or no description, or it exceeds the caller's limits. The frontmatter is read in a strict YAML subset: plain one-line `key: value` scalars in file order, refusing quotes, indicators, comments, padding, control characters, duplicate keys and values YAML would read as another type (`true`, `1.5`, `2026-11-28`).
+
+```clojure
+(require '[briko.skill-catalog :as catalog])
+
+(def skills (catalog/catalog {"demo" {"SKILL.md" skill-md-bytes "references/a.md" a-bytes}}
+                             {:max-files 256 :max-file-bytes 100000 :max-skill-bytes 400000}))
+(catalog/frontmatter "---\nname: demo\ndescription: Does a thing.\n---\n")
+;; => [["name" "demo"] ["description" "Does a thing."]]
+(mcp/server {:server-info {:name "demo"} :features [(catalog/feature skills {:sign sign-entry})]})
+```
+
+- `briko.lru` is a bounded map that forgets the least recently used key first, safe to share between threads, so a cache keyed by client input stays bounded. `lookup` returns `[value]` or nil, so a cached nil is a hit.
+
+```clojure
+(require '[briko.lru :as lru])
+
+(def c (lru/cache 64))
+(lru/through c k #(expensive k))
+```
+
+- `briko.utf8` decodes bytes as UTF-8 strictly: `decode` returns nil for malformed input instead of replacing it.
+
+```clojure
+(require '[briko.utf8 :as utf8])
+
+(utf8/decode (byte-array [0x61 -1]))  ;; => nil
+```
+
 - `briko.skill-manifest` encodes, signs and verifies the `skill-manifest-v1` manifest of an agent skill served through the MCP Skills extension. A manifest names one skill, lists its SKILL.md, and holds only `skill://` URIs without `.` or `..` segments. The signature namespace and the size limits are arguments of every call. A `:malformed` verdict carries a stable `:code` from `malformed-codes` beside its human-readable `:reason`, so a caller branches on the code.
 
 ```clojure
