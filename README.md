@@ -195,7 +195,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (ssh-sign/with-temporary-key (fn [{:keys [key-file]}] (ssh-sign/sign-bytes key-file message-bytes "my-app-batch")))
 ```
 
-- `briko.mcp` handles the messages of a Model Context Protocol server, whatever carries them: the legacy `initialize` handshake and the modern revisions whose every request names its version and capabilities in `_meta`, the header check of modern Streamable HTTP requests, and request dispatch. A server is composed from features, each a map of capabilities and method handlers: `tools` builds the feature of a tool registry, and checks every call against the tool's input schema (unknown, missing and mistyped parameters are a tool error the model can correct) before the tool runs; `briko.skill-catalog` builds the one of a skill catalog. Every list answers in one page and refuses a cursor with -32602, and every cacheable result carries the server's `:cache` hints (`ttlMs`, `cacheScope`). A notification gets no response, and a failing handler answers with a JSON-RPC error instead of ending the session. Messages are read and written by `briko.json`: a message, as text or as bytes, is exactly one JSON value of valid UTF-8 within `:max-message-bytes` (16 MiB by default), without duplicate keys, nesting over 64 levels or number literals over 100 characters, and anything else answers -32700 with a message and `data.rule` naming the rule it broke, never the text. `write-response` writes an answer with hidden code points escaped, and answers -32603 for a result JSON cannot hold. `briko.mcp.stdio` and `briko.mcp.http` carry the messages.
+- `briko.mcp` handles the messages of a Model Context Protocol server, whatever carries them: the legacy `initialize` handshake and the modern revisions whose every request names its version and capabilities in `_meta`, the header check of modern Streamable HTTP requests, and request dispatch. A server is composed from features, each a map of capabilities and method handlers: `tools` builds the feature of a tool registry, and checks every call against the tool's input schema (unknown, missing and mistyped parameters, and any other keyword `briko.json-schema` validates, are a tool error the model can correct) before the tool runs, and checks the structured content of a tool with an `outputSchema` against it (a result that does not fit answers -32603); `briko.skill-catalog` builds the one of a skill catalog. Every list answers in one page and refuses a cursor with -32602, and every cacheable result carries the server's `:cache` hints (`ttlMs`, `cacheScope`). A notification gets no response, and a failing handler answers with a JSON-RPC error instead of ending the session. Messages are read and written by `briko.json`: a message, as text or as bytes, is exactly one JSON value of valid UTF-8 within `:max-message-bytes` (16 MiB by default), without duplicate keys, nesting over 64 levels or number literals over 100 characters, and anything else answers -32700 with a message and `data.rule` naming the rule it broke, never the text. `write-response` writes an answer with hidden code points escaped, and answers -32603 for a result JSON cannot hold. `briko.mcp.stdio` and `briko.mcp.http` carry the messages.
 
 ```clojure
 (require '[briko.mcp :as mcp])
@@ -225,6 +225,15 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
                                            :get (fn [{:strs [code]} _]
                                                   {:messages [{:role "user" :content {:type "text" :text code}}]})}])
                         (completion/feature {:prompts {"review" {"code" (fn [typed _ _] [(str typed "()")])}}})]})
+```
+
+- `briko.json-schema` validates JSON values against JSON Schema 2020-12 for the keywords it lists (types, enums, object, array, string and number bounds, `allOf`/`anyOf`/`oneOf`/`not`, local `$defs` references), and refuses at `compile` a schema naming any other keyword, dialect or a remote `$ref`, so every schema it takes is validated completely. Depth, subschema count and the number of errors are bounded.
+
+```clojure
+(require '[briko.json-schema :as json-schema])
+
+(json-schema/errors (json-schema/compile {:type "object" :required ["id"]}) {"name" "x"})
+;; => [{:path [] :keyword "required" :message "the property id is required"}]
 ```
 
 - `briko.mcp.stdio` serves a `briko.mcp` server over stdin and stdout, one message per line. Lines are read as bytes through a `Port` protocol (`system-port` in production, `briko.mcp.stdio.fake/port` in tests), at most `:max-message-bytes` of a line are held, and a line that is too long or not valid UTF-8 answers -32700 while the next line is read as usual.
