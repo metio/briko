@@ -223,14 +223,12 @@
   (doseq [opts [{:max-message-bytes 0} {:max-message-bytes -1} {:max-message-bytes "16"}
                 {:max-message-bytes Integer/MAX_VALUE} {:max-message-bytes 1.5} {:max-bytes 10} [:headers]]]
     (doseq [[label f] [["handle-line" #(mcp/handle-line server "{}" opts)]
-                       ["read-json" #(mcp/read-json "{}" opts)]
-                       ["serve-stdio" #(with-in-str "" (mcp/serve-stdio server opts))]]]
+                       ["read-json" #(mcp/read-json "{}" opts)]]]
       (let [e (try (f) nil (catch clojure.lang.ExceptionInfo e e))]
         (is (= ::mcp/invalid-arguments (:type (ex-data e))) (str label " " (pr-str opts))))))
   (testing "negative control: valid options are taken"
     (is (map? (mcp/handle-line server "{}" {:max-message-bytes 100 :headers nil})))
-    (is (= {} (mcp/read-json "{}" {:max-message-bytes 2})))
-    (is (= "" (with-out-str (with-in-str "" (mcp/serve-stdio server {:max-message-bytes 2})))))))
+    (is (= {} (mcp/read-json "{}" {:max-message-bytes 2})))))
 
 (deftest a-value-that-is-no-request-is-an-invalid-request
   (doseq [text ["[1,2,3]" "5" "null" "\"a bare string\"" "{\"id\":1,\"method\":\"ping\"}"
@@ -419,117 +417,3 @@
   (testing "write-json leaves the refusal to the caller"
     (is (= :briko.json/duplicate-key
            (:type (ex-data (try (mcp/write-json {:a 1 "a" 2}) (catch clojure.lang.ExceptionInfo e e))))))))
-
-(deftest stdio-answers-one-line-per-request
-  (let [in (str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n"
-                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
-                "not json\n"
-                "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/list\"}\n")
-        out (with-out-str (with-in-str in (mcp/serve-stdio server)))
-        lines (mapv json/parse-string (str/split-lines out))]
-    (is (= [1 nil 99] (mapv #(get % "id") lines)) "the notification wrote nothing")
-    (is (= -32700 (get-in lines [1 "error" "code"])))
-    (is (= "echo" (get-in lines [2 "result" "tools" 0 "name"])))))
-
-(defn- stdio
-  "The answers serve-stdio writes for input `in`, parsed, under `opts`."
-  [in opts]
-  (let [out (with-out-str (with-in-str in (mcp/serve-stdio server opts)))]
-    (if (= "" out) [] (mapv json/parse-string (str/split-lines out)))))
-
-(defn- ping-line [id] (str "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"ping\"}"))
-
-(deftest stdio-refuses-a-line-over-the-bound-and-reads-the-next
-  (let [limit 100
-        long-line (ping-with (str "{\"x\":\"" (str/join (repeat 200 "a")) "\"}"))
-        answers (stdio (str (ping-line 1) "\n" long-line "\n" (ping-line 3) "\n") {:max-message-bytes limit})]
-    (is (= [1 nil 3] (mapv #(get % "id") answers)))
-    (is (= {"code" -32700 "message" "parse error: the input is larger than 100 bytes" "data" {"rule" "too-large"}}
-           (get (second answers) "error")))
-    (is (= {} (get (nth answers 2) "result"))))
-  (testing "a line over the bound longer than the read buffer"
-    (let [answers (stdio (str (str/join (repeat 50000 "x")) "\n" (ping-line 2) "\n") {:max-message-bytes 1000})]
-      (is (= [nil 2] (mapv #(get % "id") answers)))
-      (is (= "too-large" (get-in answers [0 "error" "data" "rule"])))))
-  (testing "a last line over the bound without a newline"
-    (is (= ["too-large"] (mapv #(get-in % ["error" "data" "rule"])
-                               (stdio (str/join (repeat 300 "x")) {:max-message-bytes 100})))))
-  (testing "the bound counts bytes on stdio too"
-    (let [two-byte (ping-with (str "{\"x\":\"" (str/join (repeat 40 "\u00e4")) "\"}"))]
-      (is (< (count two-byte) 100 (count (.getBytes ^String two-byte "UTF-8"))) "positive control: chars fit, bytes do not")
-      (is (= "too-large" (get-in (stdio (str two-byte "\n") {:max-message-bytes 100}) [0 "error" "data" "rule"])))))
-  (testing "negative control: the same line under a larger bound is answered"
-    (let [long-line (ping-with (str "{\"x\":\"" (str/join (repeat 200 "a")) "\"}"))]
-      (is (= {} (get-in (stdio (str long-line "\n") {:max-message-bytes 1000}) [0 "result"]))))))
-
-(deftest stdio-reads-crlf-and-a-last-line-without-newline
-  (is (= [1 2] (mapv #(get % "id") (stdio (str (ping-line 1) "\r\n" (ping-line 2)) nil))))
-  (testing "a line of exactly the bound before a carriage return is read"
-    (let [l (ping-line 1)]
-      (is (= [1] (mapv #(get % "id") (stdio (str l "\r\n") {:max-message-bytes (count l)}))))))
-  (testing "an empty line answers -32700 and an empty input nothing"
-    (is (= ["no-value"] (mapv #(get-in % ["error" "data" "rule"]) (stdio "\n" nil))))
-    (is (= [] (stdio "" nil)))))
-
-(defn- endless-line
-  "An InputStream of n bytes of x, a newline and then `tail`, generated
-   as it is read rather than held."
-  ^java.io.InputStream [^long n ^String tail]
-  (let [pos (volatile! 0)
-        tail-bytes (.getBytes tail "UTF-8")
-        total (+ n 1 (alength tail-bytes))
-        byte-at (fn [^long i] (cond (< i n) 120 (= i n) 10 :else (aget tail-bytes (- i n 1))))]
-    (proxy [java.io.InputStream] []
-      (available [] 0)
-      (read
-        ([] (let [i (long @pos)] (if (< i total) (do (vswap! pos inc) (byte-at i)) -1)))
-        ([b] (.read ^java.io.InputStream this b 0 (alength ^bytes b)))
-        ([b off len]
-         (let [i (long @pos)]
-           (if (>= i total)
-             -1
-             (let [k (min (long len) (- total i))]
-               (dotimes [j k] (aset-byte b (+ (long off) j) (byte (byte-at (+ i j)))))
-               (vreset! pos (+ i k))
-               k))))))))
-
-(deftest stdio-drops-an-over-long-line-as-it-reads
-  (let [run (fn [n limit]
-              (let [out (java.io.StringWriter.)]
-                (binding [*in* (java.io.BufferedReader. (java.io.InputStreamReader. ^java.io.InputStream (endless-line n (str (ping-line 9) "\n")) "UTF-8"))
-                          *out* out]
-                  (mcp/serve-stdio server {:max-message-bytes limit}))
-                (mapv json/parse-string (str/split-lines (str out)))))]
-    (let [answers (run 2000000 1024)]
-      (is (= [nil 9] (mapv #(get % "id") answers)))
-      (is (= "too-large" (get-in answers [0 "error" "data" "rule"]))))
-    (testing "negative control: under a bound above the line it is parsed, and refused as no JSON"
-      (is (= "malformed" (get-in (run 2000000 4000000) [0 "error" "data" "rule"]))))))
-
-(deftest stdio-answers-a-line-before-the-next-arrives
-  (let [released (promise)
-        first-line (.getBytes (str (ping-line 1) "\n") "UTF-8")
-        sent (volatile! false)
-        in (proxy [java.io.InputStream] []
-             (available [] 0)
-             (read
-               ([] (throw (UnsupportedOperationException.)))
-               ([b] (.read ^java.io.InputStream this b 0 (alength ^bytes b)))
-               ([b off len]
-                (if-not @sent
-                  (do (System/arraycopy first-line 0 b off (alength first-line))
-                      (vreset! sent true)
-                      (alength first-line))
-                  (do (deref released 10000 nil) -1)))))
-        out (java.io.StringWriter.)
-        done (binding [*in* (java.io.BufferedReader. (java.io.InputStreamReader. in "UTF-8"))
-                       *out* out]
-               (future (mcp/serve-stdio server)))
-        deadline (+ (System/currentTimeMillis) 10000)]
-    (try
-      (while (and (not (str/includes? (str out) "\"id\":1")) (< (System/currentTimeMillis) deadline))
-        (Thread/sleep 10))
-      (is (str/includes? (str out) "\"id\":1") "the answer was written while the input stayed open")
-      (finally
-        (deliver released true)
-        (deref done 10000 nil)))))
