@@ -148,11 +148,16 @@
   (some? (::code (ex-data e))))
 
 (defn- error-object
+  "A JSON-RPC error response for `id` with `code` and `message`, and
+   `data` when it is not nil."
   [id code message data]
   {:jsonrpc "2.0" :id id
    :error (cond-> {:code code :message message} (some? data) (assoc :data data))})
 
-(defn- result-object [id r] {:jsonrpc "2.0" :id id :result r})
+(defn- result-object
+  "A JSON-RPC result response for `id` carrying `r`."
+  [id r]
+  {:jsonrpc "2.0" :id id :result r})
 
 ;; JSON
 
@@ -311,12 +316,18 @@
     (if (= "ping" method) {} ::unknown)))
 
 (defn- modern-result
+  "Result `r` as a modern revision answers it: with a resultType
+   (complete unless `r` names one) and the server's info in `_meta`."
   [server r]
   (-> r
       (update :resultType #(or % "complete"))
       (assoc-in [:_meta meta-server-info] (:server-info server))))
 
 (defn- check-modern!
+  "Refuses a modern request whose `_meta` lacks the protocol version or
+   the client capabilities (-32602), names a revision the server does
+   not speak (-32022), or, over HTTP, whose mirrored headers differ from
+   its body (-32020); each with status 400."
   [method params headers]
   (let [version (get-in params ["_meta" meta-protocol-version])]
     (when-not (string? version)
@@ -329,6 +340,9 @@
     (when headers (check-headers! headers method params version))))
 
 (defn- modern
+  "The response to a modern request: `server/discover` from the server
+   map, any other method from its handler, -32601 with status 404 for a
+   method no handler answers."
   [server id method params request]
   (if (= "server/discover" method)
     (result-object id (modern-result server
@@ -342,6 +356,9 @@
       (result-object id (modern-result server r)))))
 
 (defn- legacy
+  "The response to a legacy request: `initialize` in the client's
+   revision when the server speaks it, else the newest, any other method
+   from its handler, -32601 for a method no handler answers."
   [server id method params request]
   (if (= "initialize" method)
     (result-object id (cond-> {:protocolVersion (let [asked (get params "protocolVersion")]
@@ -354,7 +371,10 @@
         (rpc-error! method-not-found (str "method not found: " method)))
       (result-object id r))))
 
-(defn- valid-id? [id] (or (string? id) (integer? id)))
+(defn- valid-id?
+  "Whether `id` is an id a request may carry: a string or an integer."
+  [id]
+  (or (string? id) (integer? id)))
 
 (defn handle-message
   "`{:response r :status s}` for one parsed JSON-RPC message `msg`
@@ -507,6 +527,8 @@
                               %))))
 
 (defn- refuse-arguments!
+  "Throws the ::invalid-tool-arguments refusal of a call of `tool-name`
+   for `parameter`, with `reason` and `message`."
   [tool-name reason parameter message]
   (throw (ex-info message {:type ::invalid-tool-arguments :reason reason :tool tool-name :parameter parameter})))
 
@@ -586,7 +608,10 @@
 
 ;; Servers
 
-(defn- invalid! [message] (throw (ex-info message {:type ::invalid-arguments})))
+(defn- invalid!
+  "Throws the ::invalid-arguments refusal with `message`."
+  [message]
+  (throw (ex-info message {:type ::invalid-arguments})))
 
 (defn- merge-capabilities
   "Capability maps merged key by key, maps within maps merged too, so
@@ -595,6 +620,8 @@
   (merge-with (fn [x y] (if (and (map? x) (map? y)) (merge-capabilities x y) y)) a b))
 
 (defn- check-feature!
+  "Refuses a feature that is no map of :capabilities (a map) and
+   :handlers (method names to functions)."
   [{:keys [capabilities handlers] :as feature}]
   (when-not (and (map? feature) (every? #{:capabilities :handlers} (keys feature)))
     (invalid! "a feature is a map of :capabilities and :handlers"))
@@ -605,6 +632,8 @@
     (invalid! "a feature's :handlers map method names to functions")))
 
 (defn- check-cache!
+  "Refuses caching hints other than nil or {:ttlMs n :cacheScope s},
+   n an int of at least 0 and s public or private."
   [cache]
   (when-not (or (nil? cache)
                 (and (map? cache) (= #{:ttlMs :cacheScope} (set (keys cache)))
