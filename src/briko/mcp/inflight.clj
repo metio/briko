@@ -1,0 +1,173 @@
+;; SPDX-FileCopyrightText: The briko Authors
+;; SPDX-License-Identifier: 0BSD
+
+(ns briko.mcp.inflight
+  "The requests a briko.mcp server is running, so a client can cancel
+   one and none runs without bound.
+
+   A registry is a value the application creates with `registry` and
+   hands to its transports and to `feature`. It holds at most
+   :max-requests running requests, each under a key of the session it
+   arrived on and its JSON-RPC id, with the briko.mcp.cancel token that
+   stops it. `start!` runs a request on a thread of its own under a
+   token with the registry's deadline and answers the outcome once the
+   request ends: its value, :cancelled when it was cancelled, or
+   :deadline when the deadline passed first. A request whose deadline
+   passes is abandoned: its token is cancelled, its slot is freed, and
+   whatever it returns later is dropped, so no answer is written for it
+   twice.
+
+   `feature` handles `notifications/cancelled`, as revisions 2025-11-25
+   and 2026-07-28 define it (basic/utilities/cancellation,
+   basic/patterns/cancellation): it cancels the request the notification
+   names on the session it arrived on, and ignores one it does not know,
+   as the specification asks.
+
+   Every refusal is an ex-info whose data carries a stable :type, one of
+   `refusal-types`."
+  (:require [briko.mcp.cancel :as cancel]))
+
+(set! *warn-on-reflection* true)
+
+(def refusal-types
+  "Every :type a refusal carries."
+  #{::invalid-arguments})
+
+(def defaults
+  "The bounds of a registry where the caller gives none: 64 running
+   requests, each for at most five minutes."
+  {:max-requests 64 :deadline-ms 300000})
+
+(defrecord Registry [running max-requests deadline-ms clock])
+
+(defn registry
+  "A registry without running requests. `opts` overrides `defaults` and
+   may name a :clock for the tokens (see briko.mcp.cancel/token). Other
+   options and bounds that are no positive ints are refused with
+   ::invalid-arguments."
+  ([] (registry nil))
+  ([opts]
+   (when-not (or (nil? opts) (and (map? opts) (every? #{:max-requests :deadline-ms :clock} (keys opts))))
+     (throw (ex-info "a registry takes :max-requests, :deadline-ms and :clock" {:type ::invalid-arguments})))
+   (let [{:keys [max-requests deadline-ms clock]} (merge defaults opts)]
+     (when-not (and (int? max-requests) (pos? (long max-requests)) (int? deadline-ms) (pos? (long deadline-ms)))
+       (throw (ex-info ":max-requests and :deadline-ms must be positive ints" {:type ::invalid-arguments})))
+     (->Registry (atom {}) max-requests deadline-ms clock))))
+
+(defn registry?
+  "Whether `x` is a registry from `registry`."
+  [x]
+  (instance? Registry x))
+
+(defn- check-registry!
+  "Refuses `reg` when it did not come from `registry`."
+  [reg]
+  (when-not (registry? reg)
+    (throw (ex-info "expected a registry from briko.mcp.inflight/registry" {:type ::invalid-arguments}))))
+
+(defn running
+  "The keys of the requests `reg` holds now."
+  [reg]
+  (check-registry! reg)
+  (set (keys @(:running reg))))
+
+(defn cancel!
+  "Cancels the request under `key` for `why`, when `reg` holds it.
+   Returns whether it did."
+  [reg key why]
+  (check-registry! reg)
+  (if-let [t (get @(:running reg) key)]
+    (cancel/cancel! t why)
+    false))
+
+(defn cancel-all!
+  "Cancels every request `reg` holds for `why`, as a transport that
+   closes does."
+  [reg why]
+  (check-registry! reg)
+  (run! #(cancel/cancel! % why) (vals @(:running reg))))
+
+(defn- spawn!
+  "Runs `f` on a new daemon thread, delivering its value, or the
+   Throwable it threw, to the returned promise."
+  [f]
+  (let [p (promise)]
+    (doto (Thread. ^Runnable (fn []
+                               (deliver p (try (f)
+                                               ;; Delivered to the waiting transport, which
+                                               ;; answers it as briko.mcp answers any failure.
+                                               #_{:splint/disable [lint/catch-throwable]}
+                                               (catch Throwable e e))))
+                   "briko-mcp-request")
+      (.setDaemon true)
+      (.start))
+    p))
+
+(defn start!
+  "Runs `(f token)` for the request under `key` on a thread of its own,
+   where token is a briko.mcp.cancel token with the registry's deadline
+   and the :parent of `opts` (a token) as its parent. Returns :busy when
+   the registry holds its :max-requests already, :duplicate when a
+   request runs under `key`, and otherwise a promise of the outcome,
+   which is also handed to the :on-outcome function of `opts`, when
+   given, before the promise is delivered:
+   `{:outcome :done :value v}`, `{:outcome :failed :error e}` for a
+   Throwable f threw, `{:outcome :cancelled :reason r}` when the token
+   was cancelled by `cancel!` or its parent, or `{:outcome :deadline}`
+   when the deadline passed before f returned. The key is free again
+   once the outcome is delivered."
+  [reg key f {:keys [parent on-outcome] :as opts}]
+  (check-registry! reg)
+  (when-not (fn? f) (throw (ex-info "start! runs a function" {:type ::invalid-arguments})))
+  (when-not (or (nil? opts) (and (map? opts) (every? #{:parent :on-outcome} (keys opts))))
+    (throw (ex-info "start! takes :parent and :on-outcome" {:type ::invalid-arguments})))
+  (when-not (or (nil? on-outcome) (fn? on-outcome))
+    (throw (ex-info ":on-outcome must be a function" {:type ::invalid-arguments})))
+  (let [{:keys [running max-requests deadline-ms clock]} reg
+        t (cancel/token (cond-> {:deadline-ms deadline-ms}
+                          parent (assoc :parent parent)
+                          clock (assoc :clock clock)))
+        admitted (volatile! nil)]
+    (swap! running (fn [m]
+                     (cond
+                       (contains? m key) (do (vreset! admitted :duplicate) m)
+                       (<= (long max-requests) (count m)) (do (vreset! admitted :busy) m)
+                       :else (do (vreset! admitted :ok) (assoc m key t)))))
+    (if-not (= :ok @admitted)
+      @admitted
+      (let [result (spawn! #(f t))
+            outcome (promise)]
+        (spawn! (fn []
+                  (let [v (loop []
+                            (let [ms (cancel/remaining-ms t)
+                                  v (deref result (min 50 (long (or ms 50))) ::waiting)]
+                              (cond
+                                (not= ::waiting v) v
+                                (= :deadline (cancel/reason t)) ::deadline
+                                :else (recur))))]
+                    (swap! running #(if (identical? t (get % key)) (dissoc % key) %))
+                    (let [o (cond
+                              (= ::deadline v) (do (cancel/cancel! t :deadline) {:outcome :deadline})
+                              (and (cancel/cancelled? t) (not= :deadline (cancel/reason t)))
+                              {:outcome :cancelled :reason (cancel/reason t)}
+                              (instance? Throwable v) {:outcome :failed :error v}
+                              :else {:outcome :done :value v})]
+                      (try (when on-outcome (on-outcome o))
+                           (finally (deliver outcome o)))))))
+        outcome))))
+
+(defn feature
+  "The feature that cancels a request of `reg` when its client sends
+   `notifications/cancelled` naming it: the request under the key of the
+   notification's session (:session of the request map, nil on a
+   transport without sessions) and its requestId, for the reason it
+   names. A notification naming no running request is ignored."
+  [reg]
+  (check-registry! reg)
+  {:notifications
+   {"notifications/cancelled"
+    (fn [params request]
+      (let [id (get params "requestId")
+            why (get params "reason")]
+        (when (or (string? id) (integer? id))
+          (cancel! reg [(:session request) id] (if (string? why) why :cancelled)))))}})

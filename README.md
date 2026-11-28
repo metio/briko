@@ -195,7 +195,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (ssh-sign/with-temporary-key (fn [{:keys [key-file]}] (ssh-sign/sign-bytes key-file message-bytes "my-app-batch")))
 ```
 
-- `briko.mcp` handles the messages of a Model Context Protocol server, whatever carries them: the legacy `initialize` handshake and the modern revisions whose every request names its version and capabilities in `_meta`, the header check of modern Streamable HTTP requests (including the `Mcp-Param-*` headers of tool parameters annotated with `x-mcp-header`) and of the legacy `MCP-Protocol-Version` header, and request dispatch. It speaks revision 2026-07-28 and the legacy revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, answering `initialize` in the client's revision when it is one of them, and lists all of them in `server/discover`. A server is composed from features, each a map of capabilities and method handlers: `tools` builds the feature of a tool registry, and checks every call against the tool's input schema (unknown, missing and mistyped parameters, and any other keyword `briko.json-schema` validates, are a tool error the model can correct) before the tool runs, and checks the structured content of a tool with an `outputSchema` against it (a result that does not fit answers -32603); `briko.skill-catalog` builds the one of a skill catalog. Every list answers in one page and refuses a cursor with -32602, and every cacheable result carries the server's `:cache` hints (`ttlMs`, `cacheScope`). A notification gets no response, and a failing handler answers with a JSON-RPC error instead of ending the session. Messages are read and written by `briko.json`: a message, as text or as bytes, is exactly one JSON value of valid UTF-8 within `:max-message-bytes` (16 MiB by default), without duplicate keys, nesting over 64 levels or number literals over 100 characters, and anything else answers -32700 with a message and `data.rule` naming the rule it broke, never the text. `write-response` writes an answer with hidden code points escaped, and answers -32603 for a result JSON cannot hold. `briko.mcp.stdio` and `briko.mcp.http` carry the messages.
+- `briko.mcp` handles the messages of a Model Context Protocol server, whatever carries them: the legacy `initialize` handshake and the modern revisions whose every request names its version and capabilities in `_meta`, the header check of modern Streamable HTTP requests (including the `Mcp-Param-*` headers of tool parameters annotated with `x-mcp-header`) and of the legacy `MCP-Protocol-Version` header, and request dispatch. It speaks revision 2026-07-28 and the legacy revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, answering `initialize` in the client's revision when it is one of them, and lists all of them in `server/discover`. A server is composed from features, each a map of capabilities, method handlers, notification handlers and a `:context` function every request passes through before its handler: `tools` builds the feature of a tool registry, and checks every call against the tool's input schema (unknown, missing and mistyped parameters, and any other keyword `briko.json-schema` validates, are a tool error the model can correct) before the tool runs, and checks the structured content of a tool with an `outputSchema` against it (a result that does not fit answers -32603); `briko.skill-catalog` builds the one of a skill catalog. Every list answers in one page and refuses a cursor with -32602, and every cacheable result carries the server's `:cache` hints (`ttlMs`, `cacheScope`). A notification gets no response, and a failing handler answers with a JSON-RPC error instead of ending the session. Messages are read and written by `briko.json`: a message, as text or as bytes, is exactly one JSON value of valid UTF-8 within `:max-message-bytes` (16 MiB by default), without duplicate keys, nesting over 64 levels or number literals over 100 characters, and anything else answers -32700 with a message and `data.rule` naming the rule it broke, never the text. `write-response` writes an answer with hidden code points escaped, and answers -32603 for a result JSON cannot hold. `briko.mcp.stdio` and `briko.mcp.http` carry the messages.
 
 ```clojure
 (require '[briko.mcp :as mcp])
@@ -244,6 +244,8 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (stdio/serve server {:max-message-bytes 1048576})
 ```
 
+  With an `:inflight` registry, every request runs on a thread of its own while the next line is read, a handler's notifications are written as lines before its answer, `notifications/cancelled` reaches the request it names, and a request past the registry's deadline answers -32603. With a `:sessions` registry, the connection is one legacy session. `briko.mcp.stdio.fake/pipe` feeds lines while the server runs.
+
 - `briko.mcp.http` answers one request on a Streamable HTTP endpoint, for any HTTP server: `exchange` takes `{:method :headers :body}` and returns `{:status :headers :body}`. It runs the caller's `:guard` first, answers 405 to anything but POST and 413 to a body over `:max-message-bytes`, and a notification 202 without a body; `:new-session` sets `Mcp-Session-Id` on a legacy `initialize`. The guard composes from `briko.loopback`.
 
 ```clojure
@@ -253,6 +255,33 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (http/exchange server {:method "POST" :headers lower-cased-headers :body input-stream}
                {:guard #(or (loopback/guard cfg %) (loopback/bearer-refusal token %))
                 :max-message-bytes 1048576})
+```
+
+  `serve!` answers the same requests through a `Responder` the caller implements over its HTTP server (`briko.mcp.http.fake/responder` in tests). A request whose handler sends notifications is answered with an event stream, when the client takes one: the notifications, then the response. A `:signal` token the caller cancels on disconnect cancels a modern request, as does a stream the client has closed, and `:inflight` lets a `notifications/cancelled` in another POST reach a running request. With `:sessions`, a legacy `initialize` mints `Mcp-Session-Id`, other legacy requests must name a live session (400 without one, 404 for an unknown one), and DELETE ends it.
+
+```clojure
+(http/serve! server request responder
+             {:guard (constantly nil) :inflight registry :sessions sessions :signal disconnect-token})
+```
+
+- `briko.mcp.cancel` is the cancellation token a request runs under: cancelled by `cancel!` with the first reason kept, by its deadline, or by its parent. A handler reads `briko.mcp/cancelled?` between steps; `briko.mcp/notify!` and `briko.mcp/progress!` (which sends `notifications/progress` for the request's `progressToken`, refusing a progress that does not increase) stop sending once it is cancelled.
+- `briko.mcp.inflight` is the bounded registry of running requests the transports share (`:max-requests`, `:deadline-ms`), and `feature` handles `notifications/cancelled` by cancelling the request it names on the session it arrived on, ignoring an unknown one.
+- `briko.mcp.session` is the bounded registry of legacy sessions (`:max-sessions`, least recently used ended first) where features keep per-session state.
+- `briko.mcp.logging` builds the logging feature: a modern request names its level in `_meta` (`io.modelcontextprotocol/logLevel`), a legacy client sets it with `logging/setLevel` for its session, and `log!` sends `notifications/message` at or above that level through a token-bucket `limiter`.
+
+```clojure
+(require '[briko.mcp.inflight :as inflight] '[briko.mcp.logging :as logging] '[briko.mcp.session :as session])
+
+(def registry (inflight/registry {:max-requests 32 :deadline-ms 60000}))
+(def sessions (session/registry {:max-sessions 16}))
+(def server (mcp/server {:server-info {:name "demo" :version "1"}
+                         :features [(inflight/feature registry)
+                                    (logging/feature {:sessions sessions :limiter (logging/limiter)})
+                                    (mcp/tools [{:name "slow" :inputSchema {:type "object"}
+                                                 :call (fn [_ request]
+                                                         (mcp/progress! request 1 {:total 2})
+                                                         (logging/log! request "info" "halfway")
+                                                         {:text (if (mcp/cancelled? request) "stopped" "done")})}])]}))
 ```
 
 - `briko.skill-catalog` builds the catalog an MCP server serves through the Skills extension from each skill's files (a map of relative path to bytes the caller loads), and serves it as a `briko.mcp` feature: `skills/list` and `skills/get` with each manifest signed by the caller's function and the last 64 signatures remembered, `resources/list` and `resources/read` for clients without the extension. A read is an exact lookup in memory, and an unknown URI answers -32602 naming it. A skill is refused with a stable `:code` when its name or a path is outside the manifest grammar, its SKILL.md is missing or not UTF-8, the frontmatter names another skill or no description, or it exceeds the caller's limits. The frontmatter is read in a strict YAML subset: plain one-line `key: value` scalars in file order, refusing quotes, indicators, comments, padding, control characters, duplicate keys and values YAML would read as another type (`true`, `1.5`, `2026-11-28`).

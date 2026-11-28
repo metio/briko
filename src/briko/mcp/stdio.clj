@@ -20,7 +20,9 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [briko.mcp :as mcp])
+  (:require [briko.mcp :as mcp]
+            [briko.mcp.inflight :as inflight]
+            [briko.mcp.session :as session])
   (:import (java.io ByteArrayOutputStream InputStream OutputStream)
            (java.nio.charset StandardCharsets)))
 
@@ -111,32 +113,114 @@
            :message (format "parse error: the input is larger than %d bytes" limit)
            :data {:rule "too-large"}}})
 
+(defn- error-answer
+  "A JSON-RPC error response for `id` with `code` and `message`."
+  [id code message data]
+  {:jsonrpc "2.0" :id id :error (cond-> {:code code :message message} data (assoc :data data))})
+
+(defn- outcome-answer
+  "The response a request's briko.mcp.inflight outcome `o` writes for
+   `id`, or nil when it writes none: a cancelled request is answered
+   nothing, as the specification asks."
+  [id o]
+  (case (:outcome o)
+    :done (:response (:value o))
+    :failed (error-answer id mcp/internal-error "internal error: the request failed" nil)
+    :deadline (error-answer id mcp/internal-error "internal error: the request ran past its deadline" {:reason "deadline"})
+    :cancelled nil))
+
+(defn- wait-until-idle
+  "Waits until `reg` runs no request or `ms` milliseconds passed."
+  [reg ^long ms]
+  (let [until (+ (System/currentTimeMillis) ms)]
+    (while (and (seq (inflight/running reg)) (< (System/currentTimeMillis) until))
+      (Thread/sleep 10))))
+
 (defn serve
   "Answers one JSON-RPC message per line of input with `server` (from
    briko.mcp/server), one answer per line of output, until the input
-   ends. A notification writes nothing. `opts`: :port, a `Port`
-   (`system-port` unless given); :max-message-bytes, the longest line in
-   bytes (briko.mcp/defaults unless given). Other options, a :port that
-   is no Port and a :max-message-bytes that is no positive int below
-   Integer/MAX_VALUE are refused with ::invalid-arguments."
+   ends. A notification writes nothing. A handler's notifications about
+   its request (briko.mcp/notify!, progress!, briko.mcp.logging/log!)
+   are written as lines of their own before its answer; writes never
+   interleave.
+
+   `opts`:
+   - :port, a `Port` (`system-port` unless given);
+   - :max-message-bytes, the longest line in bytes (briko.mcp/defaults
+     unless given);
+   - :inflight, a briko.mcp.inflight registry. With it every request
+     runs on a thread of its own, the next line is read while it runs,
+     `notifications/cancelled` reaches it (when the server registers
+     briko.mcp.inflight/feature over the same registry), answers arrive
+     in the order requests finish, and a request past the registry's
+     deadline answers -32603. A request beyond the registry's bound
+     answers -32603 at once, and one reusing the id of a running request
+     -32600. Without it, requests run one after another on this thread.
+   - :sessions, a briko.mcp.session registry: the connection is one
+     legacy session, opened when serve starts and closed when it ends.
+   - :shutdown-ms, how long serve lets running requests finish once the
+     input ended, before it cancels those still running (1000 unless
+     given).
+
+   Other options, a :port that is no Port, a registry of another kind
+   and bounds that are no positive ints are refused with
+   ::invalid-arguments."
   ([server] (serve server nil))
   ([server opts]
    (when-not (or (nil? opts) (map? opts))
      (throw (ex-info "the options must be a map" {:type ::invalid-arguments})))
-   (when-let [unknown (seq (remove #{:port :max-message-bytes} (keys opts)))]
+   (when-let [unknown (seq (remove #{:port :max-message-bytes :inflight :sessions :shutdown-ms} (keys opts)))]
      (throw (ex-info (str "unknown options " (pr-str (vec unknown))) {:type ::invalid-arguments :unknown (vec unknown)})))
-   (let [{:keys [port max-message-bytes]} (merge {:max-message-bytes (:max-message-bytes mcp/defaults)} opts)]
+   (let [{:keys [port max-message-bytes inflight sessions shutdown-ms]}
+         (merge {:max-message-bytes (:max-message-bytes mcp/defaults) :shutdown-ms 1000} opts)]
      (when-not (and (int? max-message-bytes) (< 0 (long max-message-bytes) Integer/MAX_VALUE))
        (throw (ex-info ":max-message-bytes must be a positive int below Integer/MAX_VALUE"
                        {:type ::invalid-arguments :option :max-message-bytes})))
      (when-not (or (nil? port) (satisfies? Port port))
        (throw (ex-info ":port must be a briko.mcp.stdio/Port" {:type ::invalid-arguments :option :port})))
+     (when-not (or (nil? inflight) (inflight/registry? inflight))
+       (throw (ex-info ":inflight must come from briko.mcp.inflight/registry" {:type ::invalid-arguments :option :inflight})))
+     (when-not (or (nil? sessions) (session/registry? sessions))
+       (throw (ex-info ":sessions must come from briko.mcp.session/registry" {:type ::invalid-arguments :option :sessions})))
+     (when-not (and (int? shutdown-ms) (pos? (long shutdown-ms)))
+       (throw (ex-info ":shutdown-ms must be a positive int" {:type ::invalid-arguments :option :shutdown-ms})))
      (let [port (or port (system-port))
-           next-line (line-reader port max-message-bytes)]
-       (loop []
-         (when-let [l (next-line)]
-           (when-let [response (if (= ::too-long l)
-                                 (too-long-answer max-message-bytes)
-                                 (:response (mcp/handle-line server l {:max-message-bytes max-message-bytes})))]
-             (write-line port (mcp/write-response response)))
-           (recur)))))))
+           lock (Object.)
+           write! (fn [msg] (let [line (mcp/write-response msg)] (locking lock (write-line port line))) true)
+           sid (when sessions (session/open! sessions))
+           next-line (line-reader port max-message-bytes)
+           opts-for (fn [emit] {:max-message-bytes max-message-bytes :emit emit :session sid})]
+       (try
+         (loop []
+           (when-let [l (next-line)]
+             (cond
+               (= ::too-long l) (write! (too-long-answer max-message-bytes))
+
+               (nil? inflight)
+               (when-let [response (:response (mcp/handle-line server l (opts-for write!)))]
+                 (write! response))
+
+               :else
+               (let [msg (mcp/read-json l {:max-message-bytes max-message-bytes})
+                     {:keys [kind id]} (if (= ::mcp/unreadable msg) {:kind :other} (mcp/classify msg))]
+                 (if-not (= :request kind)
+                   (when-let [response (:response (mcp/handle-line server l (opts-for write!)))]
+                     (write! response))
+                   (let [open? (volatile! true)
+                         emit (fn [m] (and @open? (write! m)))
+                         started (inflight/start! inflight [sid id]
+                                                  (fn [token] (mcp/handle-message server msg (assoc (opts-for emit) :signal token)))
+                                                  {:on-outcome (fn [o]
+                                                                 (vreset! open? false)
+                                                                 (when-let [r (outcome-answer id o)] (write! r)))})]
+                     (case started
+                       :busy (write! (error-answer id mcp/internal-error "internal error: too many requests in flight" {:reason "busy"}))
+                       :duplicate (write! (error-answer id mcp/invalid-request "invalid request: a request with this id is in flight" nil))
+                       nil)))))
+             (recur)))
+         (finally
+           (when inflight
+             (wait-until-idle inflight shutdown-ms)
+             (inflight/cancel-all! inflight :closed)
+             (wait-until-idle inflight 100))
+           (when sid (session/close! sessions sid))))))))

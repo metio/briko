@@ -25,17 +25,25 @@
      `server/discover`); `{:ttlMs 0 :cacheScope \"private\"}` unless
      given, which tells a client to cache nothing.
    - :features, a sequence of features. A feature is a map of
-     :capabilities, merged into what both eras announce, and :handlers,
-     method name to `(fn [params request] result)`. `tools` builds the
+     :capabilities, merged into what both eras announce; :handlers,
+     method name to `(fn [params request] result)`; :notifications,
+     notification method to `(fn [params request] _)`; and :context,
+     `(fn [request params] request)`, which every request passes through
+     before its handler, and which may refuse it. `tools` builds the
      feature of a tool registry, briko.mcp.prompts the one of a prompt
-     registry, briko.mcp.completion the one of argument completion, and
-     briko.skill-catalog the one of a skill catalog.
+     registry, briko.mcp.completion the one of argument completion,
+     briko.mcp.logging the one of logging, briko.mcp.inflight the one of
+     cancellation, and briko.skill-catalog the one of a skill catalog.
    - :capabilities and :handlers, a feature of the server's own.
 
    `params` is the message's params (string keys, as parsed); `request` is
-   `{:era :legacy|:modern :id … :method … :headers …}`, where :headers is
-   nil on stdio. Two features answering one method are refused when the
-   server is built. `ping` is answered without a handler in the legacy
+   `{:era :legacy|:modern :id … :method … :headers … :meta … :session …
+   :emit … :signal …}`, where :headers is nil on stdio, :meta is the
+   params' `_meta`, :session the legacy session's key, :emit the
+   transport's way to send a notification about the request (`notify!`,
+   `progress!`), and :signal its briko.mcp.cancel token (`cancelled?`).
+   Two features answering one method or notification are refused when
+   the server is built. `ping` is answered without a handler in the legacy
    era (revision 2026-07-28 removed it), and `resources/templates/list`
    (with no templates) when the capabilities name :resources.
 
@@ -52,8 +60,9 @@
    result. Any other exception, an Error included, answers -32603, so the
    session survives whatever the client sends.
 
-   Notifications (messages without an `id`) never get a response and run
-   no handler. Over HTTP the caller answers 202 for one that was
+   Notifications (messages without an `id`) never get a response; one runs
+   the :notifications handler a feature registered for it, if any. Over
+   HTTP the caller answers 202 for one that was
    accepted; a modern notification that fails the `_meta` or header
    checks carries the status of the refusal.
 
@@ -75,6 +84,7 @@
    `write-response`."
   (:require [briko.json :as json]
             [briko.json-schema :as json-schema]
+            [briko.mcp.cancel :as cancel]
             [clojure.math :as math]
             [clojure.string :as str])
   (:import (clojure.lang ExceptionInfo)
@@ -401,6 +411,76 @@
         (rpc-error! method-not-found (str "method not found: " method)))
       (result-object id r))))
 
+(def ^:private never
+  "The token of a request no one can cancel."
+  (cancel/token))
+
+(defn- notify-features
+  "Runs the :notifications handler of `method`, if a feature registered
+   one. A notification is answered nothing, so whatever the handler
+   throws is dropped."
+  [server method params request]
+  (when-let [f (get (:notifications server) method)]
+    (try (f params request)
+         ;; Notifications are fire and forget: no failure may reach the client.
+         #_{:splint/disable [lint/catch-throwable]}
+         (catch Throwable _ nil))))
+
+(defn classify
+  "What a parsed message is, for a transport deciding how to run it:
+   `{:kind :request :id id :method m}` for a request with a valid id,
+   `{:kind :notification :method m}` for a notification, and
+   `{:kind :other}` for anything else, which handle-message answers at
+   once."
+  [msg]
+  (let [{:strs [jsonrpc id method]} (when (map? msg) msg)]
+    (cond
+      (not (and (= "2.0" jsonrpc) (string? method))) {:kind :other}
+      (not (contains? msg "id")) {:kind :notification :method method}
+      (or (string? id) (integer? id)) {:kind :request :id id :method method}
+      :else {:kind :other})))
+
+(defn cancelled?
+  "Whether the request a handler runs for has been cancelled: by its
+   client, by its deadline or by its transport closing. A handler that
+   runs long reads it between steps and returns early; what it returns
+   then is dropped."
+  [request]
+  (cancel/cancelled? (or (:signal request) never)))
+
+(defn notify!
+  "Sends the notification `method` with `params` about the request a
+   handler runs for, through the transport's :emit: on its SSE response
+   stream over Streamable HTTP, on stdout over stdio. Returns whether it
+   was sent: never once the request is cancelled, and never where the
+   transport cannot carry it."
+  [request method params]
+  (boolean (and (not (cancelled? request))
+                ((or (:emit request) (constantly false)) {:jsonrpc "2.0" :method method :params params}))))
+
+(defn progress!
+  "Sends `notifications/progress` for the request a handler runs for,
+   when its `_meta` carries a progressToken (a string or an integer), as
+   revisions 2025-11-25 and 2026-07-28 define progress. `progress` is a
+   number that must exceed the last one sent for the request; `opts`:
+   :total, a number, and :message, a string. Returns whether it was
+   sent: never without a token, for a progress that does not increase,
+   or once the request is cancelled."
+  ([request progress] (progress! request progress nil))
+  ([request progress {:keys [total message]}]
+   (let [token (get (:meta request) "progressToken")
+         last-sent (::progress request)]
+     (when-not (and (number? progress) (or (nil? total) (number? total)) (or (nil? message) (string? message)))
+       (throw (ex-info "progress! takes a number, and a number :total and string :message" {:type ::invalid-arguments})))
+     (boolean
+      (and (or (string? token) (integer? token))
+           (or (nil? last-sent) (nil? @last-sent) (< (double @last-sent) (double progress)))
+           (notify! request "notifications/progress"
+                    (cond-> {:progressToken token :progress progress}
+                      total (assoc :total total)
+                      message (assoc :message message)))
+           (do (when last-sent (vreset! last-sent progress)) true))))))
+
 (defn- valid-id?
   "Whether `id` is an id a request may carry: a string or an integer."
   [id]
@@ -411,9 +491,20 @@
    (string keys, as briko.json reads JSON): r is the response map, nil for
    a notification, and s the HTTP status it calls for. `opts`:
    :headers, the HTTP request's headers as lower-case names to a string
-   or a collection of strings; nil or absent on stdio."
+   or a collection of strings, nil or absent on stdio; :emit, the
+   function a handler sends a notification about its request through
+   (see `notify!`), which returns whether it was sent; :signal, the
+   briko.mcp.cancel token of the request (see `cancelled?`); :session,
+   the key of the legacy session the message arrived on. A transport
+   fills them; a caller that leaves them out gets a request whose
+   notifications go nowhere and which is never cancelled.
+
+   A notification runs the handler a feature registered for its method
+   under :notifications, if any, and is answered nothing whatever that
+   handler does. A request passes through every feature's :context
+   function before its handler runs."
   ([server msg] (handle-message server msg nil))
-  ([server msg {:keys [headers]}]
+  ([server msg {:keys [headers emit signal session]}]
    (if-not (map? msg)
      {:response (error-object nil invalid-request "invalid request: not a JSON object" nil) :status 200}
      (let [{:strs [id method params]} msg
@@ -436,14 +527,23 @@
 
            :else
            (let [params (or params {})
-                 request {:era era :id id :method method :headers headers}]
+                 meta (get params "_meta")
+                 request {:era era :id id :method method :headers headers
+                          :meta (if (map? meta) meta {})
+                          :session session
+                          :emit (or emit (constantly false))
+                          :signal (or signal never)
+                          ::progress (volatile! nil)}]
              (if (= :modern era)
                (check-modern! method params headers)
                (when headers (check-legacy-header! headers)))
              (cond
-               notification? {:response nil :status 202}
-               (= :modern era) {:response (modern server id method params request) :status 200}
-               :else {:response (legacy server id method params request) :status 200})))
+               notification? (do (notify-features server method params request)
+                                 {:response nil :status 202})
+               :else (let [request (reduce (fn [r f] (f r params)) request (:contexts server))]
+                       (if (= :modern era)
+                         {:response (modern server id method params request) :status 200}
+                         {:response (legacy server id method params request) :status 200})))))
          ;; The protocol boundary: any failure, an Error included, becomes
          ;; a JSON-RPC error answer instead of ending the session.
          #_{:splint/disable [lint/catch-throwable]}
@@ -462,16 +562,17 @@
   "`{:response r :status s}` for one JSON-RPC message, as a String or as
    a byte array of UTF-8, as handle-message answers it. A message that
    briko.json refuses (see the namespace doc), bytes that are not valid
-   UTF-8 included, answers -32700 with a null id. `opts`: :headers, as
-   handle-message takes them; :max-message-bytes."
+   UTF-8 included, answers -32700 with a null id. `opts`: :headers,
+   :emit, :signal and :session, as handle-message takes them;
+   :max-message-bytes."
   ([server line] (handle-line server line nil))
   ([server line opts]
-   (let [{:keys [max-message-bytes headers]} (options opts #{:headers :max-message-bytes})
+   (let [{:keys [max-message-bytes] :as opts} (options opts #{:headers :max-message-bytes :emit :signal :session})
          msg (read-message line max-message-bytes)]
      (if (instance? Throwable msg)
        (let [data (ex-data msg)]
          (parse-error-answer (ex-message msg) (name (:type data)) data))
-       (handle-message server msg {:headers headers})))))
+       (handle-message server msg (dissoc opts :max-message-bytes))))))
 
 ;; Tools
 
@@ -788,11 +889,18 @@
   (merge-with (fn [x y] (if (and (map? x) (map? y)) (merge-capabilities x y) y)) a b))
 
 (defn- check-feature!
-  "Refuses a feature that is no map of :capabilities (a map) and
-   :handlers (method names to functions)."
+  "Refuses a feature that is no map of :capabilities (a map), :handlers
+   and :notifications (method names to functions) and :context (a
+   function)."
   [{:keys [capabilities handlers] :as feature}]
-  (when-not (and (map? feature) (every? #{:capabilities :handlers} (keys feature)))
-    (invalid! "a feature is a map of :capabilities and :handlers"))
+  (when-not (and (map? feature) (every? #{:capabilities :handlers :notifications :context} (keys feature)))
+    (invalid! "a feature is a map of :capabilities, :handlers, :notifications and :context"))
+  (when-not (or (nil? (:notifications feature))
+                (and (map? (:notifications feature)) (every? string? (keys (:notifications feature)))
+                     (every? fn? (vals (:notifications feature)))))
+    (invalid! "a feature's :notifications map method names to functions"))
+  (when-not (or (nil? (:context feature)) (fn? (:context feature)))
+    (invalid! "a feature's :context is a function"))
   (when-not (or (nil? capabilities) (map? capabilities))
     (invalid! "a feature's :capabilities must be a map"))
   (when-not (or (nil? handlers)
@@ -811,11 +919,11 @@
 
 (defn server
   "A server from `opts` (see the namespace doc): the capabilities of
-   every feature merged, the handlers of every feature joined, and the
-   caching hints. Refused with ::invalid-arguments: a key outside the
-   documented ones, :server-info without a :name, instructions that are
-   no string, an invalid :cache or feature, and two features answering
-   one method."
+   every feature merged, the handlers, notification handlers and
+   contexts of every feature joined, and the caching hints. Refused with
+   ::invalid-arguments: a key outside the documented ones, :server-info
+   without a :name, instructions that are no string, an invalid :cache
+   or feature, and two features answering one method or notification."
   [{:keys [server-info instructions cache capabilities handlers features] :as opts}]
   (when-not (map? opts) (invalid! "a server is built from a map"))
   (when-let [unknown (seq (remove #{:server-info :instructions :cache :capabilities :handlers :features} (keys opts)))]
@@ -834,11 +942,18 @@
                            (invalid! (str "two features answer " (str/join ", " (sort twice)))))
                          (merge acc handlers))
                        {} all)
+        notifications (reduce (fn [acc {:keys [notifications]}]
+                                (when-let [twice (seq (filter #(contains? acc %) (keys notifications)))]
+                                  (invalid! (str "two features handle " (str/join ", " (sort twice)))))
+                                (merge acc notifications))
+                              {} all)
         caps (reduce merge-capabilities {} (keep :capabilities all))
         resources? (or (contains? caps :resources) (contains? caps "resources"))]
     (cond-> {:server-info server-info
              :cache (or cache default-cache)
              :capabilities caps
+             :notifications notifications
+             :contexts (vec (keep :context all))
              :handlers (cond-> joined
                          (and resources? (not (contains? joined "resources/templates/list")))
                          (assoc "resources/templates/list" (fn [_ _] {:resourceTemplates []})))}
