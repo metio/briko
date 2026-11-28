@@ -284,6 +284,16 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
       (:too-large loopback/refusals)))
 ```
 
+- `briko.concurrent` runs a function over items, or a collection of thunks, on at most `:parallelism` threads at once (two more than the processors by default, as `pmap`), and returns the results in input order. It starts one worker thread per slot, never one per item, and a bound of one runs in the calling thread. The first failure in input order is rethrown as the function threw it, never wrapped in an `ExecutionException`, once the items in flight have finished, and no item starts after a failure. A caller that wants every item's outcome catches inside the function. An interrupted caller starts no further item, interrupts the workers and throws `InterruptedException`.
+
+```clojure
+(require '[briko.concurrent :as concurrent])
+
+(concurrent/map-all fetch! repositories {:parallelism 4})          ;; => [result …] in order, or the first failure thrown
+(concurrent/map-all #(try {:value (update! %)} (catch Exception e {:failed (ex-message e)})) repositories {:parallelism 4})
+(concurrent/values {:pods #(get-pods ctx) :events #(get-events ctx)}) ;; => {:pods … :events …}
+```
+
 ## Cryptography
 
 briko implements no cryptographic primitive. Hashes and signature checks are the JDK's (`java.security`: SHA-256, SHA-512, Ed25519), and signing is OpenSSH's (`ssh-keygen`), so briko never reads a private key. What briko implements itself is the parsing of the SSHSIG wire format and of allowed-signers lines, and the assembly of the bytes a signature covers. Its tests check those verdicts against `ssh-keygen` on signatures `ssh-keygen` made.
