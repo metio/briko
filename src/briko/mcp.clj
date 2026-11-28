@@ -62,16 +62,14 @@
    carries cheshire, and a native image must require `cheshire.core` and
    `cheshire.factory` where it is built.
 
-   `serve-stdio` answers over stdin and stdout and holds at most
-   :max-message-bytes characters of a line in memory. The HTTP binding
-   (authentication, origin checks, body limits, sessions) stays with the
-   caller, because com.sun.net.httpserver is not in babashka; it reads
-   with `handle-line` and writes with `write-response`."
+   briko.mcp.stdio carries messages over stdin and stdout, and
+   briko.mcp.http over a Streamable HTTP endpoint of whatever HTTP server
+   the caller runs; both read with `handle-line` and write with
+   `write-response`."
   (:require [briko.json :as json]
             [clojure.math :as math]
             [clojure.string :as str])
   (:import (clojure.lang ExceptionInfo)
-           (java.io Reader)
            (java.nio.charset StandardCharsets)
            (java.util Base64)))
 
@@ -162,7 +160,7 @@
 ;; JSON
 
 (def defaults
-  "The options `handle-line`, `read-json` and `serve-stdio` use where the
+  "The options `handle-line` and `read-json` use where the
    caller gives none.
 
    - :max-message-bytes, the longest message in UTF-8 bytes: 16 MiB."
@@ -675,77 +673,3 @@
                          (and resources? (not (contains? joined "resources/templates/list")))
                          (assoc "resources/templates/list" (fn [_ _] {:resourceTemplates []})))}
       instructions (assoc :instructions instructions))))
-
-(defn- line-reader
-  "A function returning the next line of `r` on each call: the line
-   without its newline (and a carriage return before it), ::too-long for
-   a line of more than `limit` characters, or nil once `r` ends. It holds
-   at most `limit` characters of a line plus one read buffer; the rest of
-   a line that is too long is read and dropped. A line of more than
-   `limit` characters has more than `limit` UTF-8 bytes, since no
-   character takes fewer bytes than UTF-16 units."
-  [^Reader r ^long limit]
-  (let [buf (char-array 8192)
-        pending (StringBuilder.)
-        state (volatile! {:scanned 0 :skipping? false :ended? false})
-        take! (fn [^long end]
-                ;; what pending holds up to end, dropping one more
-                ;; character (the newline), and giving back the capacity
-                ;; a long line left behind
-                (let [text (.substring pending 0 end)]
-                  (.delete pending 0 (min (.length pending) (inc end)))
-                  (when (> (.capacity pending) 65536) (.trimToSize pending))
-                  (vswap! state assoc :scanned 0 :skipping? false)
-                  text))]
-    (fn next-line []
-      (let [{:keys [scanned skipping? ended?]} @state
-            nl (.indexOf pending "\n" (int scanned))]
-        (cond
-          (>= nl 0)
-          (let [text (take! nl)
-                text (if (str/ends-with? text "\r") (subs text 0 (dec (count text))) text)]
-            (if (or skipping? (> (count text) limit)) ::too-long text))
-
-          ended?
-          (let [text (take! (.length pending))]
-            (cond
-              skipping? ::too-long
-              (zero? (count text)) nil
-              (> (count text) limit) ::too-long
-              :else text))
-
-          :else
-          (do
-            ;; one more than limit leaves room for the carriage return
-            (when (or skipping? (> (.length pending) (inc limit)))
-              (.setLength pending 0)
-              (when-not skipping? (.trimToSize pending))
-              (vswap! state assoc :skipping? true))
-            (let [n (.read r buf)]
-              (vswap! state assoc :scanned (.length pending))
-              (if (neg? n)
-                (vswap! state assoc :ended? true)
-                (.append pending buf 0 n)))
-            (recur)))))))
-
-(defn serve-stdio
-  "Answers one JSON-RPC message per line of *in* on *out*, one response
-   per line, flushed after each, until *in* ends. A notification writes
-   nothing. A line longer than :max-message-bytes answers -32700 without
-   being held in memory whole, and the next line is read as usual.
-   `opts`: :max-message-bytes."
-  ([server] (serve-stdio server nil))
-  ([server opts]
-   (let [{:keys [max-message-bytes]} (options opts #{:max-message-bytes})
-         next-line (line-reader *in* max-message-bytes)
-         too-long (parse-error-answer (format "the input is larger than %d bytes" max-message-bytes)
-                                      (name ::json/too-large) nil)]
-     (loop []
-       (when-let [line (next-line)]
-         (let [answer (if (= ::too-long line)
-                        too-long
-                        (handle-line server line {:max-message-bytes max-message-bytes}))]
-           (when-let [response (:response answer)]
-             (println (write-response response))
-             (flush)))
-         (recur))))))
