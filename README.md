@@ -219,6 +219,21 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (http/request :get release-url {:as {:file dest} :timeout-ms (* 4 60 60 1000) :idle-timeout-ms 60000})
 ```
 
+- `briko.loopback` guards each request an HTTP server bound to a loopback address answers, against DNS rebinding and cross-origin pages, over a plain request map any server can build (`{:headers {"host" … "origin" …}}`, names in lower case); it starts no server. `guard` answers 421 unless Host names the server exactly (`localhost` or the canonical address it is bound to, with its port; never `127.1`, `0x7f.1`, `2130706433` or `localhost.`), 403 for an Origin other than its own, and 413 or 400 for a Content-Length over the limit or malformed. `bearer-refusal` answers 401 unless the Authorization header presents the token, compared in constant time. `read-token-file` reads a token of at least 32 characters through `briko.secret`, refusing a file its group or others can reach; `read-body` reads at most one byte past the limit. Each refusal is a fixed response map that never echoes the request.
+
+```clojure
+(require '[briko.loopback :as loopback])
+
+(def cfg (loopback/config {:host "127.0.0.1" :port 7270 :max-body-bytes 16777216}))
+(def token (loopback/read-token-file "/run/credentials/tik.service/mcp-token"))
+
+(or (loopback/guard cfg request)
+    (when (= "/mcp" path) (loopback/bearer-refusal token request))
+    (if-let [body (loopback/read-body in 16777216)]
+      (handle request body)
+      (:too-large loopback/refusals)))
+```
+
 ## Cryptography
 
 briko implements no cryptographic primitive. Hashes and signature checks are the JDK's (`java.security`: SHA-256, SHA-512, Ed25519), and signing is OpenSSH's (`ssh-keygen`), so briko never reads a private key. What briko implements itself is the parsing of the SSHSIG wire format and of allowed-signers lines, and the assembly of the bytes a signature covers. Its tests check those verdicts against `ssh-keygen` on signatures `ssh-keygen` made.
