@@ -32,7 +32,7 @@
    (http/exchange server {:method "POST" :headers (merge good-headers headers) :body body}
                   (merge {:guard guard :max-message-bytes 1000} opts))))
 
-(def ^:private ping "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+(def ^:private ^String ping "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
 
 (def ^:private modern-meta
   {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
