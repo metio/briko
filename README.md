@@ -32,13 +32,15 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 
 ## Namespaces
 
-- `briko.edn` reads EDN from text that may come from anywhere: within a byte limit, valid UTF-8 only, with nesting refused before the recursive reader sees it, every tagged literal refused unless the caller supplies its reader, and exactly one form unless asked otherwise.
+- `briko.edn` reads EDN from text that may come from anywhere: within a byte limit, valid UTF-8 only, with nesting refused before the recursive reader sees it, every tagged literal refused unless the caller supplies its reader, and exactly one form unless asked otherwise. `write-string` writes EDN that `read-string` reads back to an equal value. The text is the same whatever print vars the calling thread binds, and equals `pr-str` with `*print-namespace-maps*` false for data without hidden code points. Every hidden code point in a string or character (`briko.json/hidden?`) is written as `\uXXXX`. Records, ratios, floats and other objects are refused with `:briko.edn/not-edn`. A keyword or symbol that would not read back as itself, or that holds a hidden code point, is refused with `:briko.edn/unreadable-name`. Nesting and number literals beyond the reader's defaults are refused too.
 
 ```clojure
 (require '[briko.edn :as edn])
 
 (edn/read-file ".tool.edn" {:max-bytes 65536 :expect map?})
 (edn/read-string text {:readers {'inst #(java.time.Instant/parse %)}})
+(binding [*print-length* 2] (edn/write-string {:a/x (range 5) :name "evil\u202e"}))
+;; => "{:a/x (0 1 2 3 4), :name \"evil\\u202E\"}"
 ```
 
 - `briko.json` reads JSON from text that may come from anywhere, strictly: RFC 8259 only (no comments, NaN, trailing commas or raw control characters), within a byte limit, valid UTF-8 only, at most 64 levels deep, with number literals of at most 100 characters and no decimal that overflows a double, no object that names a key twice, and exactly one value unless the caller asks for every value of the text, as of JSON Lines. Keys stay strings unless the caller asks for keywords, for every key or only for a set of names. `write-string` prints JSON with every control, format, separator, lone-surrogate, unassigned and default-ignorable code point written as `\uXXXX`, so nothing invisible or terminal-controlling reaches a reader raw while readable text such as `Größe` stays as it is, and refuses a map whose keys print to the same name. Pretty output takes an indentation of 0 to 16 spaces (`:indent`), one line per array element (`:indent-arrays?`) and a key separator of a colon alone, a colon and a space, or a colon between two spaces (`:key-separator`, one of `briko.json/key-separators`), byte-identical to cheshire's printer with the same options. `:escape-hidden? false` leaves hidden code points raw, as plain cheshire writes them, for bytes a format fixes such as an RFC 7638 thumbprint; such output must not reach a terminal or an agent. No refusal carries the input; a position is given as `:line` and `:column`.

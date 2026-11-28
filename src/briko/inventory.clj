@@ -23,8 +23,9 @@
 
    Every refusal of this namespace is an ex-info whose data carries a
    stable :type, one of `refusal-types`. A refusal of briko.edn (the
-   bounds, UTF-8, tags, syntax) or of briko.fs (the write) reaches the
-   caller as it is, with its own :type."
+   bounds, UTF-8, tags, syntax, a property name that does not print as
+   EDN) or of briko.fs (the write) reaches the caller as it is, with its
+   own :type."
   (:require [babashka.fs :as fs]
             [briko.edn :as edn]
             [briko.fs :as bfs]
@@ -270,25 +271,22 @@
   ;; prints in hash order, so maps are sorted to render the same either way
   (str "{" (str/join " " (for [k record-keys :when (contains? record k)
                                :let [v (get record k)]]
-                           (str k " " (pr-str (if (map? v) (into (sorted-map) v) v)))))
+                           (str k " " (edn/write-string (if (map? v) (into (sorted-map) v) v)))))
        "}"))
 
 (defn render
   "The text of an inventory: the header, then sources sorted by id and
-   records by path, one per line. Refuses an inventory `parse` would
-   refuse to read back."
+   records by path, one per line, every value written by
+   briko.edn/write-string, so a hidden code point in a string appears as
+   \\uXXXX. Refuses an inventory `parse` would refuse to read back."
   [inventory]
   (let [{:keys [header sources]} (check-inventory! inventory)
         body (for [[source records] (sort-by key sources)]
-               (str (pr-str source) "\n ["
+               (str (edn/write-string source) "\n ["
                     (str/join "\n  " (map render-record (sort-by :path records)))
                     "]"))]
-    (binding [*print-length* nil
-              *print-level* nil
-              *print-meta* false
-              *print-namespace-maps* false]
-      (str (when-not (str/blank? header) (str (str/trimr header) "\n\n"))
-           "{" (str/join "\n " (doall body)) "}\n"))))
+    (str (when-not (str/blank? header) (str (str/trimr header) "\n\n"))
+         "{" (str/join "\n " body) "}\n")))
 
 (defn- same-content?
   "Whether the regular file at target holds exactly bs, reading no more
