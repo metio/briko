@@ -128,6 +128,16 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;;     :launched? false :out-truncated? false :err-truncated? false}
 ```
 
+- `briko.terminal` decides how to write to a terminal: `terminal?` whether a standard stream is one (through `/proc/self/fd`; a stream it cannot tell counts as none), `color?` whether to colour it (a non-empty `FORCE_COLOR` forces colour, a non-empty `NO_COLOR` or `TERM=dumb` turns it off, otherwise a terminal is coloured), and `width` how many columns to fill (`COLUMNS` or other named variables, then `stty size` on the controlling terminal through `briko.process`, then a fallback). Every decision reads the world through the `Terminal` protocol, afresh on each call; `briko.terminal.fake/terminal` scripts one for tests and records what it was asked.
+
+```clojure
+(require '[briko.terminal :as terminal] '[briko.terminal.fake :as fake])
+
+(terminal/color? :stdout)                               ;; => true on a terminal, false into a pipe
+(terminal/width {:env ["TOOL_WIDTH" "COLUMNS"] :fallback 80})
+(terminal/color? :stderr {:terminal (fake/terminal {:env {"NO_COLOR" "1"} :tty {:stderr true}})})  ;; => false
+```
+
 - `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output.
 
 ```clojure
