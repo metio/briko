@@ -26,5 +26,6 @@
            briko.http-transport-test/with-temp-dir clojure.core/fn
            briko.loopback-test/with-temp-dir clojure.core/fn
            briko.ssh-keygen-test/with-temp-dir clojure.core/fn
+           briko.ssh-tunnel-test/with-temp-dir clojure.core/fn
            ;; (with-server [s (start! …)] body) binds s like let
            briko.http-fixture/with-server clojure.core/let}}
