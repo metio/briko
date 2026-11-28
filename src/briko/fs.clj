@@ -154,6 +154,8 @@
     ::too-many-links ::outside-root ::escapes ::through-symlink ::failed})
 
 (defn- refuse!
+  "Throws an ex-info with message and data, its :type set to type and its
+   cause to cause, if given."
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
    (throw (ex-info message (assoc data :type type) cause))))
@@ -180,12 +182,16 @@
     opts))
 
 (defn- path-of
+  "The absolute path p names, a non-blank string, a Path or a File, or an
+   ::invalid-input refusal."
   ^Path [p]
   (when-not (or (and (string? p) (not (str/blank? p))) (instance? Path p) (instance? java.io.File p))
     (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
   (.toAbsolutePath (fs/path p)))
 
 (defn- bytes-of
+  "The bytes of content, a string written as UTF-8 or a byte array, or an
+   ::invalid-input refusal."
   ^bytes [content]
   (cond
     (string? content) (.getBytes ^String content StandardCharsets/UTF_8)
@@ -193,6 +199,7 @@
     :else (refuse! ::invalid-input "the content must be a string or a byte array" {})))
 
 (defn- io-message
+  "The message of e for a refusal, or its class name when it has none."
   [^Throwable e]
   (or (ex-message e) (.getName (class e))))
 
@@ -202,6 +209,8 @@
 (def ^:private private-dir "rwx------")
 
 (defn- attrs
+  "The FileAttribute array that creates a file with the permission set
+   perms."
   ^"[Ljava.nio.file.attribute.FileAttribute;" [^Set perms]
   (into-array FileAttribute [(PosixFilePermissions/asFileAttribute perms)]))
 
@@ -232,6 +241,8 @@
                {:file (str p)}))))
 
 (defn- unsupported-attrs!
+  "Refuses with ::not-posix, caused by e, because the file system of p
+   has no POSIX permissions."
   [^Path p ^Throwable e]
   (refuse! ::not-posix (str p " cannot be given its permissions: the file system has no POSIX permissions")
            {:file (str p)} e))
@@ -465,6 +476,9 @@
       file)))
 
 (defn- check-write-options!
+  "The permission set :mode names, after refusing with ::invalid-options
+   an unknown :symlink, :root without :symlink :follow, a :root that is
+   no path, and :private? together with :mode."
   [{:keys [private? mode symlink root]}]
   (when-not (#{:replace :follow} symlink)
     (refuse! ::invalid-options ":symlink must be :replace or :follow" {:option :symlink}))
@@ -736,6 +750,8 @@
 ;; Symbolic links
 
 (defn- link-target-of
+  "The link target target as a Path, stored as given, or an
+   ::invalid-input refusal when it is blank, of another type or no path."
   ^Path [target]
   (when-not (or (and (string? target) (not (str/blank? target))) (instance? Path target)
                 (instance? java.io.File target))
