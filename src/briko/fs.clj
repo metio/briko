@@ -17,9 +17,25 @@
    `:symlink :follow` a symbolic link at the path is followed and the file
    it ends at is replaced, so the link stays.
 
+   `atomic-create!` creates a file exactly once: staged beside the path
+   and hard-linked into place, so it appears whole or not at all, and a
+   second writer, or anything already at the path, is refused rather than
+   replaced.
+
    `replace-symlink!` points a symbolic link somewhere else in one rename,
    so a reader of the path finds the old link or the new one and never
    nothing.
+
+   `relative-parts` and `relative-path` check a name taken from untrusted
+   input, such as an archive entry, before it is joined to a root: no
+   absolute path, no `..` and no NUL. `resolve-within` and
+   `create-parents-within!` add the file system's side: no directory on
+   the way from the root to the file may be a symbolic link, so a write
+   cannot be led outside the root.
+
+   Each writing step (write, force, link, rename) goes through the
+   FileOps protocol, given as the :ops option, so a test can fail any
+   one of them with `briko.fs.fake`.
 
    `write-private!` and `create-private-directory!` create a file
    rw------- or a directory rwx------ with the permissions given in the
@@ -50,35 +66,81 @@
 
 (set! *warn-on-reflection* true)
 
+(defprotocol FileOps
+  "The steps by which this namespace writes a file, so a test can make any
+   one of them fail, or stage a race between two of them. `real-ops`
+   performs them; `briko.fs.fake` scripts them over `real-ops`. Every
+   write takes its implementation as the :ops option."
+  (-write! [ops channel bs] "Writes the whole byte array bs to the FileChannel channel.")
+  (-force! [ops channel] "Forces the content and metadata of the FileChannel channel to disk.")
+  (-force-directory! [ops dir] "Forces the directory at the Path dir to disk, so a rename or link in it survives a crash.")
+  (-link! [ops link existing]
+    "Creates a hard link at the Path link to the file at the Path existing, throwing
+     FileAlreadyExistsException when anything is at link and UnsupportedOperationException
+     where the file system has no hard links.")
+  (-move! [ops from to]
+    "Renames the Path from over the Path to in one atomic step, throwing
+     AtomicMoveNotSupportedException where the file system cannot."))
+
+(defn- write-all!
+  "Writes the whole byte array bs to channel."
+  [^FileChannel channel ^bytes bs]
+  (let [buffer (ByteBuffer/wrap bs)]
+    (while (.hasRemaining buffer)
+      (.write channel buffer))))
+
+;; A record rather than a reify: babashka v1.13.229 answers false to
+;; satisfies? for a reify made before another type extended the protocol,
+;; as briko.fs.fake does.
+(defrecord RealOps []
+  FileOps
+  (-write! [_ channel bs] (write-all! channel bs))
+  (-force! [_ channel] (.force ^FileChannel channel true))
+  (-force-directory! [_ dir]
+    (with-open [channel (FileChannel/open ^Path dir (into-array OpenOption [StandardOpenOption/READ]))]
+      (.force channel true)))
+  (-link! [_ link existing] (Files/createLink ^Path link ^Path existing))
+  (-move! [_ from to]
+    (Files/move ^Path from ^Path to (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))))
+
+(def real-ops
+  "The FileOps that act on the file system itself."
+  (->RealOps))
+
 (def defaults
   "The options a write uses where the caller gives none.
 
    - :fsync?, whether the data reaches the disk before the call returns:
      true. `atomic-write!` forces the temporary file before the rename and
      the directory after it, so the new content survives a crash once the
-     call has returned; `write-private!` forces the file. A caller writing
+     call has returned; `atomic-create!` the same around the link;
+     `write-private!` forces the file. A caller writing
      a cache or other content it can rebuild passes false.
    - :private?, for `atomic-write!` only, whether the file is created
      rw-------: false, which creates it with the mode a new file gets
      under the umask.
-   - :mode, for `atomic-write!` only, the permissions of the new file: nil,
-     the umask's mode. A string such as \"rwxr-xr-x\" or a set of
+   - :mode, for `atomic-write!` and `atomic-create!`, the permissions of
+     the new file: nil, the umask's mode for `atomic-write!` and rw------- for
+     `atomic-create!`. A string such as \"rwxr-xr-x\" or a set of
      java.nio.file.attribute.PosixFilePermission sets exactly those
      permissions, whatever the umask; :keep takes the permissions of the
-     regular file the write replaces.
+     regular file the write replaces (`atomic-write!` only).
    - :symlink, for `atomic-write!` only, what a symbolic link at the path
      means: :replace, the link is replaced by the file. :follow writes the
      file the link chain ends at instead.
    - :root, for `atomic-write!` with `:symlink :follow` only, a directory
      the followed file must lie in: nil, anywhere.
    - :replace-file?, for `replace-symlink!` only, whether a regular file
-     at the path may be replaced by the link: false."
+     at the path may be replaced by the link: false.
+   - :ops, the FileOps that perform the writing steps: `real-ops`. A test
+     passes a fake from `briko.fs.fake` to make a step fail."
   {:fsync? true
    :private? false
    :mode nil
    :symlink :replace
    :root nil
-   :replace-file? false})
+   :replace-file? false
+   :ops real-ops})
 
 (def max-links
   "How many symbolic links `atomic-write!` follows in one chain with
@@ -89,7 +151,7 @@
 (def refusal-types
   "Every :type a refusal carries."
   #{::invalid-options ::invalid-input ::no-directory ::exists ::is-directory ::not-posix ::not-atomic
-    ::too-many-links ::outside-root ::failed})
+    ::too-many-links ::outside-root ::escapes ::through-symlink ::failed})
 
 (defn- refuse!
   ([type message data] (refuse! type message data nil))
@@ -113,6 +175,8 @@
     (doseq [k flags]
       (when-not (boolean? (get opts k))
         (refuse! ::invalid-options (str k " must be true or false") {:option k})))
+    (when-not (satisfies? FileOps (:ops opts))
+      (refuse! ::invalid-options ":ops must implement briko.fs/FileOps" {:option :ops}))
     opts))
 
 (defn- path-of
@@ -245,26 +309,16 @@
         (catch UnsupportedOperationException e (unsupported-attrs! p e)))
       (FileChannel/open p ^Set options (make-array FileAttribute 0)))))
 
-(defn- write-all!
-  [^FileChannel channel ^bytes bs]
-  (let [buffer (ByteBuffer/wrap bs)]
-    (while (.hasRemaining buffer)
-      (.write channel buffer))))
-
-(defn- force-directory!
-  [^Path dir]
-  (with-open [channel (FileChannel/open dir (into-array OpenOption [StandardOpenOption/READ]))]
-    (.force channel true)))
-
 (defn write-private!
   "Writes content to a new file at path, rw------- from the moment it
    exists, and returns the path as a string. Refuses with ::exists when
    anything is at path, a symbolic link included, and with ::not-posix
    on a file system that cannot keep the file private. Options :fsync?
-   (see `defaults`). A write that fails removes the file it created."
+   and :ops (see `defaults`). A write that fails removes the file it
+   created."
   ([path content] (write-private! path content nil))
   ([path content opts]
-   (let [{:keys [fsync?]} (options opts #{:fsync?} #{:fsync?})
+   (let [{:keys [fsync? ops]} (options opts #{:fsync? :ops} #{:fsync?})
          p (path-of path)
          bs (bytes-of content)
          perms (PosixFilePermissions/fromString private-file)
@@ -277,8 +331,8 @@
      (try
        (with-open [^FileChannel channel channel]
          (check-within! p perms)
-         (write-all! channel bs)
-         (when fsync? (.force channel true)))
+         (-write! ops channel bs)
+         (when fsync? (-force! ops channel)))
        (catch IOException e
          (Files/deleteIfExists p)
          (refuse! ::failed (str p " cannot be written: " (io-message e)) {:file (str p)} e))
@@ -337,10 +391,6 @@
   [e]
   (= "java.nio.file.AtomicMoveNotSupportedException" (.getName (class e))))
 
-(defn- move!
-  [^Path from ^Path to]
-  (Files/move from to (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE])))
-
 (defn- write-temp!
   "Creates the temporary file beside target and writes content to it,
    returning its path. Retries a name that already exists, which only a
@@ -350,7 +400,7 @@
    so it never grants more than perms while it is written; the umask's
    removals are added back once the content is in and before the force,
    so the mode is on disk with the data."
-  ^Path [^Path dir ^Path target content ^Set perms fsync?]
+  ^Path [ops ^Path dir ^Path target content ^Set perms fsync?]
   (loop [attempt 0]
     (let [temp (.resolve dir ^String (temp-name (str (.getFileName target))))
           channel (try
@@ -367,10 +417,10 @@
               (when perms (check-within! temp perms))
               (if (fn? content)
                 (content channel)
-                (write-all! channel (bytes-of content)))
+                (-write! ops channel (bytes-of content)))
               (when (and perms (not= (set perms) (set (permissions-of temp))))
                 (set-mode! temp perms))
-              (when fsync? (.force channel true)))
+              (when fsync? (-force! ops channel)))
             ;; Whatever was thrown, the file this call created is removed first.
             #_{:splint/disable [lint/catch-throwable]}
             (catch Throwable e
@@ -459,12 +509,12 @@
    ::failed when writing or renaming fails. In every case, and when a
    content function throws, the temporary file is removed and the file at
    path is untouched. A content function's own exception is rethrown as
-   it is. Options :fsync?, :private?, :mode, :symlink and :root (see
-   `defaults`)."
+   it is. Options :fsync?, :private?, :mode, :symlink, :root and :ops
+   (see `defaults`)."
   ([path content] (atomic-write! path content nil))
   ([path content opts]
-   (let [{:keys [fsync? private? mode symlink root] :as opts}
-         (options opts #{:fsync? :private? :mode :symlink :root} #{:fsync? :private?})
+   (let [{:keys [fsync? private? mode symlink root ops] :as opts}
+         (options opts #{:fsync? :private? :mode :symlink :root :ops} #{:fsync? :private?})
          perms (check-write-options! opts)
          given (path-of path)]
      (when-not (or (fn? content) (string? content) (bytes? content))
@@ -478,11 +528,11 @@
                    (= :keep mode) (when (Files/isRegularFile target no-follow) (permissions-of target))
                    :else perms)
            temp (try
-                  (write-temp! dir target content perms fsync?)
+                  (write-temp! ops dir target content perms fsync?)
                   (catch IOException e
                     (refuse! ::failed (str target " cannot be written: " (io-message e)) {:file (str target)} e)))]
        (try
-         (move! temp target)
+         (-move! ops temp target)
          ;; Whatever was thrown, the file this call created is removed first.
          #_{:splint/disable [lint/catch-throwable]}
          (catch Throwable e
@@ -498,12 +548,190 @@
              :else (throw e))))
        (when fsync?
          (try
-           (force-directory! dir)
+           (-force-directory! ops dir)
            (catch IOException e
              (refuse! ::failed (str "the directory of " target " cannot be forced to disk, so the new file"
                                     " is in place but may not survive a crash: " (io-message e))
                       {:file (str target)} e))))
        (str target)))))
+
+;; Creating once
+
+(defn atomic-create!
+  "Creates the file at path holding content, whole and exactly once, and
+   returns its path as a string. content is a string (UTF-8), a byte
+   array, or a function of a java.nio.channels.FileChannel that writes the
+   content itself.
+
+   The content is staged in a uniquely named file beside path, forced to
+   disk, and hard-linked to path; the link fails when anything is at path,
+   so of two writers racing on one path exactly one creates the file and
+   the other is refused, and a reader finds no file or the whole of it,
+   never a part. Nothing at path is ever replaced, a symbolic link
+   included.
+
+   The file is rw------- unless :mode names other permissions (a string
+   such as \"rw-r--r--\" or a set of PosixFilePermission), set on the
+   staged file before the link, so the path never shows another mode.
+
+   Refuses with ::exists when anything is at path, ::no-directory when its
+   directory is missing, ::not-atomic when the file system has no hard
+   links (the content is never written in place instead), ::not-posix
+   when the file system cannot keep the mode, and ::failed when writing or
+   linking fails, an IOException of a content function included. In every
+   case the staged file is removed. Any other exception of a content
+   function is rethrown as it is. Options :fsync?, :mode
+   and :ops (see `defaults`); :mode :keep is refused, there being nothing
+   to keep."
+  ([path content] (atomic-create! path content nil))
+  ([path content opts]
+   (let [{:keys [fsync? mode ops]} (options opts #{:fsync? :mode :ops} #{:fsync?})
+         _ (when (= :keep mode)
+             (refuse! ::invalid-options ":mode :keep needs a file to keep the mode of" {:option :mode}))
+         perms (or (mode-of mode) (PosixFilePermissions/fromString private-file))
+         target (path-of path)
+         dir (.getParent target)]
+     (when-not (or (fn? content) (string? content) (bytes? content))
+       (refuse! ::invalid-input "the content must be a string, a byte array or a function of a FileChannel" {}))
+     (when-not (and dir (Files/isDirectory dir follow))
+       (refuse! ::no-directory (str "the directory of " target " does not exist") {:file (str target)}))
+     ;; The link below decides; this check only spares staging content
+     ;; that cannot be installed.
+     (when (Files/exists target no-follow)
+       (refuse! ::exists (str target " already exists") {:file (str target)}))
+     (let [temp (try
+                  (write-temp! ops dir target content perms fsync?)
+                  (catch IOException e
+                    (refuse! ::failed (str target " cannot be written: " (io-message e)) {:file (str target)} e)))]
+       (try
+         (-link! ops target temp)
+         (catch FileAlreadyExistsException e
+           (refuse! ::exists (str target " already exists") {:file (str target)} e))
+         (catch UnsupportedOperationException e
+           (refuse! ::not-atomic (str target " cannot be created whole: the file system has no hard links")
+                    {:file (str target)} e))
+         (catch IOException e
+           (refuse! ::failed (str target " cannot be created: " (io-message e)) {:file (str target)} e))
+         (finally
+           (Files/deleteIfExists temp)))
+       (when fsync?
+         (try
+           (-force-directory! ops dir)
+           (catch IOException e
+             (refuse! ::failed (str "the directory of " target " cannot be forced to disk, so the new file"
+                                    " is in place but may not survive a crash: " (io-message e))
+                      {:file (str target)} e))))
+       (str target)))))
+
+;; Containment below a root
+
+(defn relative-parts
+  "The components of name, a path relative to some root, as a vector of
+   strings without empty and `.` components: \"./a//b/\" gives [\"a\"
+   \"b\"] and \"./\" gives []. Refuses with ::escapes a name that is
+   absolute, holds a `..` component or holds a NUL character, and with
+   ::invalid-input anything but a string. Reads no file system."
+  [name]
+  (when-not (string? name)
+    (refuse! ::invalid-input "the name must be a string" {}))
+  (when (or (str/starts-with? name "/") (str/includes? name "\u0000"))
+    (refuse! ::escapes (str (pr-str name) " is absolute or holds a NUL character") {:name name}))
+  (let [parts (into [] (remove #(or (= "" %) (= "." %))) (str/split name #"/"))]
+    (when (some #(= ".." %) parts)
+      (refuse! ::escapes (str (pr-str name) " climbs out with ..") {:name name}))
+    parts))
+
+(defn relative-path
+  "name as a normalised relative path, its `relative-parts` joined by /,
+   such as \"a/b\" for \"./a//b/\". Refuses as `relative-parts` does,
+   and with ::invalid-input a name that leaves no component, since it
+   names the root itself."
+  [name]
+  (let [parts (relative-parts name)]
+    (when (empty? parts)
+      (refuse! ::invalid-input (str (pr-str name) " names the root itself") {:name name}))
+    (str/join "/" parts)))
+
+(defn- real-root
+  "The real path of the existing directory root, or a ::no-directory
+   refusal."
+  ^Path [root]
+  (let [^Path real (try
+                     (.toRealPath (path-of root) follow)
+                     (catch IOException e
+                       (refuse! ::no-directory (str "the root " root " does not exist") {:file (str root)} e)))]
+    (when-not (Files/isDirectory real follow)
+      (refuse! ::no-directory (str "the root " root " is not a directory") {:file (str root)}))
+    real))
+
+(defn- walk-within
+  "The path name names below root, after checking each directory on the
+   way from root to it that exists: a symbolic link is refused with
+   ::through-symlink, anything else that is no directory with
+   ::no-directory. A missing directory ends the walk, or with create? is
+   created and the walk goes on."
+  ^Path [root name create?]
+  (let [parts (relative-parts name)
+        ^Path base (real-root root)]
+    (when (empty? parts)
+      (refuse! ::invalid-input (str (pr-str name) " names the root itself") {:name name}))
+    (loop [^Path dir base
+           [part & more] (pop parts)]
+      (if-not part
+        (.resolve base ^String (str/join "/" parts))
+        (let [next-dir (.resolve dir ^String part)
+              check! (fn []
+                       (cond
+                         (Files/isSymbolicLink next-dir)
+                         (refuse! ::through-symlink (str (pr-str name) " passes through the symbolic link " next-dir)
+                                  {:name name :file (str next-dir)})
+
+                         (not (Files/isDirectory next-dir no-follow))
+                         (refuse! ::no-directory (str (pr-str name) " passes through " next-dir ", which is no directory")
+                                  {:name name :file (str next-dir)})))]
+          (cond
+            (Files/exists next-dir no-follow)
+            (do (check!) (recur next-dir more))
+
+            (not create?)
+            (.resolve base ^String (str/join "/" parts))
+
+            :else
+            (do (try
+                  (Files/createDirectory next-dir (make-array FileAttribute 0))
+                  (catch FileAlreadyExistsException _ (check!))
+                  (catch IOException e
+                    (refuse! ::failed (str next-dir " cannot be created: " (io-message e)) {:file (str next-dir)} e)))
+                (recur next-dir more))))))))
+
+(defn resolve-within
+  "The absolute path name names below the directory root, as a string,
+   once it is safe to write there: name passes `relative-path`, and every
+   directory between root and the file that exists is a real directory,
+   no symbolic link, so a write cannot be led outside root. root itself is
+   resolved to its real path first and may be reached through links. The
+   file at the end is not checked: it may be missing, or anything a
+   writer replaces without following, as `atomic-write!` does.
+
+   Refuses with ::escapes and ::invalid-input as `relative-path` does,
+   ::no-directory when root is missing or a component on the way is no
+   directory, and ::through-symlink when one is a symbolic link. The
+   check sees the file system at one moment: whoever can swap a checked
+   directory for a link before the write can still redirect it, so root
+   must not be writable by anybody the check guards against."
+  [root name]
+  (str (walk-within root name false)))
+
+(defn create-parents-within!
+  "Creates the missing directories between root and the file name names
+   below it, one at a time with the umask's mode, and returns the file's
+   absolute path as a string. Each directory on the way is checked as
+   `resolve-within` checks it, including one that another process
+   created at the same moment, so none of them is created or entered
+   through a symbolic link. Refuses as `resolve-within` does, and with
+   ::failed when a directory cannot be created."
+  [root name]
+  (str (walk-within root name true)))
 
 ;; Symbolic links
 
@@ -537,11 +765,12 @@
    Refuses with ::no-directory when the directory of path is missing,
    ::not-atomic when the file system cannot rename atomically and
    ::failed when creating or renaming fails, removing the staged link.
-   Options :fsync?, which forces the directory after the rename, and
-   :replace-file? (see `defaults`)."
+   Options :fsync?, which forces the directory after the rename,
+   :replace-file? and :ops (see `defaults`)."
   ([path target] (replace-symlink! path target nil))
   ([path target opts]
-   (let [{:keys [fsync? replace-file?]} (options opts #{:fsync? :replace-file?} #{:fsync? :replace-file?})
+   (let [{:keys [fsync? replace-file? ops]}
+         (options opts #{:fsync? :replace-file? :ops} #{:fsync? :replace-file?})
          p (path-of path)
          dir (.getParent p)
          link-target (link-target-of target)]
@@ -566,7 +795,7 @@
                                                {:file (str p)} e)))]
                       (if created staged (recur (inc attempt)))))]
        (try
-         (move! staged p)
+         (-move! ops staged p)
          #_{:splint/disable [lint/catch-throwable]}
          (catch Throwable e
            (Files/deleteIfExists staged)
@@ -580,7 +809,7 @@
              :else (throw e))))
        (when fsync?
          (try
-           (force-directory! dir)
+           (-force-directory! ops dir)
            (catch IOException e
              (refuse! ::failed (str "the directory of " p " cannot be forced to disk, so the new link"
                                     " is in place but may not survive a crash: " (io-message e))
