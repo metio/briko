@@ -87,6 +87,33 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
     (finally (process/close tunnel))))
 ```
 
+  `run` takes `:stop-on-exit? true` to have the same hook stop a run in flight. Both `run` and `start` take the `briko.process/Runner` that runs the program as `:runner`; nil means `briko.process/local-runner`, which runs it on this host. The argv and options are checked before the runner is called, so every runner refuses the same calls, and a wrapper that logs or refuses calls before handing them to `local-runner` is one `reify`.
+
+- `briko.process.fake` is a scripted `briko.process/Runner` for tests. Rules pair a matcher (an exact argv vector or a predicate of the argv) with a response (a partial result map, or a function of the argv and the options); the first match answers, and a call no rule matches is refused with `:briko.process.fake/unscripted`. `timed-out` and `not-launched` script exits 124 and 127, `:ports` the loopback ports a started program accepts for `wait-ready`. Results are built by the same functions as real ones, so they carry the same keys, limits and decoding, and stdout to `{:file path}` is written. `calls` returns every call with its argv and the options the runner received.
+
+```clojure
+(require '[briko.process.fake :as fake])
+
+(let [runner (fake/runner [[["git" "branch" "--show-current"] {:out "main\n"}]
+                           [#(= "kubectl" (first %)) {:exit 1 :err "Forbidden"}]
+                           [["ssh" "-N" "bastion"] {:out "ready\n" :ports #{8443}}]])]
+  (process/run ["git" "branch" "--show-current"] {:runner runner})
+  ;; => {:exit 0 :out "main\n" :err "" :timed-out? false :launched? true
+  ;;     :out-truncated? false :err-truncated? false}
+  (map :argv (fake/calls runner)))
+;; => (["git" "branch" "--show-current"])
+```
+
+- `briko.process.output` holds what `briko.process` and `briko.process.fake` share: the bounded sinks a stream's bytes go into, the line logs a ready pattern is matched against, and the functions that build result maps. Callers of `briko.process` do not need it.
+
+```clojure
+(require '[briko.process.output :as po])
+
+(po/launch-failure "could not run the program: not found" {})
+;; => {:exit 127 :out "" :err "could not run the program: not found" :timed-out? false
+;;     :launched? false :out-truncated? false :err-truncated? false}
+```
+
 - `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output.
 
 ```clojure
