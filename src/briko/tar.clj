@@ -95,6 +95,8 @@
   (* 1024 1024))
 
 (defn- refuse!
+  "Throws an ex-info with message and data, its :type set to type and its
+   cause to cause, if given."
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
    (throw (ex-info message (assoc data :type type) cause))))
@@ -125,11 +127,15 @@
 ;; Reading the stream
 
 (defn- truncated!
+  "Refuses with ::truncated, caused by cause if given: the archive ended
+   before its end-of-archive marker."
   ([] (truncated! nil))
   ([cause]
    (refuse! ::truncated "the archive ends before its end-of-archive marker" {} cause)))
 
 (defn- unreadable!
+  "Refuses for the stream failure e: ::truncated for an EOFException,
+   ::corrupt for any other IOException, such as a bad gzip header or CRC."
   [^IOException e]
   (if (instance? EOFException e)
     (truncated! e)
@@ -272,6 +278,8 @@
     (= stored sum)))
 
 (defn- zero-block?
+  "Whether every byte of the header block buf is zero, as in the
+   end-of-archive marker."
   [^bytes buf]
   (loop [i 0]
     (cond
@@ -365,10 +373,13 @@
 ;; Names and links
 
 (defn- utf-8-length
+  "The number of bytes s takes in UTF-8."
   ^long [^String s]
   (alength (.getBytes s StandardCharsets/UTF_8)))
 
 (defn- check-length!
+  "Refuses with ::too-large when s, a name or link target described by
+   what, is longer than :max-path-bytes in UTF-8."
   [^String s {:keys [max-path-bytes]} what]
   (when (> (utf-8-length s) (long max-path-bytes))
     (refuse! ::too-large (str "a " what " is longer than " max-path-bytes " bytes")
@@ -444,6 +455,8 @@
                                                          {:entry name}))))))))
 
 (defn- input-of
+  "in as an InputStream: an InputStream as it is, a byte array read from
+   memory, or an ::invalid-input refusal."
   ^InputStream [in]
   (cond
     (instance? InputStream in) in
@@ -610,6 +623,8 @@
     (str/join (map (fn [i c] (if (bit-test bits (- 8 (long i))) c \-)) (range 9) "rwxrwxrwx"))))
 
 (defn- write-all!
+  "Writes the first n bytes of buf to channel at position, without moving
+   the channel's own position."
   [^FileChannel channel ^bytes buf n position]
   (let [bb (ByteBuffer/wrap buf 0 n)]
     (loop [at (long position)]
@@ -642,6 +657,9 @@
       (copy! in channel 0 size))))
 
 (defn- unpack-dir!
+  "Makes target a directory with the permissions of the tar mode bits
+   mode: an existing directory is kept, anything else at target is removed
+   first."
   [^Path target mode]
   (when-not (Files/isDirectory target no-follow)
     (Files/deleteIfExists target)
