@@ -35,24 +35,27 @@
 
 (def defaults
   "The bounds of a registry where the caller gives none: 64 running
-   requests, each for at most five minutes."
-  {:max-requests 64 :deadline-ms 300000})
+   requests, each for at most five minutes, except the methods in
+   :no-deadline, which hold a stream open until it is cancelled."
+  {:max-requests 64 :deadline-ms 300000 :no-deadline #{"subscriptions/listen"}})
 
-(defrecord Registry [running max-requests deadline-ms clock])
+(defrecord Registry [running max-requests deadline-ms clock no-deadline])
 
 (defn registry
   "A registry without running requests. `opts` overrides `defaults` and
    may name a :clock for the tokens (see briko.mcp.cancel/token). Other
-   options and bounds that are no positive ints are refused with
-   ::invalid-arguments."
+   options, bounds that are no positive ints and a :no-deadline that is
+   no set of strings are refused with ::invalid-arguments."
   ([] (registry nil))
   ([opts]
-   (when-not (or (nil? opts) (and (map? opts) (every? #{:max-requests :deadline-ms :clock} (keys opts))))
-     (throw (ex-info "a registry takes :max-requests, :deadline-ms and :clock" {:type ::invalid-arguments})))
-   (let [{:keys [max-requests deadline-ms clock]} (merge defaults opts)]
+   (when-not (or (nil? opts) (and (map? opts) (every? #{:max-requests :deadline-ms :clock :no-deadline} (keys opts))))
+     (throw (ex-info "a registry takes :max-requests, :deadline-ms, :no-deadline and :clock" {:type ::invalid-arguments})))
+   (let [{:keys [max-requests deadline-ms clock no-deadline]} (merge defaults opts)]
      (when-not (and (int? max-requests) (pos? (long max-requests)) (int? deadline-ms) (pos? (long deadline-ms)))
        (throw (ex-info ":max-requests and :deadline-ms must be positive ints" {:type ::invalid-arguments})))
-     (->Registry (atom {}) max-requests deadline-ms clock))))
+     (when-not (and (set? no-deadline) (every? string? no-deadline))
+       (throw (ex-info ":no-deadline must be a set of method names" {:type ::invalid-arguments})))
+     (->Registry (atom {}) max-requests deadline-ms clock no-deadline))))
 
 (defn registry?
   "Whether `x` is a registry from `registry`."
@@ -106,7 +109,9 @@
 (defn start!
   "Runs `(f token)` for the request under `key` on a thread of its own,
    where token is a briko.mcp.cancel token with the registry's deadline
-   and the :parent of `opts` (a token) as its parent. Returns :busy when
+   and the :parent of `opts` (a token) as its parent; a request whose
+   :method in `opts` is one of the registry's :no-deadline runs without
+   a deadline. Returns :busy when
    the registry holds its :max-requests already, :duplicate when a
    request runs under `key`, and otherwise a promise of the outcome,
    which is also handed to the :on-outcome function of `opts`, when
@@ -116,15 +121,16 @@
    was cancelled by `cancel!` or its parent, or `{:outcome :deadline}`
    when the deadline passed before f returned. The key is free again
    once the outcome is delivered."
-  [reg key f {:keys [parent on-outcome] :as opts}]
+  [reg key f {:keys [parent on-outcome method] :as opts}]
   (check-registry! reg)
   (when-not (fn? f) (throw (ex-info "start! runs a function" {:type ::invalid-arguments})))
-  (when-not (or (nil? opts) (and (map? opts) (every? #{:parent :on-outcome} (keys opts))))
-    (throw (ex-info "start! takes :parent and :on-outcome" {:type ::invalid-arguments})))
+  (when-not (or (nil? opts) (and (map? opts) (every? #{:parent :on-outcome :method} (keys opts))))
+    (throw (ex-info "start! takes :parent, :on-outcome and :method" {:type ::invalid-arguments})))
   (when-not (or (nil? on-outcome) (fn? on-outcome))
     (throw (ex-info ":on-outcome must be a function" {:type ::invalid-arguments})))
-  (let [{:keys [running max-requests deadline-ms clock]} reg
-        t (cancel/token (cond-> {:deadline-ms deadline-ms}
+  (let [{:keys [running max-requests deadline-ms clock no-deadline]} reg
+        t (cancel/token (cond-> {}
+                          (not (contains? no-deadline method)) (assoc :deadline-ms deadline-ms)
                           parent (assoc :parent parent)
                           clock (assoc :clock clock)))
         admitted (volatile! nil)]

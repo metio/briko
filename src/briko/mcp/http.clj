@@ -30,6 +30,7 @@
             [briko.mcp.cancel :as cancel]
             [briko.mcp.inflight :as inflight]
             [briko.mcp.session :as session]
+            [briko.mcp.subscriptions :as subscriptions]
             [clojure.string :as str])
   (:import (java.io InputStream)
            (java.nio.charset StandardCharsets)))
@@ -165,8 +166,8 @@
 
 (defn- check-serve-opts!
   "Refuses the options of `serve!` it does not take or cannot use."
-  [{:keys [guard inflight sessions signal max-message-bytes] :as opts}]
-  (when-let [unknown (seq (remove #{:guard :max-message-bytes :inflight :sessions :signal} (keys opts)))]
+  [{:keys [guard inflight sessions signal max-message-bytes subscriptions] :as opts}]
+  (when-let [unknown (seq (remove #{:guard :max-message-bytes :inflight :sessions :signal :subscriptions} (keys opts)))]
     (invalid! (str "unknown options " (pr-str (vec unknown)))))
   (when-not (fn? guard)
     (invalid! "serve! needs a :guard function; pass (constantly nil) to admit every request"))
@@ -174,18 +175,21 @@
     (invalid! ":inflight must come from briko.mcp.inflight/registry"))
   (when-not (or (nil? sessions) (session/registry? sessions))
     (invalid! ":sessions must come from briko.mcp.session/registry"))
+  (when-not (or (nil? subscriptions) (subscriptions/hub? subscriptions))
+    (invalid! ":subscriptions must come from briko.mcp.subscriptions/hub"))
   (when-not (or (nil? signal) (cancel/token? signal))
     (invalid! ":signal must be a briko.mcp.cancel token"))
   (when-not (or (nil? max-message-bytes) (and (int? max-message-bytes) (< 0 (long max-message-bytes) Integer/MAX_VALUE)))
     (invalid! ":max-message-bytes must be a positive int below Integer/MAX_VALUE")))
 
 (defn- run-request
-  "The briko.mcp.inflight outcome of request `msg` (id `id`) on session
-   `sid`: run under `inflight` when given, else on this thread under a
-   token whose parent is `signal`. `run` is `(fn [token] response-map)`."
-  [inflight sid id signal run]
+  "The briko.mcp.inflight outcome of request `id` calling `method` on
+   session `sid`: run under `inflight` when given, else on this thread
+   under a token whose parent is `signal`. `run` is
+   `(fn [token] response-map)`."
+  [inflight sid id method signal run]
   (if inflight
-    (let [started (inflight/start! inflight [sid id] run (cond-> {} signal (assoc :parent signal)))]
+    (let [started (inflight/start! inflight [sid id] run (cond-> {:method method} signal (assoc :parent signal)))]
       (if (keyword? started) {:outcome started} @started))
     (let [t (cancel/token (cond-> {} signal (assoc :parent signal)))]
       (try (let [v (run t)]
@@ -240,8 +244,9 @@
                                            ;; A modern client that closes the stream cancels the request.
                                            (when (and (not legacy?) @token-box) (cancel/cancel! @token-box :disconnected))
                                            false))))))
-                o (run-request inflight sid id signal
-                               (fn [t] (vreset! token-box t) (mcp/handle-message server msg (assoc hm-opts :emit emit :signal t))))
+                o (run-request inflight sid id method signal
+                               (fn [t] (vreset! token-box t)
+                                 (mcp/handle-message server msg (assoc hm-opts :emit emit :signal t :streams? true))))
                 finish (fn [status msg extra]
                          (locking lock
                            (case @stream
@@ -266,6 +271,45 @@
               :busy (respond! r (json-response 503 (rpc-failure id mcp/internal-error "internal error: too many requests in flight" {:reason "busy"})))
               :duplicate (respond! r (json-response 400 (rpc-failure id mcp/invalid-request "invalid request: a request with this id is in flight" nil))))))))))
 
+(defn- allowed
+  "The methods `serve!` answers under `opts`, as an Allow header value."
+  [{:keys [sessions subscriptions]}]
+  (cond (and sessions subscriptions) "POST, GET, DELETE"
+        sessions "POST, DELETE"
+        :else "POST"))
+
+(defn- serve-get!
+  "Answers a GET to the MCP endpoint through `r`: the SSE stream of a
+   legacy session's channel (see `serve!`)."
+  [{:keys [headers]} r {:keys [sessions signal] hub :subscriptions :as opts}]
+  (let [version (one-value headers "mcp-protocol-version")
+        sid (one-value headers "mcp-session-id")
+        empty-response (fn [status] {:status status :headers {} :body ""})]
+    (cond
+      (or (nil? hub) (nil? sessions) (some #{version} mcp/modern-versions))
+      (respond! r (assoc-in method-not-allowed [:headers "Allow"] (allowed (dissoc opts :subscriptions))))
+
+      (not (accepts-events? headers)) (respond! r (empty-response 406))
+      (nil? sid) (respond! r (empty-response 400))
+      (nil? (session/state sessions sid)) (respond! r (empty-response 404))
+
+      :else
+      (let [ch (subscriptions/attach! hub {:session sid})]
+        (case ch
+          :taken (respond! r (empty-response 409))
+          :busy (respond! r (empty-response 503))
+          (try
+            (open-stream! r sse-headers)
+            (loop []
+              (when-not (and signal (cancel/cancelled? signal))
+                (let [m (subscriptions/next! ch 200)]
+                  (cond
+                    (map? m) (when (send-event! r (mcp/write-response m)) (recur))
+                    (nil? m) (when (session/state sessions sid) (recur))
+                    :else nil))))
+            (close-stream! r)
+            (finally (subscriptions/detach! hub ch))))))))
+
 (defn serve!
   "Answers `request` (as `exchange` takes it) on the MCP endpoint of
    `server` through the Responder `r`, blocking until the answer is
@@ -278,7 +322,8 @@
    server choose.
 
    In order: the refusal `(guard request)` returns; 405 for a method
-   other than POST and DELETE; for DELETE, the end of the legacy session
+   other than POST, GET and DELETE; for GET, the legacy session's
+   notification stream (see :subscriptions); for DELETE, the end of the legacy session
    it names (204, 404 for a session the server does not hold, 400
    without Mcp-Session-Id, 405 without :sessions); 413 for a body over
    :max-message-bytes; then the message.
@@ -294,6 +339,18 @@
      other legacy request must name a session the registry holds (400
      without the header, 404 for one it does not hold). Modern requests
      carry no session, and an Mcp-Session-Id on them is ignored.
+   - :subscriptions, a briko.mcp.subscriptions hub, which with
+     :sessions opens GET to legacy clients: a GET naming a live session
+     and accepting text/event-stream becomes that session's channel, an
+     event stream of list changes and updates of the resources it
+     subscribed to, until the client goes, the session ends, the hub
+     closes it or its queue overflows. A GET answers 405 without a hub or
+     sessions and to a modern client (revision 2026-07-28 removed it),
+     406 without text/event-stream in Accept, 400 without
+     Mcp-Session-Id, 404 for an ended session, 409 when the session has
+     a stream open already (a message is never sent on two streams), and
+     503 when the hub is full. A modern `subscriptions/listen` is a POST
+     like any other request.
    - :signal, a briko.mcp.cancel token the caller cancels when the client
      disconnects; a modern request is cancelled with it, as revision
      2026-07-28 treats a closed stream as cancellation. A stream whose
@@ -314,10 +371,11 @@
       (respond! r refusal)
       (case m
         "POST" (serve-post! server request r opts)
+        "GET" (serve-get! request r opts)
         "DELETE" (let [sid (one-value (:headers request) "mcp-session-id")]
                    (respond! r (cond
-                                 (nil? sessions) (assoc-in method-not-allowed [:headers "Allow"] "POST")
+                                 (nil? sessions) (assoc-in method-not-allowed [:headers "Allow"] (allowed opts))
                                  (nil? sid) {:status 400 :headers {} :body ""}
                                  (session/close! sessions sid) {:status 204 :headers {} :body ""}
                                  :else {:status 404 :headers {} :body ""})))
-        (respond! r (cond-> method-not-allowed sessions (assoc-in [:headers "Allow"] "POST, DELETE")))))))
+        (respond! r (assoc-in method-not-allowed [:headers "Allow"] (allowed opts)))))))
