@@ -27,8 +27,9 @@
    - :features, a sequence of features. A feature is a map of
      :capabilities, merged into what both eras announce, and :handlers,
      method name to `(fn [params request] result)`. `tools` builds the
-     feature of a tool registry; briko.skill-catalog builds the one of a
-     skill catalog.
+     feature of a tool registry, briko.mcp.prompts the one of a prompt
+     registry, briko.mcp.completion the one of argument completion, and
+     briko.skill-catalog the one of a skill catalog.
    - :capabilities and :handlers, a feature of the server's own.
 
    `params` is the message's params (string keys, as parsed); `request` is
