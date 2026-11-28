@@ -4,6 +4,7 @@
 (ns briko.process-start-test
   (:require [babashka.fs :as fs]
             [briko.process :as process]
+            [briko.process.fake :as fake]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]])
   (:import (java.net InetAddress ServerSocket)
@@ -450,3 +451,15 @@
       (finally
         (process/close h)
         (process/close e)))))
+
+(deftest a-ready-wait-never-gives-up-before-its-deadline
+  (let [runner (fake/runner [[["never-ready"] {}]])]
+    (dotimes [_ 50]
+      (let [h (process/start ["never-ready"] {:runner runner})
+            started (System/nanoTime)
+            e (try (process/wait-ready h {:port 1 :timeout-ms 3})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::process/ready-timeout (:type (ex-data e))))
+        (is (<= 3000000 (- (System/nanoTime) started)))
+        (process/close h)))))

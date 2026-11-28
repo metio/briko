@@ -319,10 +319,12 @@
     (+ (System/nanoTime) (* 1000000 (long timeout-ms)))))
 
 (defn- remaining-ms
-  "Milliseconds until deadline, never negative; Long/MAX_VALUE without one."
+  "Milliseconds until deadline, rounded up so that a partial millisecond
+   still counts as time left and zero means the deadline has passed; never
+   negative; Long/MAX_VALUE without one."
   ^long [deadline]
   (if deadline
-    (max 0 (quot (- (long deadline) (System/nanoTime)) 1000000))
+    (max 0 (quot (+ (- (long deadline) (System/nanoTime)) 999999) 1000000))
     Long/MAX_VALUE))
 
 (def ^:private setup-ms
