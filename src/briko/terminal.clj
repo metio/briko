@@ -32,7 +32,7 @@
   (tty? [terminal stream]
     "Whether the standard stream (:stdin, :stdout or :stderr) is a
      terminal: true, false, or nil when that cannot be told.")
-  (size [terminal]
+  (window-size [terminal]
     "The size of the controlling terminal as [rows columns], or nil when
      there is none or it cannot be read."))
 
@@ -41,6 +41,7 @@
   #{::invalid-options ::invalid-stream})
 
 (defn- refuse!
+  "Throws an ex-info with message whose data is data with :type type."
   [type message data]
   (throw (ex-info message (assoc data :type type))))
 
@@ -87,22 +88,27 @@
       (when (and (pos? rows) (pos? columns))
         [rows columns]))))
 
+(defrecord SystemTerminal []
+  Terminal
+  (env [_ name] (System/getenv ^String name))
+  (tty? [_ stream]
+    (when (proc-available?)
+      (terminal-device? (descriptor-target (descriptors stream)))))
+  (window-size [_]
+    (let [{:keys [exit out]} (process/run ["stty" "size"] {:in :tty :timeout-ms 2000})]
+      (when (zero? (long exit))
+        (parse-size out)))))
+
 (def system
   "The Terminal of this process. The environment is System/getenv. A stream
    is a terminal when /proc/self/fd says its descriptor points at a terminal
    device; without /proc that is unknown (nil). The size is what
    `stty size` prints with the controlling terminal as its stdin, run
    through briko.process within 2 seconds, or nil when there is no
-   controlling terminal or stty fails."
-  (reify Terminal
-    (env [_ name] (System/getenv ^String name))
-    (tty? [_ stream]
-      (when (proc-available?)
-        (terminal-device? (descriptor-target (descriptors stream)))))
-    (size [_]
-      (let [{:keys [exit out]} (process/run ["stty" "size"] {:in :tty :timeout-ms 2000})]
-        (when (zero? (long exit))
-          (parse-size out))))))
+   controlling terminal or stty fails. It is a record, because babashka
+   stops counting a reify as satisfying a protocol once a record extends
+   that protocol."
+  (->SystemTerminal))
 
 ;; Options
 
@@ -128,6 +134,8 @@
        opts))))
 
 (defn- check-stream!
+  "Refuses stream with ::invalid-stream unless it is :stdin, :stdout or
+   :stderr."
   [stream]
   (when-not (contains? descriptors stream)
     (refuse! ::invalid-stream "the stream must be :stdin, :stdout or :stderr" {:stream stream})))
@@ -185,7 +193,7 @@
 (defn width
   "The number of columns to fill: the first of the :env variables (COLUMNS
    by default) that holds a positive integer of at most `max-columns`, else
-   the columns of the controlling terminal (see `size`), else :fallback (80
+   the columns of the controlling terminal (see `window-size`), else :fallback (80
    by default, nil allowed). Whether the stream written to is a terminal is
    the caller's to check first: output that is captured usually wants a
    fixed width. Refuses invalid options with ::invalid-options."
@@ -199,6 +207,6 @@
                    :fallback [(fn [n] (or (nil? n) (and (int? n) (<= 1 (long n) max-columns))))
                               (str "nil or an int from 1 to " max-columns)]})]
      (or (some #(columns-value (env terminal %)) variables)
-         (when-let [[_ columns] (size terminal)]
+         (when-let [[_ columns] (window-size terminal)]
            (when (<= 1 (long columns) max-columns) columns))
          fallback))))
