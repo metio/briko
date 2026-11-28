@@ -68,6 +68,7 @@
    the caller runs; both read with `handle-line` and write with
    `write-response`."
   (:require [briko.json :as json]
+            [briko.json-schema :as json-schema]
             [clojure.math :as math]
             [clojure.string :as str])
   (:import (clojure.lang ExceptionInfo)
@@ -110,7 +111,9 @@
    with arguments it cannot take; ::invalid-tool-arguments refuses a
    `tools/call` whose arguments do not fit the tool's input schema, and
    its data names the tool, the :parameter and the :reason
-   (::unknown-parameter, ::missing-parameter or ::wrong-type)."
+   (::unknown-parameter, ::missing-parameter, ::wrong-type, or
+   ::schema for a value that breaks a keyword nested deeper, whose data
+   also carries the briko.json-schema :errors)."
   #{::invalid-arguments ::invalid-tool-arguments})
 
 (def list-methods
@@ -515,12 +518,28 @@
       (when-not (or (nil? required) (and (sequential? required) (every? (set (keys (properties inputSchema))) required)))
         (bad "required must list described properties")))))
 
+(defn- compile-schema
+  "The briko.json-schema validator of the `which` schema of tool
+   `tool-name`, refusing with ::invalid-arguments a schema it cannot
+   validate completely."
+  [tool-name which schema]
+  (try (json-schema/compile schema)
+       (catch ExceptionInfo e
+         (throw (ex-info (str "tool " (pr-str tool-name) ": " which " " (ex-message e))
+                         {:type ::invalid-arguments :tool tool-name})))))
+
+(defn- object-schema?
+  "Whether a schema's root says it describes an object, as revision
+   2025-11-25 requires of an output schema."
+  [schema]
+  (= "object" (field schema "type")))
+
 (defn- advertised
   "A tool as tools/list lists it: every key but :call, with an input
    schema that does not say whether it takes other properties saying it
    takes none, as the argument check enforces."
   [tool]
-  (-> (dissoc tool :call)
+  (-> (dissoc tool :call :input-validator :output-validator)
       (update :inputSchema #(if (= ::absent (field % "additionalProperties" ::absent))
                               (assoc % :additionalProperties false)
                               %))))
@@ -537,9 +556,10 @@
    additionalProperties allows more; a required parameter that is
    absent or null; or a value of another JSON type than its property
    names. Checks in that order, each over the parameters in name order,
-   so the refusal is the same on every call. A null optional parameter
-   counts as absent."
-  [{tool-name :name schema :inputSchema} args]
+   so the refusal is the same on every call, and then every other
+   keyword of the input schema through briko.json-schema (::schema). A
+   null optional parameter counts as absent."
+  [{tool-name :name schema :inputSchema :as tool} args]
   (let [props (properties schema)
         names (sort (keys props))
         takes (if (seq names) (str "; it takes " (str/join ", " names)) "; it takes none")
@@ -555,7 +575,35 @@
                   types (type-names (get props k))]
             :when (and (some? v) (seq types) (not (fits? types v)))]
       (refuse-arguments! tool-name ::wrong-type k
-                         (str tool-name " takes " k " as " (str/join " or " types) ", not " (json-type v))))))
+                         (str tool-name " takes " k " as " (str/join " or " types) ", not " (json-type v))))
+    (when-let [[{:keys [path message]} :as errs] (seq (json-schema/errors (:input-validator tool) (into {} (remove (comp nil? val)) args)))]
+      (throw (ex-info (str tool-name " takes " (if (seq path) (str/join "." path) "its arguments") ": " message)
+                      {:type ::invalid-tool-arguments :reason ::schema :tool tool-name
+                       :parameter (first path) :errors (vec errs)})))))
+
+(defn- tool-result
+  "The tools/call result of a tool's answer `{:text :structured :error?}`
+   for tool `t` in era `era`. Structured content goes in
+   `structuredContent`, and, when the tool gave no :text, its JSON goes
+   in the text block, which the specification asks of a tool returning
+   structured content. A tool with an output schema must return
+   structured content that fits it unless it reports a tool error;
+   anything else is a server error (-32603), since a client may trust
+   the schema. A legacy client sees structured content only when it is
+   an object, as revision 2025-11-25 defines it."
+  [{tool-name :name :keys [output-validator]} {:keys [text error?] :as answer} era]
+  (let [structured? (contains? answer :structured)
+        structured (:structured answer)]
+    (when (and output-validator (not error?))
+      (when-not structured?
+        (rpc-error! internal-error (str "internal error: tool " tool-name " returned no structured content for its output schema")))
+      (when-let [[{:keys [path message]}] (seq (json-schema/errors output-validator structured))]
+        (rpc-error! internal-error (str "internal error: tool " tool-name " returned structured content that does not fit its output schema at "
+                                        (if (seq path) (str/join "." path) "the root") ": " message))))
+    (let [send? (and structured? (or (= :modern era) (map? structured)))]
+      (cond-> {:content [{:type "text" :text (if (and (nil? text) structured?) (json/write-string structured) (str text))}]
+               :isError (boolean error?)}
+        send? (assoc :structuredContent structured)))))
 
 (defn tools
   "The feature of a tool registry: the `tools` capability and the
@@ -564,18 +612,25 @@
    definition (:title, :description, :annotations, :outputSchema …),
    which tools/list lists as given. A definition is refused with
    ::invalid-arguments when its name is outside 1 to 128 of
-   `A-Za-z0-9_.-` or repeats another's, it has no :call, or its input
+   `A-Za-z0-9_.-` or repeats another's, it has no :call, its input
    schema is no object schema, names an unknown type or requires an
-   undescribed parameter.
+   undescribed parameter, or its input or output schema is one
+   briko.json-schema cannot validate completely.
 
-   :call is `(fn [arguments request] {:text s :error? b})`: the tool's
-   answer as text, and whether it is a tool error, which the client sees
-   as `isError` in the result. It runs only once the arguments fit the
-   input schema (see `check-arguments!`); arguments that do not are a
-   tool error whose text is `(refusal e)` for the ::invalid-tool-arguments
-   ex-info e, its message unless `opts` names a :refusal function. A
-   call naming no known tool, or carrying arguments that are not an
-   object, answers -32602; absent arguments are an empty object."
+   :call is `(fn [arguments request] {:text s :structured v :error? b})`:
+   the tool's answer as text, its structured content (any JSON value,
+   which must fit the :outputSchema when the tool has one), and whether
+   it is a tool error, which the client sees as `isError` in the result
+   (see `tool-result`). Revision 2025-11-25 defines an output schema and
+   structured content as objects only, so a legacy client is listed the
+   :outputSchema only when its root type is object.
+
+   :call runs only once the arguments fit the input schema (see
+   `check-arguments!`); arguments that do not are a tool error whose text
+   is `(refusal e)` for the ::invalid-tool-arguments ex-info e, its
+   message unless `opts` names a :refusal function. A call naming no
+   known tool, or carrying arguments that are not an object, answers
+   -32602; absent arguments are an empty object."
   ([defs] (tools defs nil))
   ([defs {:keys [refusal] :or {refusal ex-message}}]
    (when-not (sequential? defs)
@@ -585,12 +640,17 @@
    (run! check-tool! defs)
    (when-let [dupe (some (fn [[n c]] (when (< 1 c) n)) (frequencies (map :name defs)))]
      (throw (ex-info (str "two tools are named " dupe) {:type ::invalid-arguments :tool dupe})))
-   (let [by-name (zipmap (map :name defs) defs)
-         listed (mapv advertised defs)
-         text-result (fn [text error?] {:content [{:type "text" :text (str text)}] :isError (boolean error?)})]
+   (let [defs (mapv (fn [{tool-name :name :keys [inputSchema outputSchema] :as t}]
+                      (cond-> (assoc t :input-validator (compile-schema tool-name "input schema" inputSchema))
+                        (contains? t :outputSchema)
+                        (assoc :output-validator (compile-schema tool-name "output schema" outputSchema))))
+                    defs)
+         by-name (zipmap (map :name defs) defs)
+         modern-listing (mapv advertised defs)
+         legacy-listing (mapv #(cond-> % (not (object-schema? (:outputSchema %))) (dissoc :outputSchema)) modern-listing)]
      {:capabilities {:tools {}}
       :handlers
-      {"tools/list" (fn [_ _] {:tools listed})
+      {"tools/list" (fn [_ request] {:tools (if (= :modern (:era request)) modern-listing legacy-listing)})
        "tools/call" (fn [params request]
                       (let [tool-name (get params "name")
                             args (get params "arguments" {})
@@ -601,9 +661,8 @@
                           (not (map? args)) (rpc-error! invalid-params "tool arguments must be an object")
                           :else (if-let [e (try (check-arguments! tool args) nil
                                                 (catch ExceptionInfo e e))]
-                                  (text-result (refusal e) true)
-                                  (let [{:keys [text error?]} ((:call tool) args request)]
-                                    (text-result text error?))))))}})))
+                                  {:content [{:type "text" :text (str (refusal e))}] :isError true}
+                                  (tool-result tool ((:call tool) args request) (:era request))))))}})))
 
 ;; Servers
 
