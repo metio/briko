@@ -22,6 +22,8 @@
            briko.http-file-test/with-temp-dir clojure.core/fn
            briko.http-idle-test/with-temp-dir clojure.core/fn
            briko.http-fake-test/with-temp-dir clojure.core/fn
+           briko.http-decode-test/with-temp-dir clojure.core/fn
+           briko.http-json-test/with-temp-dir clojure.core/fn
            briko.http-transport-test/with-temp-dir clojure.core/fn
            briko.loopback-test/with-temp-dir clojure.core/fn
            briko.ssh-keygen-test/with-temp-dir clojure.core/fn

@@ -343,6 +343,8 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (http/request :get release-url {:as {:file dest} :timeout-ms (* 4 60 60 1000) :idle-timeout-ms 60000})
 ```
 
+`:decompress? true` asks for gzip and deflate and decodes such a body as it is read, in every body mode, with `:max-bytes` bounding the decoded and the received bytes alike; another encoding or a body that does not decode is refused with `::bad-encoding`, and a decoded answer drops `Content-Encoding` and `Content-Length`. `redacted-url` gives the scheme, host, port and path of a URL, as refusals name it.
+
 `:transport` names the `briko.http/Transport` that carries the request, `jdk-transport` when nil. Every check and limit above applies before and after any transport: a transport only connects, sends one hop and hands back the status, the headers and an unread body stream.
 
 - `briko.http.fake` is a scripted `briko.http/Transport` for tests. Rules pair a matcher (`[method url]` with the URL exact or a predicate, or a predicate of the hop) with a response (a partial `{:status :headers :body}` map, or a function of the hop); the first match answers, and a hop no rule matches is refused with `:briko.http.fake/unscripted`. `timed-out`, `connect-failed`, `connect-timeout` and `tls-failed` script failed hops; `partial-body` delivers bytes and then fails, `stalled-body` delivers bytes and then waits until the request's own deadline cuts it off, `sized-body` generates a large body, and `in-turn` answers a sequence. briko.http checks the request before the fake sees it and reads the scripted body under the same limits, so a request the real transport refuses is refused here too. `calls` returns every hop with its method, URL, headers and body.
