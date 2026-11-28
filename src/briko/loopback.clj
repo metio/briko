@@ -58,6 +58,7 @@
   #{::invalid-config ::not-loopback ::invalid-token ::insecure-token-file})
 
 (defn- refuse!
+  "Throws an ex-info with message whose data is data plus :type type."
   [type message data]
   (throw (ex-info message (assoc data :type type))))
 
@@ -69,6 +70,8 @@
 ;; Refusal responses
 
 (defn- plain
+  "A plain-text response with status and body, marked nosniff, with
+   headers merged over the defaults."
   [status body & [headers]]
   {:status status
    :headers (merge {"Content-Type" "text/plain; charset=utf-8"
@@ -166,6 +169,7 @@
 ;; Checks
 
 (defn- header
+  "The value of the header named n, lower-case, in request, or nil."
   [request n]
   (get (:headers request) n))
 
