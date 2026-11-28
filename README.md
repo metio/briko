@@ -362,6 +362,18 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;; => ("https://api.example.org/items")
 ```
 
+- `briko.http.json` GETs JSON APIs over `briko.http` and `briko.json`. `get-json` answers the parsed body of a 2xx (keys as keywords, nil for an empty body, gzip and deflate asked for and decoded); `get-pages` reads every item of a list, following `Link: <…>; rel="next"` on the first URL's origin only, or counting `:page-param` pages until one is empty or shorter than the first, and refuses a list longer than `:max-pages` (100) instead of cutting it short. Another status is refused as `::auth`, `::not-found`, `::rate-limited`, `::server` or `::client`, with `:status`, the URL without its query and a one-line `:excerpt` of the body of at most 200 code points with hidden code points escaped; a body that is not JSON is `::decode`. 500, 502, 503, 504, 429 and a rate-limited 403 are repeated after each of `:retry-pauses-ms` (2 s and 10 s), or after the longer wait `Retry-After` or `X-RateLimit-Reset` asks for, while that stays within `:max-wait-ms` (60 s); a longer wait is refused at once with `:wait-ms`. Waits go through a `Clock` (`:clock`); `briko.http.fake/clock` records them without waiting. `rate-wait-ms` reads the wait a response asks for.
+
+```clojure
+(require '[briko.http.json :as hjson])
+
+(hjson/get-json "https://api.github.com/repos/metio/briko" {:headers {"Authorization" (str "Bearer " token)}})
+;; => {:name "briko" :default_branch "main" ...}
+(hjson/get-pages "https://codeberg.org/api/v1/orgs/metio/repos" {:query {"limit" 50} :page-param "page"})
+;; => [{:name "..."} ...]
+(hjson/get-pages "https://api.github.com/repos/metio/briko/actions/runs" {:items :workflow_runs :query {"per_page" 100}})
+```
+
 - `briko.loopback` guards each request an HTTP server bound to a loopback address answers, against DNS rebinding and cross-origin pages, over a plain request map any server can build (`{:headers {"host" … "origin" …}}`, names in lower case); it starts no server. `guard` answers 421 unless Host names the server exactly (`localhost` or the canonical address it is bound to, with its port; never `127.1`, `0x7f.1`, `2130706433` or `localhost.`), 403 for an Origin other than its own, and 413 or 400 for a Content-Length over the limit or malformed. `bearer-refusal` answers 401 unless the Authorization header presents the token, compared in constant time. `read-token-file` reads a token of at least 32 characters through `briko.secret`, refusing a file its group or others can reach; `read-body` reads at most one byte past the limit. Each refusal is a fixed response map that never echoes the request.
 
 ```clojure
