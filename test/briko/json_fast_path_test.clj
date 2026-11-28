@@ -9,6 +9,7 @@
    write walk against its rules."
   (:require [briko.json :as json]
             [briko.json-fixtures :as fixtures]
+            [briko.text :as text]
             [cheshire.core :as cheshire]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -200,7 +201,7 @@
   "escape-hidden as a single search with the full class, ASCII first."
   [^String printed]
   (str/replace printed
-               (re-pattern (str "[" @#'json/hidden-class "&&[^\\t\\n\\r]]"))
+               (re-pattern (str "[" (.pattern text/hidden-pattern) "&&[^\\t\\n\\r]]"))
                (fn [^String s] (str/join (map #(format "\\u%04X" (int %)) s)))))
 
 (def ^:private escapes-like-the-full-search

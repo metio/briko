@@ -50,6 +50,7 @@
    carries cheshire, a JVM consumer declares it, and a native image must
    require `cheshire.core` and `cheshire.factory` where it is built."
   (:require [babashka.fs :as fs]
+            [briko.text :as text]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import (java.io IOException InputStream StringReader)
@@ -600,39 +601,20 @@
 
 ;; Hidden code points
 
-(def ^:private hidden-class
-  "The code points that must not reach a reader raw, as a regex character
-   class: control characters (C0, DEL, C1), format characters (bidirectional
-   controls, zero-width characters, the byte order mark, tags), line and
-   paragraph separators, surrogates standing alone, unassigned code points and
-   noncharacters, and the default-ignorable code points of no such category
-   (the combining grapheme joiner, the Hangul fillers, the Khmer inherent
-   vowels, the Mongolian free variation selectors and the variation
-   selectors). Each is invisible, reorders text, moves a terminal's cursor or
-   cannot be encoded. A regex is matched natively, so a large text is
-   scanned in one pass of the JVM's own code. Which code points are
-   unassigned depends on the Unicode version of the running JVM."
-  (str "\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Cs}\\p{Cn}"
-       "\\x{034F}\\x{115F}-\\x{1160}\\x{17B4}-\\x{17B5}\\x{180B}-\\x{180F}"
-       "\\x{3164}\\x{FE00}-\\x{FE0F}\\x{FFA0}\\x{E0100}-\\x{E01EF}"))
-
-(def ^:private hidden-pattern
-  (re-pattern (str "[" hidden-class "]")))
-
 (def ^:private hidden-in-text
-  "A hidden code point other than tab, newline and carriage return: the
-   whitespace JSON reads between values, and which a JSON printer already
-   escapes inside a string. Java tests an intersection from the left and
-   stops at the first class that fails, so printable ASCII costs one
-   range check instead of the Unicode categories."
-  (re-pattern (str "[[^\\x20-\\x7E\\t\\n\\r]&&[" hidden-class "]]")))
+  "A hidden code point (see `briko.text/hidden-pattern`) other than tab,
+   newline and carriage return: the whitespace JSON reads between values,
+   and which a JSON printer already escapes inside a string. Java tests an
+   intersection from the left and stops at the first class that fails, so
+   printable ASCII costs one range check instead of the Unicode categories."
+  (re-pattern (str "[[^\\x20-\\x7E\\t\\n\\r]&&" (.pattern text/hidden-pattern) "]")))
 
 (defn hidden?
   "Whether the code point cp must not reach a reader raw: a control,
    format, separator, lone surrogate, unassigned or other
-   default-ignorable code point."
+   default-ignorable code point, as `briko.text/hidden?` names them."
   [cp]
-  (boolean (re-matches hidden-pattern (String. (Character/toChars (int cp))))))
+  (text/hidden? cp))
 
 (defn- unicode-escape
   "The \\uXXXX escape of the code points in s, a surrogate pair for one
