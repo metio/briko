@@ -123,7 +123,7 @@
         {:keys [excerpt url status]} (ex-data e)]
     (is (= 401 status))
     (is (= (str base "/user") url))
-    (is (= "{\"message\":\"Bad credentials\", \"documentation_url\":\"x\\u001B[31m\\u202E\"}" excerpt))
+    (is (= "{\"message\":\"Bad credentials\", \"documentation_url\":\"x\\u202E\"}" excerpt))
     (is (str/includes? (ex-message e) excerpt))
     (is (not (re-find #"[\u0000-\u001f\u202e]" (ex-message e))) "nothing raw reaches the message")))
 

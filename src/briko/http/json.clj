@@ -54,6 +54,7 @@
    ::too-many-pages instead of being cut short."
   (:require [briko.http :as http]
             [briko.json :as json]
+            [briko.text :as text]
             [clojure.string :as str])
   (:import (java.net URI)
            (java.nio.charset StandardCharsets)
@@ -222,17 +223,18 @@
   200)
 
 (defn- excerpt
-  "The start of body, bytes read as UTF-8, as one line for a message: runs
-   of whitespace turned into one space, cut to `max-excerpt` code points
-   with … marking the cut, and every hidden code point written as \\uXXXX
-   by `briko.json/escape-hidden`."
+  "The start of body, bytes read as UTF-8, as one line for a message: cut
+   to `max-excerpt` code points with … marking the cut, then made safe to
+   print by `briko.text/printable`, which removes escape sequences, turns
+   runs of whitespace into one space and writes every hidden code point as
+   \\uXXXX."
   [^bytes body]
-  (let [text (str/trim (str/replace (String. body StandardCharsets/UTF_8) #"\s+" " "))
+  (let [text (String. body StandardCharsets/UTF_8)
         n (.codePointCount text 0 (count text))
         cut (if (< max-excerpt n)
               (str (subs text 0 (.offsetByCodePoints text 0 (int max-excerpt))) "…")
               text)]
-    (json/escape-hidden cut)))
+    (text/printable cut)))
 
 (defn- status-type
   "The refusal :type of an answer with status and headers."
