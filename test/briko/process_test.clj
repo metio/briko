@@ -4,6 +4,7 @@
 (ns briko.process-test
   (:require [babashka.fs :as fs]
             [briko.process :as process]
+            [briko.process.output :as po]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -352,7 +353,7 @@
 (defn- tail-of
   "What tail-sink keeps of chunks, a sequence of byte vectors, with limit."
   [limit chunks]
-  (let [{:keys [consume finish]} (#'briko.process/tail-sink limit)]
+  (let [{:keys [consume finish]} (po/tail-sink limit)]
     (doseq [c chunks]
       (let [bs (byte-array (map unchecked-byte c))]
         (consume bs (alength bs))))
@@ -465,7 +466,7 @@
 (deftest a-file-sink-takes-nothing-once-finished
   (with-temp-dir [dir]
     (let [target (fs/path dir "out")
-          {:keys [consume finish]} (#'briko.process/file-sink (#'briko.process/open-output-file target))
+          {:keys [consume finish]} (po/file-sink (po/open-output-file target))
           bs (.getBytes "abc" "UTF-8")]
       (is (true? (consume bs 3)))
       (is (= {:written 3 :error nil} (finish)))
@@ -480,7 +481,7 @@
       ([_ _ _] (throw (java.io.IOException. "No space left on device"))))))
 
 (deftest a-failed-write-to-the-stdout-file-is-reported
-  (with-redefs-fn {#'briko.process/open-output-file (fn [_] (failing-stream))}
+  (with-redefs-fn {#'briko.process.output/open-output-file (fn [_] (failing-stream))}
     ;; yes writes until a write fails, so it ends only because the pipe
     ;; lost its reader; a run that kept reading would end at the deadline.
     #(let [r (process/run ["yes"] {:out {:file "unused"} :timeout-ms 20000})]
@@ -792,3 +793,59 @@
       (finally
         (.destroyForcibly proc)
         (.destroyForcibly stranger)))))
+
+;; Runners
+
+(deftest a-runner-wrapping-the-local-one-composes
+  (let [seen (atom [])
+        logging (reify process/Runner
+                  (-run [_ argv opts]
+                    (swap! seen conj [:run argv])
+                    (process/-run process/local-runner argv opts))
+                  (-start [_ argv opts]
+                    (swap! seen conj [:start argv])
+                    (process/-start process/local-runner argv opts)))]
+    (is (= "hi" (:out (process/run ["printf" "hi"] {:runner logging}))))
+    (let [h (process/start ["sleep" "300"] {:runner logging})]
+      (try
+        (is (true? (process/alive? h)))
+        (is (= 137 (process/close h)))
+        (finally (process/close h))))
+    (is (= [[:run ["printf" "hi"]] [:start ["sleep" "300"]]] @seen))
+    (is (= "hi" (:out (process/run ["printf" "hi"] {:runner process/local-runner}))))
+    (is (= "hi" (:out (process/run ["printf" "hi"] {:runner nil}))) "nil is the local runner")
+    (is (= ::process/invalid-options (refusal #(process/run ["true"] {:runner (fn [_ _])}))))))
+
+;; Stopping a run on JVM exit
+
+(defn- registered-count
+  []
+  (count @@#'briko.process/registry))
+
+(deftest a-run-asking-to-stop-on-exit-is-stopped-by-the-shutdown-hook
+  (let [before (registered-count)
+        started (promise)
+        during (promise)
+        result (future (process/run ["sleep" "300"] {:timeout-ms :none
+                                                     :stop-on-exit? true
+                                                     :on-start (fn [h]
+                                                                 (deliver during (registered-count))
+                                                                 (deliver started h))}))]
+    (try
+      (is (some? (deref started 5000 nil)))
+      (is (= (inc before) @during) "registered while it runs")
+      ;; The JVM starts the hook Thread on exit; this runs the same function.
+      (#'briko.process/stop-all!)
+      (is (= {:exit 137 :stopped? true} (select-keys (deref result 5000 nil) [:exit :stopped?])))
+      (is (= before (registered-count)) "unregistered once it returned")
+      (finally
+        (when-let [h (deref started 0 nil)] ((:stop h)))))))
+
+(deftest a-run-is-not-stopped-on-exit-unless-it-asks
+  (let [before (registered-count)
+        during (promise)]
+    (is (zero? (:exit (process/run ["true"] {:on-start (fn [_] (deliver during (registered-count)))}))))
+    (is (= before @during))
+    (is (zero? (:exit (process/run ["true"] {:stop-on-exit? true}))))
+    (is (= before (registered-count)) "a run that returned is unregistered")
+    (is (= ::process/invalid-options (refusal #(process/run ["true"] {:stop-on-exit? "yes"}))))))

@@ -77,7 +77,7 @@
 
 (defn- registered?
   [h]
-  (boolean (some (fn [x] (identical? x h)) (vals @@#'briko.process/registry))))
+  (boolean (some (fn [x] (identical? (:program x) (::process/program h))) (vals @@#'briko.process/registry))))
 
 (defn- free-port
   []

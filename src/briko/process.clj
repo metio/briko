@@ -77,7 +77,15 @@
    loopback port accepts, within a deadline) and `close` (kills the tree
    and every holder of the output, idempotent, returns the exit). Every
    started program still running is stopped by one JVM shutdown hook
-   unless the caller opts out with :stop-on-exit? false.
+   unless the caller opts out with :stop-on-exit? false; a run is stopped
+   by the same hook when the caller opts in with :stop-on-exit? true.
+
+   Both take the `Runner` that runs the program as the :runner option,
+   `local-runner` when it is nil. The argv and options are checked before
+   the runner is called, so a scripted runner such as briko.process.fake
+   refuses exactly the calls `local-runner` refuses, and a test hands its
+   fake to the one call under test instead of redefining a function for
+   every caller in the process.
 
    Invalid arguments are a programming error and throw an ex-info whose
    :type is in `refusal-types`; an unknown option is refused, so a
@@ -87,12 +95,12 @@
    InterruptedException with its interrupt flag set."
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
+            [briko.process.output :as po]
             [clojure.string :as str])
-  (:import (java.io ByteArrayOutputStream File FileInputStream IOException InputStream OutputStream
-                    RandomAccessFile)
+  (:import (java.io File FileInputStream IOException InputStream OutputStream RandomAccessFile)
            (java.nio.charset StandardCharsets)
-           (java.nio.file Files LinkOption OpenOption Path StandardOpenOption)
-           (java.util Arrays List)
+           (java.nio.file Files LinkOption Path)
+           (java.util List)
            (java.util.concurrent TimeUnit)))
 
 (set! *warn-on-reflection* true)
@@ -123,7 +131,12 @@
      of being captured: false.
    - :on-start, a function called with the handle {:pid :stop} once the
      program has started, or nil: nil. With one, the result also carries
-     :stopped?, whether :stop took effect before the run finished."
+     :stopped?, whether :stop took effect before the run finished.
+   - :stop-on-exit?, whether the program is stopped as by :stop when the
+     JVM shuts down, also on SIGTERM or SIGHUP, while the run lasts:
+     false.
+   - :runner, the `Runner` that runs the program, or nil for
+     `local-runner`, which runs it on this host: nil."
   {:timeout-ms 60000
    :extra-env {}
    :unset-env []
@@ -135,13 +148,16 @@
    :out-keep :head
    :err-keep :head
    :inherit-err? false
-   :on-start nil})
+   :on-start nil
+   :stop-on-exit? false
+   :runner nil})
 
 (def refusal-types
   "Every :type a refusal carries."
   #{::invalid-argv ::invalid-options ::on-start-failed ::invalid-handle ::exited-before-ready ::ready-timeout})
 
 (defn- refuse!
+  "Throws an ex-info with message whose data is data with :type type."
   [type message data]
   (throw (ex-info message (assoc data :type type))))
 
@@ -150,27 +166,71 @@
   [e]
   (contains? refusal-types (:type (ex-data e))))
 
+;; Seams
+
+(defprotocol Runner
+  "What runs the programs of `run` and `start`: `local-runner` on this
+   host, briko.process.fake from a script, or a caller's own, such as a
+   wrapper that logs every argv before it hands the call on to
+   `local-runner`. `run` and `start` check the argv and the options before
+   they call a Runner, so an implementation receives a valid argv and the
+   options merged over `defaults` or `start-defaults`, without :runner, and
+   applies no checks of its own. Call `run` and `start`, not these methods."
+  (-run [runner argv opts]
+    "Runs argv to its end as `run` documents and returns its result map.")
+  (-start [runner argv opts]
+    "Starts argv as `start` documents and returns its `Program`, whose
+     -pid is nil when the program could not be launched."))
+
+(defprotocol Program
+  "A program a `Runner` started, behind the handle `start` returns. The
+   functions `alive?`, `output`, `wait-ready` and `close` reach it only
+   through these methods."
+  (-pid [program]
+    "Its pid, or nil when it was never launched.")
+  (-alive? [program]
+    "Whether it runs.")
+  (-exit [program]
+    "Its exit once it ended, nil while it runs.")
+  (-output [program]
+    "What `output` answers for it.")
+  (-watch [program stream pattern matched]
+    "Delivers true to the promise matched once a line of stream, :out or
+     :err, matches the regex pattern, looking at its latest lines first.
+     Returns a function of no arguments that stops watching.")
+  (-accepts? [program host port timeout-ms]
+    "Whether a TCP connection to port on the loopback address host is
+     accepted within timeout-ms.")
+  (-close [program]
+    "Ends it as `close` documents and returns its exit. Idempotent."))
+
 ;; Arguments
 
 (defn- no-nul?
+  "Whether s holds no NUL character."
   [^String s]
   (neg? (.indexOf s (int 0))))
 
 (defn- env-name?
+  "Whether x is a string usable as an environment variable name."
   [x]
   (and (string? x) (not (str/blank? x)) (no-nul? x) (not (str/includes? x "="))))
 
 (defn- int-at-most?
+  "Whether x is an int from 0 to limit."
   [limit x]
   (and (int? x) (<= 0 (long x) (long limit))))
 
 (defn- path-like?
+  "Whether p names a file: a non-blank string without NUL, a File or a
+   Path."
   [p]
   (or (and (string? p) (not (str/blank? p)) (no-nul? p))
       (instance? File p)
       (instance? Path p)))
 
 (defn- file-spec?
+  "Whether x is {:file path} and nothing else."
   [x]
   (and (map? x) (= #{:file} (set (keys x))) (path-like? (:file x))))
 
@@ -192,7 +252,8 @@
    :err-keep [#{:head :tail} ":head or :tail"]
    :inherit-err? [boolean? "a boolean"]
    :on-start [(fn [f] (or (nil? f) (fn? f))) "nil or a function of one argument"]
-   :stop-on-exit? [boolean? "a boolean"]})
+   :stop-on-exit? [boolean? "a boolean"]
+   :runner [(fn [r] (or (nil? r) (satisfies? Runner r))) "nil or a briko.process/Runner"]})
 
 (def ^:private contradictions
   "[option given, options it rules out, why], each refused when given
@@ -224,10 +285,13 @@
     opts))
 
 (defn- options
+  "The run options opts merged over `defaults`, or a refusal."
   [opts]
   (checked-options opts defaults contradictions))
 
 (defn- check-argv!
+  "Refuses with ::invalid-argv unless argv is a non-empty sequence of
+   strings without NUL whose first element is not blank."
   [argv]
   (when-not (and (sequential? argv)
                  (seq argv)
@@ -241,6 +305,8 @@
              {})))
 
 (defn- environment
+  "This process's environment with :extra-env added and :unset-env
+   removed."
   [{:keys [extra-env unset-env]}]
   (apply dissoc (merge (into {} (System/getenv)) extra-env) unset-env))
 
@@ -262,124 +328,6 @@
 (def ^:private setup-ms
   "The bound on creating the pipes of a run without a deadline."
   60000)
-
-;; Sinks: where a stream's bytes go. Each is {:consume (fn [buf n]) and
-;; :finish (fn [])}. consume answers whether to go on reading; finish
-;; stops it accepting bytes and returns its part of the result. Both run
-;; under the sink's lock, so a reader thread abandoned to a pipe that a
-;; process out of reach still holds can neither change a result already
-;; returned nor write into a file after `run` came back.
-
-(defn- locked-sink
-  "A sink of consume and finish under one lock. With so-far, the sink also
-   answers :peek, so-far called under the lock: its part of the result
-   so far, without finishing."
-  ([consume finish] (locked-sink consume finish nil))
-  ([consume finish so-far]
-   (let [lock (Object.)
-         open (volatile! true)]
-     (cond-> {:consume (fn [buf n] (locking lock (and @open (consume buf n))))
-              :finish (fn [] (locking lock (vreset! open false) (finish)))}
-       so-far (assoc :peek (fn [] (locking lock (so-far))))))))
-
-(defn- head-sink
-  "Keeps the first limit bytes."
-  [limit]
-  (let [sink (ByteArrayOutputStream.)
-        limit (long limit)
-        dropped (volatile! false)]
-    (locked-sink
-     (fn [^bytes buf n]
-       (let [n (long n)
-             kept (min n (max 0 (- limit (.size sink))))]
-         (when (pos? kept) (.write sink buf 0 (int kept)))
-         (when (< kept n) (vreset! dropped true))
-         true))
-     (fn [] {:bytes (.toByteArray sink) :dropped? @dropped}))))
-
-(defn- continuation-byte?
-  [b]
-  (= 0x80 (bit-and (long b) 0xC0)))
-
-(defn- from-whole-character
-  "bs without the UTF-8 continuation bytes it starts with, at most three,
-   so a tail cut in the middle of a character starts at the next one."
-  ^bytes [^bytes bs]
-  (let [skip (count (take-while continuation-byte? (take 3 bs)))]
-    (Arrays/copyOfRange bs (int skip) (alength bs))))
-
-(defn- last-bytes
-  ^bytes [^bytes bs limit]
-  (let [len (alength bs)
-        limit (long limit)]
-    (if (> len limit)
-      (Arrays/copyOfRange bs (int (- len limit)) len)
-      bs)))
-
-(defn- tail-sink
-  "Keeps the last limit bytes. The buffer grows to at most limit plus
-   max(limit, 8192) bytes before it is cut back to the last limit, so
-   memory stays bounded and each byte is copied a bounded number of times."
-  [limit]
-  (let [sink (ByteArrayOutputStream.)
-        limit (long limit)
-        slack (max limit 8192)
-        total (volatile! 0)
-        snapshot (fn []
-                   (let [dropped? (> (long @total) limit)
-                         kept (last-bytes (.toByteArray sink) limit)]
-                     {:bytes (if dropped? (from-whole-character kept) kept)
-                      :dropped? dropped?}))]
-    (locked-sink
-     (fn [^bytes buf n]
-       (let [n (long n)]
-         (vswap! total + n)
-         (cond
-           (zero? limit) nil
-
-           (>= n limit)
-           (do (.reset sink)
-               (.write sink buf (int (- n limit)) (int limit)))
-
-           :else
-           (do (.write sink buf 0 (int n))
-               (when (> (.size sink) (+ limit slack))
-                 (let [kept (last-bytes (.toByteArray sink) limit)]
-                   (.reset sink)
-                   (.write sink kept 0 (alength kept))))))
-         true))
-     snapshot
-     snapshot)))
-
-(defn- capture-sink
-  [keep limit]
-  (if (= :tail keep) (tail-sink limit) (head-sink limit)))
-
-(defn- file-sink
-  "Writes every byte to out. A failed write closes out, records the reason
-   and stops reading, so the program's next write fails instead of being
-   discarded."
-  [^OutputStream out]
-  (let [written (volatile! 0)
-        error (volatile! nil)
-        close! (fn []
-                 (try (.close out)
-                      (catch IOException e
-                        (when-not @error (vreset! error (str "could not close the output file: " (ex-message e)))))))]
-    (locked-sink
-     (fn [^bytes buf n]
-       (try
-         (.write out buf 0 (int n))
-         (vswap! written + (long n))
-         true
-         (catch IOException e
-           (vreset! error (str "could not write the output file: " (ex-message e)))
-           (close!)
-           false)))
-     (fn []
-       (close!)
-       {:written @written :error @error})
-     (fn [] {:written @written :error @error}))))
 
 ;; Streams
 
@@ -443,24 +391,6 @@
                   (throw (IOException. (str "the stdin file " f " is not a regular file"))))
                 f)
     :else nil))
-
-(def ^:private output-file-options
-  (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/TRUNCATE_EXISTING
-                          StandardOpenOption/WRITE LinkOption/NOFOLLOW_LINKS]))
-
-(defn- open-output-file
-  "Opens the file at path for writing, created owner-only when it does not
-   exist, truncated when it is a regular file. Throws an IOException when
-   it is a symbolic link or exists and is not a regular file, since
-   opening a named pipe for writing blocks until a reader arrives."
-  ^OutputStream [path]
-  (let [p (fs/path path)]
-    (when (and (Files/exists p (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-               (not (Files/isRegularFile p (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))))
-      (throw (IOException. (str "the stdout file " p " is not a regular file"))))
-    (when-not (Files/exists p (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-      (fs/create-file p {:posix-file-permissions "rw-------"}))
-    (Files/newOutputStream p ^"[Ljava.nio.file.OpenOption;" output-file-options)))
 
 ;; Output pipes
 
@@ -526,6 +456,7 @@
   (RandomAccessFile. path "rw"))
 
 (defn- close-quietly
+  "Closes c, when there is one, ignoring an IOException."
   [^java.io.Closeable c]
   (when c
     (try (.close c) (catch IOException _ nil))))
@@ -701,25 +632,6 @@
               (.join (if (.isAlive out-thread) out-thread err-thread) step))
             (recur (min 500 (* 2 interval))))))))
 
-(defn- text
-  ^String [^bytes bs]
-  (String. bs StandardCharsets/UTF_8))
-
-(defn- launch-failure
-  [^String reason opts]
-  (cond-> {:exit 127
-           :out ""
-           :err reason
-           :timed-out? false
-           :launched? false
-           :out-truncated? false
-           :err-truncated? false}
-    (:out opts) (assoc :out nil :out-bytes 0 :out-error nil)))
-
-(defn- reason-of
-  ^String [^Exception e]
-  (or (ex-message e) (.getName (class e))))
-
 (defn- launch
   "Starts the program with stdout, and stderr unless it is inherited,
    redirected to the named pipes at paths, and opens their read ends.
@@ -737,7 +649,7 @@
                   (catch Exception e e))]
     (if (instance? Exception started)
       (do (run! close-quietly keepers)
-          {:failure (str "could not run the program: " (reason-of started))})
+          {:failure (str "could not run the program: " (po/reason started))})
       (let [^Process proc (:proc started)]
         (try
           {:proc proc :readers (mapv open-reader paths)}
@@ -747,46 +659,65 @@
           (finally
             (run! close-quietly keepers)))))))
 
-(defn- stdout-sink
-  "The sink for stdout, or {:failure reason} when its file cannot be
-   opened."
-  [{:keys [out out-keep max-out-bytes]}]
-  (if out
-    (try
-      (file-sink (open-output-file (:file out)))
-      (catch IOException e
-        {:failure (str "could not open the stdout file: " (reason-of e))}))
-    (capture-sink out-keep max-out-bytes)))
+;; Stopping on JVM exit
 
-(defn- result
-  [exit timed-out? opts out err]
-  (merge {:exit exit
-          :err (text (:bytes err))
-          :timed-out? timed-out?
-          :launched? true
-          :err-truncated? (:dropped? err)}
-         (if (:out opts)
-           {:out nil :out-truncated? false :out-bytes (:written out) :out-error (:error out)}
-           {:out (text (:bytes out)) :out-truncated? (:dropped? out)})))
+(defonce ^:private registry
+  ;; id -> {:kill!}, plus :program for a started one, of every run or
+  ;; started program on this host with :stop-on-exit? true that has
+  ;; neither returned, been closed nor finished on its own.
+  (atom {}))
+
+(defn- stop-all!
+  "Stops every registered program: kills them all first, so none waits
+   for another's grace, then closes each started one; a run collects its
+   own result. What the shutdown hook runs."
+  []
+  (let [entries (vals @registry)]
+    (doseq [{:keys [kill!]} entries]
+      #_{:splint/disable [lint/catch-throwable]}
+      (try (kill!) (catch Throwable _ nil)))
+    (doseq [{:keys [program]} entries]
+      #_{:splint/disable [lint/catch-throwable]}
+      (when program
+        (try (-close program) (catch Throwable _ nil))))))
+
+(defonce ^:private shutdown-hook
+  ;; One hook for every registered program, registered on the first run
+  ;; or start that asks for it. SIGTERM and SIGHUP run shutdown hooks and
+  ;; halt the JVM without unwinding any thread, so no finally of the
+  ;; caller runs.
+  ;; The hook is a registered, unstarted Thread; it holds no reference
+  ;; that keeps the JVM running, and stop-all! is bounded by the kills and
+  ;; one grace per program.
+  (delay (let [t (Thread. ^Runnable (fn [] (stop-all!)) "briko.process shutdown")]
+           (.addShutdownHook (Runtime/getRuntime) t)
+           t)))
 
 (defn- run-with-pipes
-  [argv {:keys [in max-err-bytes err-keep inherit-err? on-start] :as opts} deadline ^String pipe-dir]
+  "Runs argv with opts, its output on named pipes created below pipe-dir,
+   until it finished, deadline passed or it was stopped, and returns its
+   result."
+  [argv {:keys [in max-err-bytes err-keep inherit-err? on-start stop-on-exit?] :as opts} deadline ^String pipe-dir]
   (let [paths (cond-> [(str pipe-dir File/separator "out")]
                 (not inherit-err?) (conj (str pipe-dir File/separator "err")))
         failure (make-fifos! paths (or deadline (deadline-of setup-ms)))
-        out-sink (when-not failure (stdout-sink opts))
+        out-sink (when-not failure (po/stdout-sink opts))
         {:keys [^Process proc readers] :as launched} (when-not (or failure (:failure out-sink))
                                                        (launch argv opts paths))]
     (if-let [reason (or (some->> failure (str "could not create the output pipes: "))
                         (:failure out-sink)
                         (:failure launched))]
       (do (when-let [finish (:finish out-sink)] (finish))
-          (launch-failure reason opts))
+          (po/launch-failure reason opts))
       (let [err-sink (if inherit-err?
-                       (locked-sink (fn [_ _] true) (fn [] {:bytes (byte-array 0) :dropped? false}))
-                       (capture-sink err-keep max-err-bytes))
+                       (po/discard-sink)
+                       (po/capture-sink err-keep max-err-bytes))
             seen (atom #{})
             {:keys [state halt! done!]} (controller proc seen pipe-dir)
+            id (Object.)
+            _ (when stop-on-exit?
+                @shutdown-hook
+                (swap! registry assoc id {:kill! (fn [] (halt! :stopped))}))
             _ (feed! (.getOutputStream proc) in)
             out-thread (drain! (first readers) out-sink)
             err-thread (if inherit-err?
@@ -836,10 +767,31 @@
                          ;; A killed program not reaped within the grace.
                          (.isAlive proc) 137
                          :else (.exitValue proc))]
-              (cond-> (result exit (boolean timed-out?) opts ((:finish out-sink)) ((:finish err-sink)))
+              (cond-> (po/result exit (boolean timed-out?) opts ((:finish out-sink)) ((:finish err-sink)))
                 on-start (assoc :stopped? (= :stopped final)))))
           (finally
-            (done!)))))))
+            (done!)
+            (swap! registry dissoc id)))))))
+
+(defn- run-local
+  "Runs argv on this host with opts, already checked, and returns its
+   result: what `local-runner` does for `run`."
+  [argv opts]
+  ;; Realized before the deadline is armed: the first call may load a
+  ;; namespace.
+  @native-mkfifo
+  (let [deadline (deadline-of (:timeout-ms opts))
+        pipe-dir (try
+                   (str (fs/real-path (fs/create-temp-dir {:prefix "briko-process-"})))
+                   (catch IOException e e))]
+    (if (instance? IOException pipe-dir)
+      (po/launch-failure (str "could not create the output pipes: " (po/reason pipe-dir)) opts)
+      (try
+        (run-with-pipes argv opts deadline pipe-dir)
+        (finally
+          (try (fs/delete-tree pipe-dir) (catch IOException _ nil)))))))
+
+(declare local-runner)
 
 (defn run
   "Runs argv, a non-empty sequence of strings whose first element is the
@@ -851,24 +803,13 @@
    A run whose :out-error is set left an incomplete file, whatever its
    exit. With :on-start the result also carries :stopped?, and a callback
    that throws makes `run` refuse with ::on-start-failed after the
-   program was stopped."
+   program was stopped. The argv and options are checked here, before
+   the :runner sees them, so every Runner refuses the same calls."
   ([argv] (run argv nil))
   ([argv opts]
    (check-argv! argv)
-   ;; Realized before the deadline is armed: the first call may load a
-   ;; namespace.
-   @native-mkfifo
-   (let [opts (options opts)
-         deadline (deadline-of (:timeout-ms opts))
-         pipe-dir (try
-                    (str (fs/real-path (fs/create-temp-dir {:prefix "briko-process-"})))
-                    (catch IOException e e))]
-     (if (instance? IOException pipe-dir)
-       (launch-failure (str "could not create the output pipes: " (reason-of pipe-dir)) opts)
-       (try
-         (run-with-pipes argv opts deadline pipe-dir)
-         (finally
-           (try (fs/delete-tree pipe-dir) (catch IOException _ nil))))))))
+   (let [{:keys [runner] :as opts} (options opts)]
+     (-run (or runner local-runner) argv (dissoc opts :runner)))))
 
 ;; Started programs
 
@@ -883,7 +824,9 @@
    - :max-err-bytes, the end of stderr kept: 64 KiB.
    - :stop-on-exit?, whether the program is stopped when the JVM shuts
      down, also on SIGTERM or SIGHUP: true. With false the caller alone
-     decides when it ends, and it may outlive the JVM."
+     decides when it ends, and it may outlive the JVM.
+   - :runner, the `Runner` that starts the program, or nil for
+     `local-runner`: nil."
   {:extra-env {}
    :unset-env []
    :dir nil
@@ -892,7 +835,8 @@
    :max-out-bytes 65536
    :max-err-bytes 65536
    :inherit-err? false
-   :stop-on-exit? true})
+   :stop-on-exit? true
+   :runner nil})
 
 (def ^:private start-contradictions
   [[:out #{:max-out-bytes} "stdout written to a file is not kept"]
@@ -932,111 +876,6 @@
    :settle-ms [(partial int-at-most? Integer/MAX_VALUE) "an int from 0 to Integer/MAX_VALUE milliseconds"]
    :close-on-refusal? [boolean? "a boolean"]})
 
-;; Lines, for ready patterns
-
-(def ^:private max-line-bytes
-  "The bytes of a line a ready pattern is matched against; the rest of a
-   longer line is not looked at."
-  4096)
-
-(def ^:private history-lines
-  "How many of a stream's latest lines a ready pattern is matched against
-   besides the lines that arrive while it waits."
-  64)
-
-(defn- line-log
-  []
-  {:lock (Object.)
-   :partial (ByteArrayOutputStream.)
-   :history (volatile! [])
-   :watchers (volatile! #{})})
-
-(defn- emit-line!
-  "Ends the partial line: keeps it in the history and hands it to every
-   watcher. Called under the log's lock."
-  [{:keys [^ByteArrayOutputStream partial history watchers]}]
-  (let [s (String. (.toByteArray partial) StandardCharsets/UTF_8)
-        line (if (str/ends-with? s "\r") (subs s 0 (dec (count s))) s)]
-    (.reset partial)
-    (vswap! history (fn [h] (let [h (conj h line)] (if (> (count h) history-lines) (vec (rest h)) h))))
-    (run! (fn [w] (w line)) @watchers)))
-
-(defn- feed-lines!
-  "Splits the n bytes of buf into lines. The bytes are searched for
-   newlines through an ISO-8859-1 string, one char per byte, so the search
-   is native on both runtimes; each line is decoded as UTF-8."
-  [{:keys [lock ^ByteArrayOutputStream partial] :as log} ^bytes buf n]
-  (let [n (long n)
-        s (String. buf 0 (int n) StandardCharsets/ISO_8859_1)
-        append! (fn [from to]
-                  (let [k (min (- (long to) (long from)) (max 0 (- (long max-line-bytes) (.size partial))))]
-                    (when (pos? k) (.write partial buf (int from) (int k)))))]
-    (locking lock
-      (loop [from 0]
-        (let [i (.indexOf s "\n" (int from))]
-          (if (neg? i)
-            (append! from n)
-            (do (append! from i)
-                (emit-line! log)
-                (recur (inc i)))))))))
-
-(defn- flush-line!
-  "Ends a last line without a newline at end of file."
-  [{:keys [lock ^ByteArrayOutputStream partial] :as log}]
-  (locking lock
-    (when (pos? (.size partial))
-      (emit-line! log))))
-
-(defn- watched
-  "sink, with every chunk also split into lines on log."
-  [sink log]
-  (assoc sink
-         :consume (fn [buf n] (feed-lines! log buf n) ((:consume sink) buf n))
-         :eof (fn [] (flush-line! log))))
-
-(defn- watch!
-  "Delivers matched once a line of log matches pattern, looking at the
-   history first. Returns a function that stops watching."
-  [{:keys [lock history watchers]} pattern matched]
-  (let [w (fn [line] (when (re-find pattern line) (deliver matched true)))]
-    (locking lock
-      (if (some (fn [line] (re-find pattern line)) @history)
-        (deliver matched true)
-        (vswap! watchers conj w)))
-    (fn [] (locking lock (vswap! watchers disj w)))))
-
-;; The registry of started programs
-
-(defonce ^:private registry
-  ;; id -> handle of every started program with :stop-on-exit? true that
-  ;; has neither been closed nor finished on its own.
-  (atom {}))
-
-(declare close)
-
-(defn- stop-all!
-  "Stops every registered program: kills them all first, so none waits
-   for another's grace, then closes each. What the shutdown hook runs."
-  []
-  (let [handles (vals @registry)]
-    (doseq [h handles]
-      #_{:splint/disable [lint/catch-throwable]}
-      (try ((::kill! h)) (catch Throwable _ nil)))
-    (doseq [h handles]
-      #_{:splint/disable [lint/catch-throwable]}
-      (try (close h) (catch Throwable _ nil)))))
-
-(defonce ^:private shutdown-hook
-  ;; One hook for every started program, registered on the first start
-  ;; that asks for it. SIGTERM and SIGHUP run shutdown hooks and halt the
-  ;; JVM without unwinding any thread, so no finally of the caller runs.
-  ;; The hook is a registered, unstarted Thread; it holds no reference
-  ;; that keeps the JVM running, and stop-all! is bounded by the kills and
-  ;; one grace per program.
-  (delay (let [t (Thread. ^Runnable (fn [] (stop-all!)) "briko.process shutdown")]
-           (.addShutdownHook (Runtime/getRuntime) t)
-           t)))
-
 ;; Starting
 
 (defn- start-with-pipes
@@ -1046,7 +885,7 @@
   (let [paths (cond-> [(str pipe-dir File/separator "out")]
                 (not inherit-err?) (conj (str pipe-dir File/separator "err")))
         failure (make-fifos! paths (deadline-of setup-ms))
-        out-sink (when-not failure (stdout-sink (assoc opts :out-keep :tail)))
+        out-sink (when-not failure (po/stdout-sink (assoc opts :out-keep :tail)))
         launched (when-not (or failure (:failure out-sink))
                    (launch argv opts paths))]
     (if-let [reason (or (some->> failure (str "could not create the output pipes: "))
@@ -1056,14 +895,13 @@
           {:failure reason})
       (let [^Process proc (:proc launched)
             readers (:readers launched)
-            nothing (fn [] {:bytes (byte-array 0) :dropped? false})
             err-sink (if inherit-err?
-                       (locked-sink (fn [_ _] true) nothing nothing)
-                       (tail-sink max-err-bytes))
-            out-log (line-log)
-            err-log (line-log)
-            out-sink (watched out-sink out-log)
-            err-sink (watched err-sink err-log)]
+                       (po/discard-sink)
+                       (po/tail-sink max-err-bytes))
+            out-log (po/line-log)
+            err-log (po/line-log)
+            out-sink (po/watched out-sink out-log)
+            err-sink (po/watched err-sink err-log)]
         (feed! (.getOutputStream proc) in)
         {:proc proc
          :out-sink out-sink
@@ -1075,29 +913,35 @@
                        (daemon! (fn []))
                        (drain! (second readers) err-sink))}))))
 
-(defn- output-of
-  [opts out err]
-  (dissoc (result 0 false opts out err) :exit :timed-out? :launched?))
+(defn- port-open?
+  "Whether a TCP connection to port on host is accepted within
+   timeout-ms."
+  [^String host port timeout-ms]
+  (try
+    (with-open [socket (java.net.Socket.)]
+      (.connect socket (java.net.InetSocketAddress. host (int port)) (int timeout-ms))
+      true)
+    (catch IOException _ false)))
 
-(defn- failed-handle
-  "The handle of a program that did not start: never alive, closed with
+(defn- failed-program
+  "The Program of a program that did not start: never alive, closed with
    127, its reason in the stderr of `output`."
   [reason opts]
-  (let [failure (launch-failure reason opts)]
-    {:pid nil
-     :launched? false
-     ::alive? (constantly false)
-     ::exit-value (constantly 127)
-     ::output (constantly (dissoc failure :exit :timed-out? :launched?))
-     ::watch (fn [_ _ _] (fn []))
-     ::kill! (constantly nil)
-     ::close! (constantly 127)}))
+  (let [output (dissoc (po/launch-failure reason opts) :exit :timed-out? :launched?)]
+    (reify Program
+      (-pid [_] nil)
+      (-alive? [_] false)
+      (-exit [_] 127)
+      (-output [_] output)
+      (-watch [_ _ _ _] (fn []))
+      (-accepts? [_ _ _ _] false)
+      (-close [_] 127))))
 
-(defn- started-handle
-  "The handle of a started program. One lock orders its states:
-   :running becomes :finished when the program exited and its output
-   closed, or :killed when close or the shutdown hook killed it; both end
-   in :closed once close collected what was left."
+(defn- started-program
+  "The Program of a program started on this host. One lock orders its
+   states: :running becomes :finished when the program exited and its
+   output closed, or :killed when close or the shutdown hook killed it;
+   both end in :closed once close collected what was left."
   [{:keys [^Process proc out-sink err-sink out-log err-log ^Thread out-thread ^Thread err-thread]}
    {:keys [stop-on-exit?] :as opts} pipe-dir]
   (let [lock (Object.)
@@ -1148,23 +992,51 @@
                         (vreset! state :finished)
                         (unregister!)))
                     (catch InterruptedException _ nil)))
-        handle {:pid (.pid proc)
-                :launched? true
-                ::opts opts
-                ::alive? (fn [] (.isAlive proc))
-                ::exit-value (fn [] (when-not (.isAlive proc) (.exitValue proc)))
-                ::output (fn [] (output-of opts ((:peek out-sink)) ((:peek err-sink))))
-                ::watch (fn [stream pattern matched]
-                          (watch! (if (= :err stream) err-log out-log) pattern matched))
-                ::kill! kill!
-                ::close! close!}]
+        program (reify Program
+                  (-pid [_] (.pid proc))
+                  (-alive? [_] (.isAlive proc))
+                  (-exit [_] (when-not (.isAlive proc) (.exitValue proc)))
+                  (-output [_] (po/output-of opts ((:peek out-sink)) ((:peek err-sink))))
+                  (-watch [_ stream pattern matched]
+                    (po/watch! (if (= :err stream) err-log out-log) pattern matched))
+                  (-accepts? [_ host port timeout-ms] (port-open? host port timeout-ms))
+                  (-close [_] (close!)))]
     ;; Registered before the monitor starts, so a program that finishes at
     ;; once is unregistered after it was registered, never before.
     (when stop-on-exit?
       @shutdown-hook
-      (swap! registry assoc id handle))
+      (swap! registry assoc id {:program program :kill! kill!}))
     (daemon! monitor)
-    handle))
+    program))
+
+(defn- start-local
+  "Starts argv on this host with opts, already checked, and returns its
+   Program: what `local-runner` does for `start`."
+  [argv opts]
+  (let [pipe-dir (try
+                   (str (fs/real-path (fs/create-temp-dir {:prefix "briko-process-"})))
+                   (catch IOException e e))]
+    (if (instance? IOException pipe-dir)
+      (failed-program (str "could not create the output pipes: " (po/reason pipe-dir)) opts)
+      (let [parts (try
+                    (start-with-pipes argv opts pipe-dir)
+                    (finally
+                      ;; Both ends of every pipe are open now, so the
+                      ;; names can go: nothing is left on disk whatever
+                      ;; becomes of this JVM. /proc still names a removed
+                      ;; pipe by its old path, which the holder kill
+                      ;; relies on.
+                      (try (fs/delete-tree pipe-dir) (catch IOException _ nil))))]
+        (if-let [reason (:failure parts)]
+          (failed-program reason opts)
+          (started-program parts opts pipe-dir))))))
+
+(def local-runner
+  "The `Runner` that runs programs on this host, as the namespace
+   docstring describes: what `run` and `start` use when :runner is nil."
+  (reify Runner
+    (-run [_ argv opts] (run-local argv opts))
+    (-start [_ argv opts] (start-local argv opts))))
 
 (defn start
   "Starts argv, a non-empty sequence of strings whose first element is
@@ -1179,39 +1051,28 @@
    kept. A program that cannot be launched, also for want of `mkfifo`,
    gives a handle with :pid nil and :launched? false that is never alive,
    whose `output` carries the reason in :err and whose `close` answers
-   127. Invalid arguments are refused as for `run`."
+   127. Invalid arguments are refused as for `run`, before the :runner
+   sees them."
   ([argv] (start argv nil))
   ([argv opts]
    (check-argv! argv)
-   (let [opts (checked-options opts start-defaults start-contradictions)
-         pipe-dir (try
-                    (str (fs/real-path (fs/create-temp-dir {:prefix "briko-process-"})))
-                    (catch IOException e e))]
-     (if (instance? IOException pipe-dir)
-       (failed-handle (str "could not create the output pipes: " (reason-of pipe-dir)) opts)
-       (let [parts (try
-                     (start-with-pipes argv opts pipe-dir)
-                     (finally
-                       ;; Both ends of every pipe are open now, so the
-                       ;; names can go: nothing is left on disk whatever
-                       ;; becomes of this JVM. /proc still names a removed
-                       ;; pipe by its old path, which the holder kill
-                       ;; relies on.
-                       (try (fs/delete-tree pipe-dir) (catch IOException _ nil))))]
-         (if-let [reason (:failure parts)]
-           (failed-handle reason opts)
-           (started-handle parts opts pipe-dir)))))))
+   (let [{:keys [runner] :as opts} (checked-options opts start-defaults start-contradictions)
+         opts (dissoc opts :runner)
+         program (-start (or runner local-runner) argv opts)
+         pid (-pid program)]
+     {:pid pid :launched? (some? pid) ::opts opts ::program program})))
 
 (defn- check-handle!
+  "Refuses with ::invalid-handle unless h is a handle `start` returned."
   [h]
-  (when-not (and (map? h) (fn? (::close! h)))
+  (when-not (and (map? h) (satisfies? Program (::program h)))
     (refuse! ::invalid-handle "not a handle returned by start" {})))
 
 (defn alive?
   "Whether the started program is running."
   [h]
   (check-handle! h)
-  (boolean ((::alive? h))))
+  (boolean (-alive? (::program h))))
 
 (defn output
   "What the started program wrote so far, kept as `start` was told:
@@ -1221,7 +1082,7 @@
    stream was longer than its limit, so its start is gone."
   [h]
   (check-handle! h)
-  ((::output h)))
+  (-output (::program h)))
 
 (defn close
   "Ends the started program: kills it, every descendant seen while it
@@ -1231,9 +1092,11 @@
    call returns the same exit and kills nothing."
   [h]
   (check-handle! h)
-  ((::close! h)))
+  (-close (::program h)))
 
 (defn- wait-options
+  "The options of `wait-ready` for the handle h, merged over
+   `wait-ready-defaults`, or a refusal with ::invalid-options."
   [opts h]
   (let [given opts
         _ (when-not (or (nil? opts) (map? opts))
@@ -1253,14 +1116,6 @@
     (when (and (:pattern opts) (= :err (:stream opts)) (:launched? h) (:inherit-err? (::opts h)))
       (refuse! ::invalid-options "stderr is inherited and cannot be watched" {:option :stream}))
     opts))
-
-(defn- port-open?
-  [^String host port timeout-ms]
-  (try
-    (with-open [socket (java.net.Socket.)]
-      (.connect socket (java.net.InetSocketAddress. host (int port)) (int timeout-ms))
-      true)
-    (catch IOException _ false)))
 
 (defn wait-ready
   "Waits until the started program is ready, with the options in
@@ -1282,20 +1137,21 @@
   ([h opts]
    (check-handle! h)
    (let [{:keys [pattern port stream host timeout-ms settle-ms close-on-refusal?]} (wait-options opts h)
+         program (::program h)
          deadline (deadline-of timeout-ms)
          settle-ns (* 1000000 (long settle-ms))
          matched (promise)
-         unwatch (when pattern ((::watch h) stream pattern matched))
+         unwatch (when pattern (-watch program stream pattern matched))
          ready? (fn []
                   (if pattern
                     (realized? matched)
-                    (port-open? host port (max 1 (min 200 (remaining-ms deadline))))))]
+                    (-accepts? program host port (max 1 (min 200 (remaining-ms deadline))))))]
      (try
        (loop [ready-since nil]
          (let [ready-since (or ready-since (when (ready?) (System/nanoTime)))]
            (cond
-             (not ((::alive? h)))
-             (let [exit (if close-on-refusal? (close h) ((::exit-value h)))]
+             (not (-alive? program))
+             (let [exit (if close-on-refusal? (close h) (-exit program))]
                (refuse! ::exited-before-ready "the program is not running and was not ready" {:exit exit}))
 
              (and ready-since (>= (- (System/nanoTime) (long ready-since)) settle-ns))
