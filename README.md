@@ -214,6 +214,19 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   (when response (mcp/write-response response)))
 ```
 
+- `briko.mcp.prompts` builds the prompts feature: `prompts/list` lists the definitions as given, and `prompts/get` checks the arguments (undeclared, missing required and non-string values answer -32602, as does an unknown prompt) before the definition's `:get` runs, and answers -32603 for a result whose messages are not well formed.
+- `briko.mcp.completion` builds the completion feature: `completion/complete` asks the completer the application names for a prompt's or resource template's argument, answers at most 100 suggestions with `hasMore` and `total`, and -32602 for a reference to a prompt or template it does not name.
+
+```clojure
+(require '[briko.mcp.prompts :as prompts] '[briko.mcp.completion :as completion])
+
+(mcp/server {:server-info {:name "demo" :version "1"}
+             :features [(prompts/feature [{:name "review" :arguments [{:name "code" :required true}]
+                                           :get (fn [{:strs [code]} _]
+                                                  {:messages [{:role "user" :content {:type "text" :text code}}]})}])
+                        (completion/feature {:prompts {"review" {"code" (fn [typed _ _] [(str typed "()")])}}})]})
+```
+
 - `briko.mcp.stdio` serves a `briko.mcp` server over stdin and stdout, one message per line. Lines are read as bytes through a `Port` protocol (`system-port` in production, `briko.mcp.stdio.fake/port` in tests), at most `:max-message-bytes` of a line are held, and a line that is too long or not valid UTF-8 answers -32700 while the next line is read as usual.
 
 ```clojure
