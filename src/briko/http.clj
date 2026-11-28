@@ -95,6 +95,15 @@
    :ssl-context supplies another (`trust-context` builds one that trusts
    only the given certificates) and is closed before `request` returns.
 
+   The :transport option carries the request: `jdk-transport`, the one
+   described above, when it is nil, or another `Transport`, such as the
+   scripted fake of briko.http.fake. Every check of this namespace runs
+   before a transport sees a hop and every limit applies to the body it
+   hands back: the options, the URL and its scheme, the headers, the
+   deadline, the body limit and the redirect rules. A request a test
+   makes through the fake is therefore refused wherever the real
+   transport would refuse it.
+
    A request that cannot complete throws an ex-info whose data carries a
    stable :type, one of `refusal-types`, plus :url with the scheme, host,
    port and path of the URL concerned. Query strings, fragments, user
@@ -114,7 +123,6 @@
            (java.security KeyStore)
            (java.security.cert CertificateFactory)
            (java.time Duration)
-           (java.util Optional)
            (java.util.concurrent Semaphore TimeUnit)
            (java.util.concurrent.atomic AtomicLong)
            (javax.net.ssl SSLContext TrustManagerFactory)))
@@ -157,7 +165,9 @@
      not loopback: false.
    - :ssl-context, the javax.net.ssl.SSLContext for https: the system's.
    - :connect-to, {:host :port} to connect to instead of the https URL's
-     host and port, which TLS still verifies: none."
+     host and port, which TLS still verifies: none.
+   - :transport, the `Transport` that carries the request, or nil for
+     `jdk-transport`: nil."
   {:headers {}
    :query nil
    :body nil
@@ -174,7 +184,8 @@
    :max-line-bytes 1048576
    :on-long-line :refuse
    :max-lines nil
-   :idle-timeout-ms nil})
+   :idle-timeout-ms nil
+   :transport nil})
 
 (def refusal-types
   "Every :type a refusal carries."
@@ -184,6 +195,8 @@
     ::idle-timeout ::line-too-long ::on-line-failed})
 
 (defn- refuse!
+  "Throws an ex-info with message whose data is data with :type type,
+   with cause as its cause."
   ([type message] (refuse! type message {} nil))
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
@@ -193,6 +206,46 @@
   "Whether e is a refusal of this namespace."
   [e]
   (contains? refusal-types (:type (ex-data e))))
+
+;; Transports
+
+(def failures
+  "Every ::failure a transport may report, each also the :type of the
+   refusal `request` turns it into."
+  #{::connect-failed ::connect-timeout ::tls-failed ::timeout ::idle-timeout ::failed
+    ::interrupted ::invalid-header})
+
+(defprotocol Transport
+  "What carries the requests of `request` to a server: `jdk-transport`
+   over java.net.http, briko.http.fake from a script, or a caller's own.
+   `request` checks the method, the URL, the options and the headers,
+   follows redirects under its rules and reads every body within its
+   limits and deadlines, so a transport only connects, sends one hop at a
+   time and hands back each response with its body unread. Call
+   `request`, not these methods."
+  (-open [transport opts]
+    "Opens what carries the hops of one request and returns its
+     `Connection`. opts holds :url, the first URL as a string,
+     :connect-timeout-ms, :ssl-context, :connect-to and :deadline, the
+     System/nanoTime by which the whole request must end."))
+
+(defprotocol Connection
+  "The hops of one request, opened by a `Transport` and closed by
+   `request` before it returns."
+  (-send [connection hop]
+    "Sends hop, a map {:method :url :headers :body :timeout-ms}: :method
+     a keyword of `request`, :url the URL as a string, :headers a map from
+     header name to string value, :body a byte array or nil, :timeout-ms
+     the longest wait for the response headers. Returns {:status :headers
+     :body}: the status as an int, a map from each lower-cased header name
+     to the vector of its values, and the body as an unread InputStream,
+     empty for a HEAD request. A hop that fails throws an ex-info whose
+     data carries ::failure, one of `failures`, and whose cause, if any,
+     is the exception that made it fail. A body stream that fails throws
+     an IOException; when an ex-info carrying ::failure is in its cause
+     chain, the read fails as that.")
+  (-close [connection]
+    "Releases everything the connection holds."))
 
 ;; URLs
 
@@ -205,6 +258,7 @@
        (.getRawPath uri)))
 
 (defn- ipv4-literal?
+  "Whether host is a dotted-quad IPv4 address of four decimal parts from 0 to 255."
   [^String host]
   (let [parts (str/split host #"\." -1)]
     (and (= 4 (count parts))
@@ -256,10 +310,13 @@
     uri))
 
 (defn- https?
+  "Whether uri has the https scheme."
   [^URI uri]
   (= "https" (str/lower-case (.getScheme uri))))
 
-(defn- check-transport!
+(defn- check-scheme!
+  "Refuses uri with ::insecure-url when it is plain http to a host that
+   is not loopback and allow-insecure-http? is false."
   [^URI uri allow-insecure-http?]
   (when-not (or (https? uri) allow-insecure-http? (loopback? (.getHost uri)))
     (refuse! ::insecure-url
@@ -267,6 +324,8 @@
              {:url (redacted uri)})))
 
 (defn- origin
+  "The origin of uri as [scheme host port], lower-cased, with the
+   default port of the scheme when the URI names none."
   [^URI uri]
   [(str/lower-case (.getScheme uri))
    (str/lower-case (.getHost uri))
@@ -274,6 +333,8 @@
      (if (neg? port) (if (https? uri) 443 80) port))])
 
 (defn- encode
+  "x, a keyword (by its name) or any value (by its string), encoded for
+   a query string."
   ^String [x]
   (URLEncoder/encode (if (keyword? x) (name x) (str x)) "UTF-8"))
 
@@ -301,6 +362,7 @@
   #{"authorization" "proxy-authorization" "cookie"})
 
 (defn- header-value?
+  "Whether v is a string free of control characters other than tab."
   [v]
   (and (string? v)
        (every? (fn [c] (let [c (int c)] (or (= 9 c) (and (<= 32 c) (not= 127 c))))) v)))
@@ -332,12 +394,14 @@
     pairs))
 
 (defn- without-headers
+  "The header pairs without those whose lower-cased name is in names."
   [pairs names]
   (vec (remove (fn [[k]] (names (str/lower-case k))) pairs)))
 
 ;; Options
 
 (defn- pos-int-below?
+  "Whether x is an int above 0 and below limit."
   [limit x]
   (and (int? x) (pos? (long x)) (< (long x) (long limit))))
 
@@ -346,6 +410,7 @@
    :options "OPTIONS"})
 
 (defn- file-sink?
+  "Whether as is a valid {:file path} map of the :as option."
   [as]
   (and (map? as)
        (every? #{:file :fsync? :on-progress} (keys as))
@@ -357,6 +422,7 @@
        (or (nil? (:on-progress as)) (ifn? (:on-progress as)))))
 
 (defn- connect-to?
+  "Whether c is nil or a valid :connect-to map {:host :port}."
   [c]
   (or (nil? c)
       (and (map? c)
@@ -384,12 +450,16 @@
    :max-line-bytes [(partial pos-int-below? (- Integer/MAX_VALUE 8)) "a positive int"]
    :on-long-line [#{:refuse :truncate} "one of :refuse and :truncate"]
    :max-lines [(fn [n] (or (nil? n) (pos-int-below? Long/MAX_VALUE n))) "nil or a positive int"]
-   :idle-timeout-ms [(fn [n] (or (nil? n) (pos-int-below? Integer/MAX_VALUE n))) "nil or a positive int"]})
+   :idle-timeout-ms [(fn [n] (or (nil? n) (pos-int-below? Integer/MAX_VALUE n))) "nil or a positive int"]
+   :transport [(fn [t] (or (nil? t) (satisfies? Transport t))) "nil or a briko.http/Transport"]})
 
 (def ^:private line-options
   #{:on-line :max-line-bytes :on-long-line :max-lines})
 
 (defn- options
+  "opts merged over `defaults` for a request with method, refusing with
+   ::invalid-options an unknown method, an unknown or invalid option, and
+   options that contradict the method or each other."
   [method opts]
   (when-not (contains? method-names method)
     (refuse! ::invalid-options (str "the method must be one of " (pr-str (sort (keys method-names))))
@@ -443,15 +513,19 @@
 ;; Deadlines
 
 (defn- remaining-ms
+  "The ms left until deadline, a System/nanoTime; negative once it passed."
   ^long [^long deadline]
   (quot (- deadline (System/nanoTime)) 1000000))
 
 (defn- timed-out!
+  "Refuses a request to uri that overran its deadline of timeout-ms."
   [^URI uri timeout-ms]
   (refuse! ::timeout (format "the request did not complete within %d ms" timeout-ms)
            {:url (redacted uri) :limit timeout-ms}))
 
 (defn- idle-timed-out!
+  "Refuses a request to uri whose transfer was silent for longer than
+   idle-timeout-ms, with cause."
   ([^URI uri idle-timeout-ms] (idle-timed-out! uri idle-timeout-ms nil))
   ([^URI uri idle-timeout-ms cause]
    (refuse! ::idle-timeout (format "no bytes arrived for %d ms" idle-timeout-ms)
@@ -487,124 +561,100 @@
             (if (= ::waiting r) (recur) r)))))))
 
 (defn- touch!
+  "Records in progress that a read delivered bytes just now."
   [^AtomicLong progress]
   (.set progress (System/nanoTime)))
 
-;; Sending
-
-(defn- client
-  "The client of one request; with tunnel-port it reaches every host
-   through the CONNECT tunnel on that loopback port."
-  ^HttpClient [{:keys [connect-timeout-ms ssl-context]} tunnel-port]
-  (let [^HttpClient$Builder b (-> (HttpClient/newBuilder)
-                                  (.connectTimeout (Duration/ofMillis connect-timeout-ms))
-                                  (.followRedirects HttpClient$Redirect/NEVER)
-                                  (.version HttpClient$Version/HTTP_1_1))]
-    (when ssl-context
-      (.sslContext b ^SSLContext ssl-context))
-    (when tunnel-port
-      (.proxy b (ProxySelector/of (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int tunnel-port)))))
-    (.build b)))
-
 (defn- causes
+  "The exception e followed by its chain of causes."
   [^Throwable e]
   (take-while some? (iterate #(.getCause ^Throwable %) e)))
 
 (defn- class-named?
+  "Whether the class of e is named with prefix. babashka does not
+   resolve every exception class, so some are told apart by name."
   [prefix ^Throwable e]
   (str/starts-with? (.getName (class e)) prefix))
 
-(defn- send-failure!
-  "Refuses the exception e that sending to uri threw, by what it says
-   about the connection. JDK messages carry no request headers."
-  [^Throwable e ^URI uri {:keys [connect-timeout-ms timeout-ms idle-timeout-ms remaining tunnel-failure]}]
-  (let [chain (causes e)
-        data {:url (redacted uri)}]
-    (cond
-      ;; the tunnel answered 502 because it could not reach :connect-to
-      (= ::connect-timeout (some-> tunnel-failure deref))
+(defn- failure-of
+  "The failure of `failures` the exception e stands for: the ::failure of
+   the first ex-info in its cause chain carrying one, else what the JDK
+   exceptions in the chain say about the connection, else ::failed. JDK
+   messages carry no request headers."
+  [^Throwable e]
+  (let [chain (causes e)]
+    (or (some #(::failure (ex-data %)) chain)
+        (condp some chain
+          #(instance? HttpTimeoutException %) ::timeout
+          (partial class-named? "javax.net.ssl.") ::tls-failed
+          #(instance? java.net.ConnectException %) ::connect-failed
+          ::failed))))
+
+(defn- failed!
+  "Refuses the failure f, one of `failures`, of a request to uri under
+   opts, with cause as the cause. remaining, the ms the deadline left when
+   the hop was sent, or nil once the body is read, tells whether a
+   ::timeout was the idle timeout. An ::idle-timeout without an
+   :idle-timeout-ms is refused as the deadline, and anything outside
+   `failures` as ::failed."
+  [f ^URI uri {:keys [connect-timeout-ms timeout-ms idle-timeout-ms]} remaining ^Throwable cause]
+  (let [data {:url (redacted uri)}]
+    (case f
+      ::connect-timeout
       (refuse! ::connect-timeout (format "connecting took longer than %d ms" connect-timeout-ms)
-               (assoc data :limit connect-timeout-ms) e)
+               (assoc data :limit connect-timeout-ms) cause)
 
-      (= ::timeout (some-> tunnel-failure deref))
-      (refuse! ::timeout (format "the request did not complete within %d ms" timeout-ms)
-               (assoc data :limit timeout-ms) e)
+      ::timeout
+      (if (idle-first? remaining idle-timeout-ms)
+        (idle-timed-out! uri idle-timeout-ms cause)
+        (refuse! ::timeout (format "the request did not complete within %d ms" timeout-ms)
+                 (assoc data :limit timeout-ms) cause))
 
-      (= ::connect-failed (some-> tunnel-failure deref))
-      (refuse! ::connect-failed "the connection could not be opened" data e)
+      ::idle-timeout
+      (if idle-timeout-ms
+        (idle-timed-out! uri idle-timeout-ms cause)
+        (refuse! ::timeout (format "the request did not complete within %d ms" timeout-ms)
+                 (assoc data :limit timeout-ms) cause))
 
-      ;; java.net.http reports the request timeout firing while it connects
-      ;; as a connect timeout too; it is the deadline whenever that was the
-      ;; shorter bound. Through the tunnel the client's connect timeout
-      ;; covers only the loopback hop, and a failed dial is reported above,
-      ;; so there it is always the deadline.
-      (and (some (partial class-named? "java.net.http.HttpConnectTimeoutException") chain)
-           (nil? tunnel-failure)
-           (or (nil? remaining)
-               (< (long connect-timeout-ms) (hop-timeout-ms remaining idle-timeout-ms))))
-      (refuse! ::connect-timeout (format "connecting took longer than %d ms" connect-timeout-ms)
-               (assoc data :limit connect-timeout-ms) e)
-
-      ;; the request timeout of a hop is the idle timeout when that is
-      ;; shorter than the time left
-      (and (some #(instance? HttpTimeoutException %) chain)
-           (idle-first? remaining idle-timeout-ms))
-      (idle-timed-out! uri idle-timeout-ms e)
-
-      (some #(instance? HttpTimeoutException %) chain)
-      (refuse! ::timeout (format "the request did not complete within %d ms" timeout-ms)
-               (assoc data :limit timeout-ms) e)
-
-      (some (partial class-named? "javax.net.ssl.") chain)
-      (refuse! ::tls-failed "the TLS handshake failed" data e)
-
-      (some #(instance? java.net.ConnectException %) chain)
-      (refuse! ::connect-failed "the connection could not be opened" data e)
-
-      :else
-      (refuse! ::failed (str "the request failed: " (.getSimpleName (class e))) data e))))
-
-(defn- http-request
-  ^HttpRequest [^URI uri method headers body remaining]
-  (let [^HttpRequest$Builder b (-> (HttpRequest/newBuilder uri)
-                                   (.timeout (Duration/ofMillis remaining)))]
-    (doseq [[k v] headers]
-      (.header b ^String k ^String v))
-    (case method
-      :get (.GET b)
-      :head (.method b "HEAD" (HttpRequest$BodyPublishers/noBody))
-      (.method b ^String (method-names method)
-               (if body
-                 (HttpRequest$BodyPublishers/ofByteArray ^bytes body)
-                 (HttpRequest$BodyPublishers/noBody))))
-    (.build b)))
+      ::tls-failed (refuse! ::tls-failed "the TLS handshake failed" data cause)
+      ::connect-failed (refuse! ::connect-failed "the connection could not be opened" data cause)
+      ::interrupted (refuse! ::interrupted "interrupted while waiting for the response" data cause)
+      ;; the client's own header checks quote the value in their message,
+      ;; so no cause is kept
+      ::invalid-header (refuse! ::invalid-header "the HTTP client refused a header" data)
+      (refuse! ::failed (str "the request failed"
+                             (when cause (str ": " (.getSimpleName (class cause)))))
+               data cause))))
 
 (defn- send!
-  ^HttpResponse [^HttpClient c ^URI uri method headers body deadline opts]
-  (let [remaining (remaining-ms deadline)]
+  "Sends hop {:uri :method :headers :body} through connection within the
+   time deadline leaves and returns the response the transport hands
+   back. Refuses once the deadline has passed, and turns a failure the
+   transport reports into its refusal."
+  [connection hop deadline opts]
+  (let [^URI uri (:uri hop)
+        remaining (remaining-ms deadline)]
     (when-not (pos? remaining)
       (timed-out! uri (:timeout-ms opts)))
-    (let [req (try (http-request uri method headers body (hop-timeout-ms remaining (:idle-timeout-ms opts)))
-                   (catch IllegalArgumentException _
-                     ;; the client's own header checks; their message quotes
-                     ;; the value, so it is not kept as the cause
-                     (refuse! ::invalid-header "the HTTP client refused a header" {:url (redacted uri)})))]
-      (try
-        (.send c req (HttpResponse$BodyHandlers/ofInputStream))
-        (catch InterruptedException e
-          (.interrupt (Thread/currentThread))
-          (refuse! ::interrupted "interrupted while waiting for the response" {:url (redacted uri)} e))
-        (catch java.io.IOException e
-          (send-failure! e uri (assoc opts :remaining remaining)))))))
+    (try
+      (-send connection {:method (:method hop)
+                         :url (str uri)
+                         :headers (into {} (:headers hop))
+                         :body (:body hop)
+                         :timeout-ms (hop-timeout-ms remaining (:idle-timeout-ms opts))})
+      (catch clojure.lang.ExceptionInfo e
+        (if-let [f (::failure (ex-data e))]
+          (failed! f uri opts remaining (ex-cause e))
+          (throw e))))))
 
-(defn- response-headers
-  [^HttpResponse resp]
-  (into (sorted-map)
-        (for [[k vs] (.map ^HttpHeaders (.headers resp))
-              :when (not (str/starts-with? (str k) ":"))]
-          [(str/lower-case (str k)) (vec vs)])))
+(defn- body-failed!
+  "Refuses the exception e that reading the body of a response from uri
+   threw, by the failure it stands for."
+  [^Throwable e ^URI uri opts]
+  (failed! (failure-of e) uri opts nil e))
 
 (defn- close-quietly
+  "Closes c, ignoring whatever closing throws."
   [^java.io.Closeable c]
   (try (.close c) (catch Exception _ nil)))
 
@@ -625,32 +675,32 @@
     (catch Exception e {:error e})))
 
 (defn- too-large!
+  "Refuses a body from uri that is larger than max-bytes."
   [^URI uri max-bytes]
   (refuse! ::too-large (format "the response body is larger than %d bytes" max-bytes)
            {:url (redacted uri) :limit max-bytes}))
 
 (defn- declared-length
-  "The Content-Length resp states, or -1."
-  ^long [^HttpResponse resp]
-  (or (some-> ^Optional (.firstValue ^HttpHeaders (.headers resp) "content-length")
-              (.orElse nil) str/trim parse-long)
+  "The Content-Length the response resp states, or -1."
+  ^long [resp]
+  (or (some-> (first (get (:headers resp) "content-length")) str/trim parse-long)
       -1))
 
 (defn- check-declared!
   "Refuses before reading when resp states a body longer than max-bytes.
    A HEAD answer states the length of the resource without sending it, so
    it is not held to the limit."
-  [^HttpResponse resp ^URI uri method max-bytes]
+  [resp ^URI uri method max-bytes]
   (when (and (not= :head method) (< (long max-bytes) (declared-length resp)))
-    (close-quietly ^InputStream (.body resp))
+    (close-quietly (:body resp))
     (too-large! uri max-bytes)))
 
 (defn- read-body
   "The body of resp as bytes, within max-bytes and the deadline. The read
    runs on a thread of its own so that a server trickling the body is cut
    off at the deadline; the stream is closed whatever happens."
-  ^bytes [^HttpResponse resp ^URI uri method deadline {:keys [max-bytes timeout-ms idle-timeout-ms]}]
-  (let [^InputStream in (.body resp)]
+  ^bytes [resp ^URI uri method deadline {:keys [max-bytes timeout-ms idle-timeout-ms] :as opts}]
+  (let [^InputStream in (:body resp)]
     (check-declared! resp uri method max-bytes)
     (let [progress (AtomicLong. (System/nanoTime))
           reading (future (read-limited in max-bytes progress))
@@ -665,7 +715,7 @@
         (= ::timed-out result) (timed-out! uri timeout-ms)
         (= ::idle result) (idle-timed-out! uri idle-timeout-ms)
         (:too-large result) (too-large! uri max-bytes)
-        (:error result) (send-failure! (:error result) uri {:timeout-ms timeout-ms})
+        (:error result) (body-failed! (:error result) uri opts)
         :else (:bytes result)))))
 
 ;; Streaming to a file
@@ -676,6 +726,7 @@
   10000)
 
 (defn- write-all!
+  "Writes the first n bytes of buffer to channel."
   [^FileChannel channel ^bytes buffer n]
   (let [bb (ByteBuffer/wrap buffer 0 (int n))]
     (while (.hasRemaining bb)
@@ -704,11 +755,14 @@
             (recur total)))))))
 
 (defn- file-failed!
+  "Refuses with ::file-failed a body from uri that could not be written
+   to file, naming the briko.fs refusal e as the reason."
   [^URI uri file e]
   (refuse! ::file-failed (str "the response body could not be written to " file)
            {:url (redacted uri) :file (str file) :reason (:type (ex-data e))} e))
 
 (defn- check-file-directory!
+  "Refuses with ::file-failed when the directory of file does not exist."
   [^URI uri file]
   (let [p (fs/absolutize file)
         dir (fs/parent p)]
@@ -724,8 +778,8 @@
    that thread, which this function waits for. Once the whole body has
    arrived, the force to disk and the rename are waited for even past the
    deadline, since the file may already be in place."
-  [^HttpResponse resp ^URI uri deadline {:keys [max-bytes timeout-ms idle-timeout-ms as]}]
-  (let [^InputStream in (.body resp)
+  [resp ^URI uri deadline {:keys [max-bytes timeout-ms idle-timeout-ms as] :as opts}]
+  (let [^InputStream in (:body resp)
         {:keys [file fsync? on-progress] :or {fsync? true}} as
         declared (declared-length resp)
         progress (AtomicLong. (System/nanoTime))
@@ -762,7 +816,7 @@
         (cond
           path path
           (::too-large data) (too-large! uri max-bytes)
-          (::read-error data) (send-failure! (::read-error data) uri {:timeout-ms timeout-ms})
+          (::read-error data) (body-failed! (::read-error data) uri opts)
           (bfs/refusal? error) (file-failed! uri file error)
           :else (throw error))))))
 
@@ -778,6 +832,7 @@
       i)))
 
 (defn- line-failure
+  "An ex-info marking the line reader's stop for the reason k."
   [k]
   (ex-info "line reading stopped" {k true}))
 
@@ -858,9 +913,9 @@
    thread of its own. When it has to stop early, the request first stops
    listening and waits up to `cleanup-grace-ms` for a running :on-line
    call, so that no call starts after this function returns."
-  [^HttpResponse resp ^URI uri method deadline
-   {:keys [max-bytes max-line-bytes on-line on-long-line timeout-ms idle-timeout-ms] :as opts}]
-  (let [^InputStream in (.body resp)
+  [resp ^URI uri method deadline
+   {:keys [max-bytes max-line-bytes on-line on-long-line idle-timeout-ms] :as opts}]
+  (let [^InputStream in (:body resp)
         _ (check-declared! resp uri method max-bytes)
         progress (AtomicLong. (System/nanoTime))
         lines (AtomicLong. 0)
@@ -919,7 +974,7 @@
       (refuse! ::on-line-failed (format "the :on-line function threw at line %d; the request was stopped"
                                         (inc (.get lines)))
                {:url (redacted uri) :line (inc (.get lines))})
-      (:error result) (send-failure! (:error result) uri {:timeout-ms timeout-ms})
+      (:error result) (body-failed! (:error result) uri opts)
       :else (refuse! ::failed "the line reader stopped unexpectedly" {:url (redacted uri)}))))
 
 ;; Tunnel
@@ -944,6 +999,7 @@
                     (recur last4))))))))
 
 (defn- write-ascii!
+  "Writes s as ISO-8859-1 to out and flushes."
   [^OutputStream out ^String s]
   (.write out (.getBytes s StandardCharsets/ISO_8859_1))
   (.flush out))
@@ -1056,6 +1112,125 @@
               (deref accepting 1000 nil)
               (doseq [s @sockets] (close-quietly s)))}))
 
+;; The JDK transport
+
+(defn- client
+  "The java.net.http client of one request under opts; with tunnel-port
+   it reaches every host through the CONNECT tunnel on that loopback
+   port."
+  ^HttpClient [{:keys [connect-timeout-ms ssl-context]} tunnel-port]
+  (let [^HttpClient$Builder b (-> (HttpClient/newBuilder)
+                                  (.connectTimeout (Duration/ofMillis connect-timeout-ms))
+                                  (.followRedirects HttpClient$Redirect/NEVER)
+                                  (.version HttpClient$Version/HTTP_1_1))]
+    (when ssl-context
+      (.sslContext b ^SSLContext ssl-context))
+    (when tunnel-port
+      (.proxy b (ProxySelector/of (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int tunnel-port)))))
+    (.build b)))
+
+(defn- http-request
+  "The java.net.http request of the hop {:method :url :headers :body
+   :timeout-ms}."
+  ^HttpRequest [{:keys [method ^String url headers body timeout-ms]}]
+  (let [^HttpRequest$Builder b (-> (HttpRequest/newBuilder (URI. url))
+                                   (.timeout (Duration/ofMillis timeout-ms)))]
+    (doseq [[k v] headers]
+      (.header b ^String k ^String v))
+    (case method
+      :get (.GET b)
+      :head (.method b "HEAD" (HttpRequest$BodyPublishers/noBody))
+      (.method b ^String (method-names method)
+               (if body
+                 (HttpRequest$BodyPublishers/ofByteArray ^bytes body)
+                 (HttpRequest$BodyPublishers/noBody))))
+    (.build b)))
+
+(defn- response-headers
+  "The headers of resp as a sorted map from each lower-cased name to the
+   vector of its values, without HTTP/2 pseudo-headers."
+  [^HttpResponse resp]
+  (into (sorted-map)
+        (for [[k vs] (.map ^HttpHeaders (.headers resp))
+              :when (not (str/starts-with? (str k) ":"))]
+          [(str/lower-case (str k)) (vec vs)])))
+
+(defn- send-failure
+  "The failure of `failures` for the exception e that sending a hop with
+   a timeout of timeout-ms threw. tunnel-failure, the tunnel's failure
+   atom or nil without a tunnel, names a dial to :connect-to that failed.
+   java.net.http reports its request timeout firing while it connects as
+   a connect timeout too, so that is the hop timeout whenever the hop
+   timeout was the shorter bound. Through the tunnel the client's connect
+   timeout covers only the loopback hop and a failed dial is in the atom,
+   so there it is always the hop timeout."
+  [^Throwable e tunnel-failure connect-timeout-ms timeout-ms]
+  (cond
+    (some-> tunnel-failure deref) @tunnel-failure
+
+    (and (nil? tunnel-failure)
+         (some (partial class-named? "java.net.http.HttpConnectTimeoutException") (causes e))
+         (< (long connect-timeout-ms) (long timeout-ms)))
+    ::connect-timeout
+
+    :else (failure-of e)))
+
+(defn- transport-failure
+  "An ex-info reporting the failure f of a hop, with cause."
+  [f message cause]
+  (ex-info message {::failure f} cause))
+
+(defn- send-hop
+  "Sends hop through the client c and returns its response as `-send`
+   describes, or throws the failure the exception that sending threw
+   stands for."
+  [^HttpClient c hop tunnel-failure connect-timeout-ms]
+  (let [req (try (http-request hop)
+                 (catch IllegalArgumentException _
+                   ;; the client's own header checks; their message quotes
+                   ;; the value, so it is not kept as the cause
+                   (throw (transport-failure ::invalid-header "the HTTP client refused a header" nil))))]
+    (try
+      (let [^HttpResponse resp (.send c req (HttpResponse$BodyHandlers/ofInputStream))]
+        {:status (.statusCode resp)
+         :headers (response-headers resp)
+         :body (.body resp)})
+      (catch InterruptedException e
+        (.interrupt (Thread/currentThread))
+        (throw (transport-failure ::interrupted "interrupted while waiting for the response" e)))
+      (catch IOException e
+        (throw (transport-failure (send-failure e tunnel-failure connect-timeout-ms (:timeout-ms hop))
+                                  "the request failed" e))))))
+
+(defn- open-jdk
+  "The `Connection` of one request over java.net.http under opts, as
+   `-open` describes them: one client for every hop, reaching :connect-to
+   through a CONNECT tunnel when it is set. Closing it shuts the client
+   down and closes the tunnel."
+  [{:keys [url connect-to deadline connect-timeout-ms] :as opts}]
+  (let [tunnel (when connect-to (start-tunnel! (URI. url) connect-to deadline opts))
+        ^HttpClient c (try (client opts (:port tunnel))
+                           #_{:splint/disable [lint/catch-throwable]}
+                           (catch Throwable e
+                             (when tunnel ((:close tunnel)))
+                             (throw e)))]
+    (reify Connection
+      (-send [_ hop] (send-hop c hop (:failure tunnel) connect-timeout-ms))
+      (-close [_]
+        (.shutdownNow c)
+        (when tunnel ((:close tunnel)))))))
+
+(defrecord ^:private JdkTransport []
+  Transport
+  (-open [_ opts] (open-jdk opts)))
+
+(def jdk-transport
+  "The `Transport` over java.net.http that the namespace docstring
+   describes: what `request` uses when :transport is nil. It is a record,
+   because babashka answers false to `satisfies?` for a reify created
+   before another type extends the protocol."
+  (->JdkTransport))
+
 ;; Redirects
 
 (def ^:private redirect-statuses #{301 302 303 307 308})
@@ -1075,7 +1250,7 @@
     (when (and (https? uri) (not (https? target)))
       (refuse! ::redirect-refused "a redirect from https to http is refused"
                {:url (redacted uri) :location (redacted target)}))
-    (check-transport! target allow-insecure-http?)
+    (check-scheme! target allow-insecure-http?)
     (when (and connect-to (not= start-origin (origin target)))
       (refuse! ::redirect-refused "a redirect that leaves the origin is refused with :connect-to"
                {:url (redacted uri) :location (redacted target)}))
@@ -1099,10 +1274,10 @@
    rules every request follows and `refusal-types` for its refusals."
   ([method url] (request method url nil))
   ([method url opts]
-   (let [{:keys [timeout-ms max-redirects as connect-to] :as opts} (options method opts)
+   (let [{:keys [timeout-ms max-redirects as connect-to transport] :as opts} (options method opts)
          headers (check-headers! (:headers opts))
          ^URI first-uri (parse-url (with-query url (:query opts)) ::invalid-url)
-         _ (check-transport! first-uri (:allow-insecure-http? opts))
+         _ (check-scheme! first-uri (:allow-insecure-http? opts))
          _ (when (and connect-to (not (https? first-uri)))
              (refuse! ::invalid-options ":connect-to needs an https URL" {:option :connect-to :url (redacted first-uri)}))
          _ (when (map? as) (check-file-directory! first-uri (:file as)))
@@ -1110,28 +1285,27 @@
                 (if (string? b) (.getBytes ^String b StandardCharsets/UTF_8) b))
          deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
          start-origin (origin first-uri)
-         tunnel (when connect-to (start-tunnel! first-uri connect-to deadline opts))
-         opts (assoc opts :tunnel-failure (:failure tunnel))
-         ^HttpClient c (try (client opts (:port tunnel))
-                            #_{:splint/disable [lint/catch-throwable]}
-                            (catch Throwable e
-                              (when tunnel ((:close tunnel)))
-                              (throw e)))]
+         connection (-open (or transport jdk-transport)
+                           {:url (str first-uri)
+                            :connect-timeout-ms (:connect-timeout-ms opts)
+                            :ssl-context (:ssl-context opts)
+                            :connect-to connect-to
+                            :deadline deadline})]
      (try
        (loop [hop {:uri first-uri :method method :headers headers :body body}
               followed 0]
          (let [^URI uri (:uri hop)
-               resp (send! c uri (:method hop) (:headers hop) (:body hop) deadline opts)
-               status (.statusCode resp)]
+               resp (send! connection hop deadline opts)
+               status (long (:status resp))]
            (if (and (redirect-statuses status) (pos? (long max-redirects)))
-             (let [location (.orElse ^Optional (.firstValue ^HttpHeaders (.headers resp) "location") nil)]
-               (close-quietly ^InputStream (.body resp))
+             (let [location (first (get (:headers resp) "location"))]
+               (close-quietly (:body resp))
                (when (<= (long max-redirects) followed)
                  (refuse! ::too-many-redirects (format "more than %d redirects" max-redirects)
                           {:url (redacted uri) :limit max-redirects}))
                (recur (next-hop uri location hop start-origin opts status) (inc followed)))
-             (let [answer {:status status
-                           :headers (response-headers resp)
+             (let [answer {:status (:status resp)
+                           :headers (:headers resp)
                            :url (str uri)}]
                (cond
                  (and (= :lines as) (<= 200 status 299))
@@ -1149,11 +1323,10 @@
                      (assoc answer :body (write-body-file! resp uri deadline opts)))
 
                  :else
-                 (do (close-quietly ^InputStream (.body resp))
+                 (do (close-quietly (:body resp))
                      (assoc answer :body nil)))))))
        (finally
-         (.shutdownNow c)
-         (when tunnel ((:close tunnel))))))))
+         (-close connection))))))
 
 (defn ok?
   "Whether response has a 2xx status."

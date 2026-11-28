@@ -328,6 +328,23 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (http/request :get release-url {:as {:file dest} :timeout-ms (* 4 60 60 1000) :idle-timeout-ms 60000})
 ```
 
+`:transport` names the `briko.http/Transport` that carries the request, `jdk-transport` when nil. Every check and limit above applies before and after any transport: a transport only connects, sends one hop and hands back the status, the headers and an unread body stream.
+
+- `briko.http.fake` is a scripted `briko.http/Transport` for tests. Rules pair a matcher (`[method url]` with the URL exact or a predicate, or a predicate of the hop) with a response (a partial `{:status :headers :body}` map, or a function of the hop); the first match answers, and a hop no rule matches is refused with `:briko.http.fake/unscripted`. `timed-out`, `connect-failed`, `connect-timeout` and `tls-failed` script failed hops; `partial-body` delivers bytes and then fails, `stalled-body` delivers bytes and then waits until the request's own deadline cuts it off, `sized-body` generates a large body, and `in-turn` answers a sequence. briko.http checks the request before the fake sees it and reads the scripted body under the same limits, so a request the real transport refuses is refused here too. `calls` returns every hop with its method, URL, headers and body.
+
+```clojure
+(require '[briko.http.fake :as fake])
+
+(let [transport (fake/transport [[[:get "https://api.example.org/items"] {:body "[]"}]
+                                 [[:get "https://api.example.org/slow"] (fake/timed-out)]])]
+  (http/request :get "https://api.example.org/items" {:transport transport :as :text})
+  ;; => {:status 200 :headers {} :body "[]" :url "https://api.example.org/items"}
+  (http/request :get "http://api.example.org/items" {:transport transport})
+  ;; refused with :briko.http/insecure-url; the fake saw nothing
+  (map :url (fake/calls transport)))
+;; => ("https://api.example.org/items")
+```
+
 - `briko.loopback` guards each request an HTTP server bound to a loopback address answers, against DNS rebinding and cross-origin pages, over a plain request map any server can build (`{:headers {"host" … "origin" …}}`, names in lower case); it starts no server. `guard` answers 421 unless Host names the server exactly (`localhost` or the canonical address it is bound to, with its port; never `127.1`, `0x7f.1`, `2130706433` or `localhost.`), 403 for an Origin other than its own, and 413 or 400 for a Content-Length over the limit or malformed. `bearer-refusal` answers 401 unless the Authorization header presents the token, compared in constant time. `read-token-file` reads a token of at least 32 characters through `briko.secret`, refusing a file its group or others can reach; `read-body` reads at most one byte past the limit. Each refusal is a fixed response map that never echoes the request.
 
 ```clojure
