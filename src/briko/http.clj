@@ -80,6 +80,17 @@
    A HEAD request is answered without a body, so the Content-Length it
    states is the size of the resource and is not held to :max-bytes.
 
+   With {:decompress? true} the request asks for `Accept-Encoding: gzip,
+   deflate` unless the caller names an Accept-Encoding, and a body sent
+   with Content-Encoding gzip or deflate is decoded as it is read, in
+   every body mode. :max-bytes then bounds the decoded bytes and the
+   bytes received alike, so neither a small body that expands without
+   bound nor an endless stream of empty gzip members gets through. A
+   decoded answer drops the Content-Encoding and Content-Length headers,
+   which describe the encoded bytes. Any other encoding, or a body that
+   does not decode, is refused with ::bad-encoding. Without the option
+   the body is returned as it arrived.
+
    :connect-to {:host :port} sends an https request to another address,
    such as a forwarded local port, while TLS still verifies the URL's host
    and the request names it in SNI and Host. The client reaches that
@@ -125,6 +136,7 @@
            (java.time Duration)
            (java.util.concurrent Semaphore TimeUnit)
            (java.util.concurrent.atomic AtomicLong)
+           (java.util.zip GZIPInputStream InflaterInputStream)
            (javax.net.ssl SSLContext TrustManagerFactory)))
 
 (set! *warn-on-reflection* true)
@@ -167,7 +179,9 @@
    - :connect-to, {:host :port} to connect to instead of the https URL's
      host and port, which TLS still verifies: none.
    - :transport, the `Transport` that carries the request, or nil for
-     `jdk-transport`: nil."
+     `jdk-transport`: nil.
+   - :decompress?, whether to ask for and decode gzip and deflate
+     bodies: false."
   {:headers {}
    :query nil
    :body nil
@@ -185,14 +199,15 @@
    :on-long-line :refuse
    :max-lines nil
    :idle-timeout-ms nil
-   :transport nil})
+   :transport nil
+   :decompress? false})
 
 (def refusal-types
   "Every :type a refusal carries."
   #{::invalid-options ::invalid-url ::insecure-url ::invalid-header ::invalid-trust
     ::connect-failed ::connect-timeout ::tls-failed ::timeout ::too-large
     ::too-many-redirects ::redirect-refused ::file-failed ::failed ::interrupted
-    ::idle-timeout ::line-too-long ::on-line-failed})
+    ::idle-timeout ::line-too-long ::on-line-failed ::bad-encoding})
 
 (defn- refuse!
   "Throws an ex-info with message whose data is data with :type type,
@@ -256,6 +271,16 @@
   (str (.getScheme uri) "://" (.getHost uri)
        (when (pos? (.getPort uri)) (str ":" (.getPort uri)))
        (.getRawPath uri)))
+
+(defn redacted-url
+  "url, a string, as the scheme, host, port and path a refusal may name,
+   without query, fragment and user info; nil when it is not an absolute
+   URI with a host."
+  [url]
+  (try (let [uri (URI. (str url))]
+         (when (and (.getScheme uri) (.getHost uri))
+           (redacted uri)))
+       (catch Exception _ nil)))
 
 (defn- ipv4-literal?
   "Whether host is a dotted-quad IPv4 address of four decimal parts from 0 to 255."
@@ -451,7 +476,8 @@
    :on-long-line [#{:refuse :truncate} "one of :refuse and :truncate"]
    :max-lines [(fn [n] (or (nil? n) (pos-int-below? Long/MAX_VALUE n))) "nil or a positive int"]
    :idle-timeout-ms [(fn [n] (or (nil? n) (pos-int-below? Integer/MAX_VALUE n))) "nil or a positive int"]
-   :transport [(fn [t] (or (nil? t) (satisfies? Transport t))) "nil or a briko.http/Transport"]})
+   :transport [(fn [t] (or (nil? t) (satisfies? Transport t))) "nil or a briko.http/Transport"]
+   :decompress? [boolean? "a boolean"]})
 
 (def ^:private line-options
   #{:on-line :max-line-bytes :on-long-line :max-lines})
@@ -590,14 +616,17 @@
           #(instance? java.net.ConnectException %) ::connect-failed
           ::failed))))
 
+(declare too-large!)
+
 (defn- failed!
   "Refuses the failure f, one of `failures`, of a request to uri under
    opts, with cause as the cause. remaining, the ms the deadline left when
    the hop was sent, or nil once the body is read, tells whether a
    ::timeout was the idle timeout. An ::idle-timeout without an
    :idle-timeout-ms is refused as the deadline, and anything outside
-   `failures` as ::failed."
-  [f ^URI uri {:keys [connect-timeout-ms timeout-ms idle-timeout-ms]} remaining ^Throwable cause]
+   `failures` as ::failed. ::too-large and ::bad-encoding come from the
+   decoding of a body."
+  [f ^URI uri {:keys [connect-timeout-ms timeout-ms idle-timeout-ms max-bytes]} remaining ^Throwable cause]
   (let [data {:url (redacted uri)}]
     (case f
       ::connect-timeout
@@ -622,6 +651,9 @@
       ;; the client's own header checks quote the value in their message,
       ;; so no cause is kept
       ::invalid-header (refuse! ::invalid-header "the HTTP client refused a header" data)
+      ;; raised by the decoding of `decoded`, never by a transport
+      ::too-large (too-large! uri max-bytes)
+      ::bad-encoding (refuse! ::bad-encoding "the body does not decode as its Content-Encoding states" data)
       (refuse! ::failed (str "the request failed"
                              (when cause (str ": " (.getSimpleName (class cause)))))
                data cause))))
@@ -717,6 +749,95 @@
         (:too-large result) (too-large! uri max-bytes)
         (:error result) (body-failed! (:error result) uri opts)
         :else (:bytes result)))))
+
+;; Content decoding
+
+(defn- body-failure
+  "An IOException whose cause carries the failure f, so that the reader
+   of a body refuses it as f; cause, if any, is the exception behind it."
+  ^IOException [f ^Throwable cause]
+  (IOException. (str "the body failed: " f) (ex-info "the body failed" {::failure f} cause)))
+
+(defn- counted
+  "The stream in, refusing with ::too-large once more than max-bytes
+   bytes were read from it. A failure of in itself is rethrown tagged
+   with the failure it stands for, so that the decoder above it can tell
+   a broken connection from a body that does not decode."
+  ^InputStream [^InputStream in max-bytes]
+  (let [total (AtomicLong. 0)
+        add! (fn [^long n]
+               (when (and (pos? n) (< (long max-bytes) (.addAndGet total n)))
+                 (throw (body-failure ::too-large nil)))
+               n)
+        guarded (fn [f]
+                  (try (f)
+                       (catch IOException e
+                         (throw (if (some #(::failure (ex-data %)) (causes e))
+                                  e
+                                  (body-failure (failure-of e) e))))))]
+    (proxy [InputStream] []
+      (read
+        ([] (let [b (long (guarded #(.read in)))] (when-not (neg? b) (add! 1)) b))
+        ([bs] (add! (long (guarded #(.read in ^bytes bs)))))
+        ([bs off len] (add! (long (guarded #(.read in ^bytes bs (int off) (int len)))))))
+      (close [] (.close in)))))
+
+(defn- decoding
+  "A stream of the bytes in decodes to, made by (decoder in) on the first
+   read, on the thread that reads the body, since a GZIPInputStream reads
+   its header when it is built. A failure that does not come from in is
+   refused with ::bad-encoding."
+  ^InputStream [^InputStream in decoder]
+  (let [state (volatile! nil)
+        dec (fn [] (or @state (vreset! state (decoder in))))
+        guarded (fn [f]
+                  (try (f)
+                       (catch IOException e
+                         (throw (if (some #(::failure (ex-data %)) (causes e))
+                                  e
+                                  (body-failure ::bad-encoding e))))))]
+    (proxy [InputStream] []
+      (read
+        ([] (guarded #(.read ^InputStream (dec))))
+        ([bs] (guarded #(.read ^InputStream (dec) ^bytes bs)))
+        ([bs off len] (guarded #(.read ^InputStream (dec) ^bytes bs (int off) (int len)))))
+      (close [] (.close in)))))
+
+(def ^:private decoders
+  "Content-Encoding value -> function from the encoded stream to the
+   decoded one. `deflate` is the zlib format RFC 9110 names."
+  {"gzip" (fn [^InputStream in] (GZIPInputStream. in 8192))
+   "x-gzip" (fn [^InputStream in] (GZIPInputStream. in 8192))
+   "deflate" (fn [^InputStream in] (InflaterInputStream. in))})
+
+(defn- decoded
+  "The response resp of a request to uri with its body decoded as its
+   Content-Encoding states, within :max-bytes on the encoded and on the
+   decoded bytes, and without the Content-Encoding and Content-Length
+   headers. A response without an encoding, or with identity, is returned
+   as it is. A stated length over the limit is refused first, and an
+   encoding other than gzip and deflate with ::bad-encoding."
+  [resp ^URI uri method {:keys [max-bytes]}]
+  (let [encoding (some-> (first (get (:headers resp) "content-encoding")) str/trim str/lower-case)]
+    (if (contains? #{nil "" "identity"} encoding)
+      resp
+      (let [decoder (get decoders encoding)]
+        (check-declared! resp uri method max-bytes)
+        (when-not decoder
+          (close-quietly (:body resp))
+          (refuse! ::bad-encoding "the body has a Content-Encoding other than gzip and deflate"
+                   {:url (redacted uri)}))
+        (-> resp
+            (update :headers dissoc "content-encoding" "content-length")
+            (assoc :body (decoding (counted (:body resp) max-bytes) decoder)))))))
+
+(defn- accepting-encodings
+  "The header pairs with Accept-Encoding: gzip, deflate, unless they name
+   an Accept-Encoding already."
+  [pairs]
+  (if (some (fn [[k]] (= "accept-encoding" (str/lower-case k))) pairs)
+    pairs
+    (conj (vec pairs) ["Accept-Encoding" "gzip, deflate"])))
 
 ;; Streaming to a file
 
@@ -1275,7 +1396,8 @@
   ([method url] (request method url nil))
   ([method url opts]
    (let [{:keys [timeout-ms max-redirects as connect-to transport] :as opts} (options method opts)
-         headers (check-headers! (:headers opts))
+         headers (cond-> (check-headers! (:headers opts))
+                   (:decompress? opts) accepting-encodings)
          ^URI first-uri (parse-url (with-query url (:query opts)) ::invalid-url)
          _ (check-scheme! first-uri (:allow-insecure-http? opts))
          _ (when (and connect-to (not (https? first-uri)))
@@ -1296,7 +1418,8 @@
               followed 0]
          (let [^URI uri (:uri hop)
                resp (send! connection hop deadline opts)
-               status (long (:status resp))]
+               status (long (:status resp))
+               read? (and (not= :head (:method hop)) (or (not (map? as)) (<= 200 status 299)))]
            (if (and (redirect-statuses status) (pos? (long max-redirects)))
              (let [location (first (get (:headers resp) "location"))]
                (close-quietly (:body resp))
@@ -1304,7 +1427,10 @@
                  (refuse! ::too-many-redirects (format "more than %d redirects" max-redirects)
                           {:url (redacted uri) :limit max-redirects}))
                (recur (next-hop uri location hop start-origin opts status) (inc followed)))
-             (let [answer {:status (:status resp)
+             (let [resp (if (and (:decompress? opts) read?)
+                          (decoded resp uri (:method hop) opts)
+                          resp)
+                   answer {:status (:status resp)
                            :headers (:headers resp)
                            :url (str uri)}]
                (cond
