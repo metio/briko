@@ -41,6 +41,8 @@
   #{::invalid-options ::invalid-input})
 
 (defn- refuse!
+  "Throws an ex-info with message, whose data is data with :type set to
+   type."
   [type message data]
   (throw (ex-info message (assoc data :type type))))
 
