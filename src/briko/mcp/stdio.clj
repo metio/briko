@@ -22,7 +22,8 @@
    `refusal-types`."
   (:require [briko.mcp :as mcp]
             [briko.mcp.inflight :as inflight]
-            [briko.mcp.session :as session])
+            [briko.mcp.session :as session]
+            [briko.mcp.subscriptions :as subscriptions])
   (:import (java.io ByteArrayOutputStream InputStream OutputStream)
            (java.nio.charset StandardCharsets)))
 
@@ -136,6 +137,25 @@
     (while (and (seq (inflight/running reg)) (< (System/currentTimeMillis) until))
       (Thread/sleep 10))))
 
+(defn- open-channel!
+  "Attaches the legacy notification channel of session `sid` to `hub`
+   and writes what arrives on it through `write!` on a daemon thread
+   until the channel ends. Returns the subscriber, or nil when the hub
+   has no room."
+  [hub sid write!]
+  (let [ch (subscriptions/attach! hub {:session sid})]
+    (when-not (keyword? ch)
+      (doto (Thread. ^Runnable (fn []
+                                 (let [m (subscriptions/next! ch 200)]
+                                   (cond
+                                     (map? m) (do (write! m) (recur))
+                                     (nil? m) (recur)
+                                     :else nil)))
+                     "briko-mcp-channel")
+        (.setDaemon true)
+        (.start))
+      ch)))
+
 (defn serve
   "Answers one JSON-RPC message per line of input with `server` (from
    briko.mcp/server), one answer per line of output, until the input
@@ -158,6 +178,12 @@
      -32600. Without it, requests run one after another on this thread.
    - :sessions, a briko.mcp.session registry: the connection is one
      legacy session, opened when serve starts and closed when it ends.
+   - :subscriptions, a briko.mcp.subscriptions hub. Once a legacy client
+     sends `initialize`, the connection is its session's channel: list
+     changes, and updates of the resources it subscribed to, are written
+     as they arrive. The channel ends when the hub closes it or its queue
+     overflows. A modern client's `subscriptions/listen` needs :inflight,
+     so the stream stays open while the next lines are read.
    - :shutdown-ms, how long serve lets running requests finish once the
      input ended, before it cancels those still running (1000 unless
      given).
@@ -169,9 +195,9 @@
   ([server opts]
    (when-not (or (nil? opts) (map? opts))
      (throw (ex-info "the options must be a map" {:type ::invalid-arguments})))
-   (when-let [unknown (seq (remove #{:port :max-message-bytes :inflight :sessions :shutdown-ms} (keys opts)))]
+   (when-let [unknown (seq (remove #{:port :max-message-bytes :inflight :sessions :shutdown-ms :subscriptions} (keys opts)))]
      (throw (ex-info (str "unknown options " (pr-str (vec unknown))) {:type ::invalid-arguments :unknown (vec unknown)})))
-   (let [{:keys [port max-message-bytes inflight sessions shutdown-ms]}
+   (let [{:keys [port max-message-bytes inflight sessions shutdown-ms] hub :subscriptions}
          (merge {:max-message-bytes (:max-message-bytes mcp/defaults) :shutdown-ms 1000} opts)]
      (when-not (and (int? max-message-bytes) (< 0 (long max-message-bytes) Integer/MAX_VALUE))
        (throw (ex-info ":max-message-bytes must be a positive int below Integer/MAX_VALUE"
@@ -182,35 +208,35 @@
        (throw (ex-info ":inflight must come from briko.mcp.inflight/registry" {:type ::invalid-arguments :option :inflight})))
      (when-not (or (nil? sessions) (session/registry? sessions))
        (throw (ex-info ":sessions must come from briko.mcp.session/registry" {:type ::invalid-arguments :option :sessions})))
+     (when-not (or (nil? hub) (subscriptions/hub? hub))
+       (throw (ex-info ":subscriptions must come from briko.mcp.subscriptions/hub" {:type ::invalid-arguments :option :subscriptions})))
      (when-not (and (int? shutdown-ms) (pos? (long shutdown-ms)))
        (throw (ex-info ":shutdown-ms must be a positive int" {:type ::invalid-arguments :option :shutdown-ms})))
      (let [port (or port (system-port))
            lock (Object.)
            write! (fn [msg] (let [line (mcp/write-response msg)] (locking lock (write-line port line))) true)
            sid (when sessions (session/open! sessions))
+           channel (volatile! nil)
            next-line (line-reader port max-message-bytes)
            opts-for (fn [emit] {:max-message-bytes max-message-bytes :emit emit :session sid})]
        (try
          (loop []
            (when-let [l (next-line)]
-             (cond
-               (= ::too-long l) (write! (too-long-answer max-message-bytes))
-
-               (nil? inflight)
-               (when-let [response (:response (mcp/handle-line server l (opts-for write!)))]
-                 (write! response))
-
-               :else
-               (let [msg (mcp/read-json l {:max-message-bytes max-message-bytes})
-                     {:keys [kind id]} (if (= ::mcp/unreadable msg) {:kind :other} (mcp/classify msg))]
-                 (if-not (= :request kind)
+             (if (= ::too-long l)
+               (write! (too-long-answer max-message-bytes))
+               (let [msg (when (or inflight hub) (mcp/read-json l {:max-message-bytes max-message-bytes}))
+                     {:keys [kind id method]} (if (and msg (not= ::mcp/unreadable msg)) (mcp/classify msg) {:kind :other})]
+                 (when (and hub (nil? @channel) (= :request kind) (= "initialize" method))
+                   (vreset! channel (open-channel! hub sid write!)))
+                 (if (or (nil? inflight) (not= :request kind))
                    (when-let [response (:response (mcp/handle-line server l (opts-for write!)))]
                      (write! response))
                    (let [open? (volatile! true)
                          emit (fn [m] (and @open? (write! m)))
                          started (inflight/start! inflight [sid id]
-                                                  (fn [token] (mcp/handle-message server msg (assoc (opts-for emit) :signal token)))
-                                                  {:on-outcome (fn [o]
+                                                  (fn [token] (mcp/handle-message server msg (assoc (opts-for emit) :signal token :streams? true)))
+                                                  {:method method
+                                                   :on-outcome (fn [o]
                                                                  (vreset! open? false)
                                                                  (when-let [r (outcome-answer id o)] (write! r)))})]
                      (case started
@@ -223,4 +249,5 @@
              (wait-until-idle inflight shutdown-ms)
              (inflight/cancel-all! inflight :closed)
              (wait-until-idle inflight 100))
+           (when-let [ch @channel] (subscriptions/detach! hub ch))
            (when sid (session/close! sessions sid))))))))

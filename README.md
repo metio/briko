@@ -244,7 +244,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (stdio/serve server {:max-message-bytes 1048576})
 ```
 
-  With an `:inflight` registry, every request runs on a thread of its own while the next line is read, a handler's notifications are written as lines before its answer, `notifications/cancelled` reaches the request it names, and a request past the registry's deadline answers -32603. With a `:sessions` registry, the connection is one legacy session. `briko.mcp.stdio.fake/pipe` feeds lines while the server runs.
+  With an `:inflight` registry, every request runs on a thread of its own (a `subscriptions/listen` without a deadline) while the next line is read, a handler's notifications are written as lines before its answer, `notifications/cancelled` reaches the request it names, and a request past the registry's deadline answers -32603. With a `:sessions` registry, the connection is one legacy session. `briko.mcp.stdio.fake/pipe` feeds lines while the server runs.
 
 - `briko.mcp.http` answers one request on a Streamable HTTP endpoint, for any HTTP server: `exchange` takes `{:method :headers :body}` and returns `{:status :headers :body}`. It runs the caller's `:guard` first, answers 405 to anything but POST and 413 to a body over `:max-message-bytes`, and a notification 202 without a body; `:new-session` sets `Mcp-Session-Id` on a legacy `initialize`. The guard composes from `briko.loopback`.
 
@@ -267,6 +267,18 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 - `briko.mcp.cancel` is the cancellation token a request runs under: cancelled by `cancel!` with the first reason kept, by its deadline, or by its parent. A handler reads `briko.mcp/cancelled?` between steps; `briko.mcp/notify!` and `briko.mcp/progress!` (which sends `notifications/progress` for the request's `progressToken`, refusing a progress that does not increase) stop sending once it is cancelled.
 - `briko.mcp.inflight` is the bounded registry of running requests the transports share (`:max-requests`, `:deadline-ms`), and `feature` handles `notifications/cancelled` by cancelling the request it names on the session it arrived on, ignoring an unknown one.
 - `briko.mcp.session` is the bounded registry of legacy sessions (`:max-sessions`, least recently used ended first) where features keep per-session state.
+- `briko.mcp.subscriptions` sends the notifications nobody asked for in the same request. A `hub` names what it announces (`:lists` among tools, prompts and resources, `:subscribe` for resources) and `feature` advertises exactly that. A modern client opens a stream with `subscriptions/listen`, acknowledged with the subset the hub honours, with every message carrying the subscription id; a legacy client subscribes with `resources/subscribe` in its session and receives notifications on its session's channel (stdout, or the SSE stream of an HTTP GET). `resource-updated!` and `list-changed!` queue the notifications, `close!` ends every stream gracefully, and a subscriber whose bounded queue overflows is ended so its client lists again.
+
+```clojure
+(require '[briko.mcp.subscriptions :as subs])
+
+(def hub (subs/hub {:lists #{"tools"} :subscribe true :sessions sessions}))
+(def server (mcp/server {:server-info {:name "demo" :version "1"}
+                         :features [(subs/feature hub) (inflight/feature registry) (mcp/tools tools)]}))
+(stdio/serve server {:inflight registry :sessions sessions :subscriptions hub})
+(subs/resource-updated! hub "file:///project/config.json")
+```
+
 - `briko.mcp.logging` builds the logging feature: a modern request names its level in `_meta` (`io.modelcontextprotocol/logLevel`), a legacy client sets it with `logging/setLevel` for its session, and `log!` sends `notifications/message` at or above that level through a token-bucket `limiter`.
 
 ```clojure

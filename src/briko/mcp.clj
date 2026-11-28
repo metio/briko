@@ -33,15 +33,18 @@
      feature of a tool registry, briko.mcp.prompts the one of a prompt
      registry, briko.mcp.completion the one of argument completion,
      briko.mcp.logging the one of logging, briko.mcp.inflight the one of
-     cancellation, and briko.skill-catalog the one of a skill catalog.
+     cancellation, briko.mcp.subscriptions the one of subscriptions, and
+     briko.skill-catalog the one of a skill catalog.
    - :capabilities and :handlers, a feature of the server's own.
 
    `params` is the message's params (string keys, as parsed); `request` is
    `{:era :legacy|:modern :id … :method … :headers … :meta … :session …
-   :emit … :signal …}`, where :headers is nil on stdio, :meta is the
-   params' `_meta`, :session the legacy session's key, :emit the
+   :emit … :signal … :streams? …}`, where :headers is nil on stdio, :meta
+   is the params' `_meta`, :session the legacy session's key, :emit the
    transport's way to send a notification about the request (`notify!`,
-   `progress!`), and :signal its briko.mcp.cancel token (`cancelled?`).
+   `progress!`), :signal its briko.mcp.cancel token (`cancelled?`), and
+   :streams? whether the transport can hold the request open as a
+   stream while it reads others.
    Two features answering one method or notification are refused when
    the server is built. `ping` is answered without a handler in the legacy
    era (revision 2026-07-28 removed it), and `resources/templates/list`
@@ -495,7 +498,9 @@
    function a handler sends a notification about its request through
    (see `notify!`), which returns whether it was sent; :signal, the
    briko.mcp.cancel token of the request (see `cancelled?`); :session,
-   the key of the legacy session the message arrived on. A transport
+   the key of the legacy session the message arrived on; :streams?,
+   whether the transport keeps reading other messages while this request
+   runs, so a handler may hold it open as a stream. A transport
    fills them; a caller that leaves them out gets a request whose
    notifications go nowhere and which is never cancelled.
 
@@ -504,7 +509,7 @@
    handler does. A request passes through every feature's :context
    function before its handler runs."
   ([server msg] (handle-message server msg nil))
-  ([server msg {:keys [headers emit signal session]}]
+  ([server msg {:keys [headers emit signal session streams?]}]
    (if-not (map? msg)
      {:response (error-object nil invalid-request "invalid request: not a JSON object" nil) :status 200}
      (let [{:strs [id method params]} msg
@@ -533,6 +538,7 @@
                           :session session
                           :emit (or emit (constantly false))
                           :signal (or signal never)
+                          :streams? (boolean streams?)
                           ::progress (volatile! nil)}]
              (if (= :modern era)
                (check-modern! method params headers)
@@ -563,11 +569,11 @@
    a byte array of UTF-8, as handle-message answers it. A message that
    briko.json refuses (see the namespace doc), bytes that are not valid
    UTF-8 included, answers -32700 with a null id. `opts`: :headers,
-   :emit, :signal and :session, as handle-message takes them;
+   :emit, :signal, :session and :streams?, as handle-message takes them;
    :max-message-bytes."
   ([server line] (handle-line server line nil))
   ([server line opts]
-   (let [{:keys [max-message-bytes] :as opts} (options opts #{:headers :max-message-bytes :emit :signal :session})
+   (let [{:keys [max-message-bytes] :as opts} (options opts #{:headers :max-message-bytes :emit :signal :session :streams?})
          msg (read-message line max-message-bytes)]
      (if (instance? Throwable msg)
        (let [data (ex-data msg)]
