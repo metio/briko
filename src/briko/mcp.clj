@@ -35,9 +35,15 @@
    `params` is the message's params (string keys, as parsed); `request` is
    `{:era :legacy|:modern :id … :method … :headers …}`, where :headers is
    nil on stdio. Two features answering one method are refused when the
-   server is built. `ping` is answered without a handler, and so is
-   `resources/templates/list` (with no templates) when the capabilities
-   name :resources.
+   server is built. `ping` is answered without a handler in the legacy
+   era (revision 2026-07-28 removed it), and `resources/templates/list`
+   (with no templates) when the capabilities name :resources.
+
+   `supported-versions` lists every revision, modern and legacy, in
+   `server/discover` and in the UnsupportedProtocolVersionError of a
+   modern request naming another. A legacy request over HTTP whose
+   MCP-Protocol-Version header names a revision the server does not
+   speak answers 400.
 
    Every list (`list-methods`) answers in one page: no result carries a
    `nextCursor`, so a request naming a cursor names one this server never
@@ -80,13 +86,21 @@
 (def legacy-versions
   "The revisions of the initialize handshake, newest first. initialize
    answers in the client's revision when it is one of them, else in the
-   newest."
-  ["2025-06-18" "2025-03-26" "2024-11-05"])
+   newest, as revision 2025-11-25 negotiates (basic/lifecycle)."
+  ["2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05"])
 
 (def modern-versions
   "The revisions without a handshake: every request names its revision
    and the client's capabilities in its own `_meta`."
   ["2026-07-28"])
+
+(def supported-versions
+  "Every revision the server speaks, newest first: what `server/discover`
+   names as supportedVersions and an UnsupportedProtocolVersionError as
+   supported. A dual-era server lists its legacy revisions too, as the
+   example of revision 2026-07-28 (basic/versioning) does, so a client
+   that also speaks a legacy revision can fall back to initialize."
+  (into modern-versions legacy-versions))
 
 (def meta-protocol-version "io.modelcontextprotocol/protocolVersion")
 (def meta-client-capabilities "io.modelcontextprotocol/clientCapabilities")
@@ -111,7 +125,9 @@
    with arguments it cannot take; ::invalid-tool-arguments refuses a
    `tools/call` whose arguments do not fit the tool's input schema, and
    its data names the tool, the :parameter and the :reason
-   (::unknown-parameter, ::missing-parameter, ::wrong-type, or
+   (::unknown-parameter, ::missing-parameter, ::wrong-type,
+   ::unsafe-integer for an integer mirrored into an Mcp-Param header
+   beyond plus or minus 2^53-1, or
    ::schema for a value that breaks a keyword nested deeper, whose data
    also carries the briko.json-schema :errors)."
   #{::invalid-arguments ::invalid-tool-arguments})
@@ -293,6 +309,17 @@
 
 ;; Eras
 
+(defn- check-legacy-header!
+  "The Streamable HTTP rule of the legacy revisions from 2025-06-18: a
+   request whose MCP-Protocol-Version header names no revision the
+   server speaks answers 400 (basic/transports of 2025-11-25). A request
+   without the header is one of revision 2025-03-26, which had none."
+  [headers]
+  (let [v (get headers "mcp-protocol-version")]
+    (when (and (some? v) (not-any? #{(one-header headers "mcp-protocol-version")} supported-versions))
+      (throw (ex-info "invalid request: unsupported MCP-Protocol-Version"
+                      {::code invalid-request ::data {:supported supported-versions} ::status 400 ::any-era true})))))
+
 (defn modern?
   "Whether a parsed message is a request of a modern revision. `headers`
    are the HTTP request's (lower-case names), nil on stdio."
@@ -305,7 +332,8 @@
 (defn- answer
   "The result of a method both eras answer, or ::unknown. A list refuses
    a cursor before its handler runs, and a cacheable result gets the
-   server's caching hints where it names none of its own."
+   server's caching hints where it names none of its own. `ping` is
+   answered in the legacy era only: revision 2026-07-28 removed it."
   [{:keys [handlers cache]} method params request]
   (if-let [f (get handlers method)]
     (do
@@ -315,7 +343,7 @@
         (if (and (cacheable-methods method) (map? r))
           (merge cache r)
           r)))
-    (if (= "ping" method) {} ::unknown)))
+    (if (and (= "ping" method) (= :legacy (:era request))) {} ::unknown)))
 
 (defn- modern-result
   "Result `r` as a modern revision answers it: with a resultType
@@ -336,7 +364,7 @@
       (rpc-error! invalid-params (str "the request's _meta needs " meta-protocol-version) {:status 400}))
     (when-not (some #{version} modern-versions)
       (rpc-error! unsupported-version "Unsupported protocol version"
-                  {:data {:supported modern-versions :requested version} :status 400}))
+                  {:data {:supported supported-versions :requested version} :status 400}))
     (when-not (map? (get-in params ["_meta" meta-client-capabilities]))
       (rpc-error! invalid-params (str "the request's _meta needs " meta-client-capabilities) {:status 400}))
     (when headers (check-headers! headers method params version))))
@@ -349,7 +377,7 @@
   (if (= "server/discover" method)
     (result-object id (modern-result server
                                      (cond-> (merge (:cache server)
-                                                    {:supportedVersions modern-versions
+                                                    {:supportedVersions supported-versions
                                                      :capabilities (:capabilities server)})
                                        (:instructions server) (assoc :instructions (:instructions server)))))
     (let [r (answer server method params request)]
@@ -409,7 +437,9 @@
            :else
            (let [params (or params {})
                  request {:era era :id id :method method :headers headers}]
-             (when (= :modern era) (check-modern! method params headers))
+             (if (= :modern era)
+               (check-modern! method params headers)
+               (when headers (check-legacy-header! headers)))
              (cond
                notification? {:response nil :status 202}
                (= :modern era) {:response (modern server id method params request) :status 200}
@@ -418,8 +448,8 @@
          ;; a JSON-RPC error answer instead of ending the session.
          #_{:splint/disable [lint/catch-throwable]}
          (catch Throwable e
-           (let [{::keys [code data status]} (ex-data e)
-                 status (if (and code (= :modern era)) status 200)]
+           (let [{::keys [code data status any-era]} (ex-data e)
+                 status (if (and code (or any-era (= :modern era))) status 200)]
              (cond
                notification? {:response nil :status (if (= 200 status) 202 status)}
                code {:response (error-object reply-id code (ex-message e) data) :status status}
@@ -528,6 +558,71 @@
          (throw (ex-info (str "tool " (pr-str tool-name) ": " which " " (ex-message e))
                          {:type ::invalid-arguments :tool tool-name})))))
 
+(def ^:private header-token #"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+(def ^:private subschema-keywords
+  ["additionalProperties" "items" "not" "prefixItems" "allOf" "anyOf" "oneOf" "$defs"])
+
+(defn- header-params
+  "The parameters tool `tool-name` mirrors into Mcp-Param headers: one
+   `{:header n :path [k …] :type t}` per `x-mcp-header` of its input
+   schema. Refuses with ::invalid-arguments an annotation revision
+   2026-07-28 rules out (basic/transports/streamable-http): an empty
+   value or one outside the token characters of a header name, a value
+   repeated case-insensitively, a property whose type is not exactly one
+   of integer, string or boolean, and a property not reachable from the
+   root through `properties` alone."
+  [tool-name schema]
+  (let [bad #(throw (ex-info (str "tool " (pr-str tool-name) ": x-mcp-header " %) {:type ::invalid-arguments :tool tool-name}))
+        found (volatile! [])
+        walk (fn walk [s path reachable?]
+               (when (map? s)
+                 (let [h (field s "x-mcp-header" ::absent)]
+                   (when-not (= ::absent h)
+                     (when-not reachable? (bad "is taken only on a property reached through properties alone"))
+                     (when-not (and (string? h) (re-matches header-token h)) (bad "must be a non-empty header name token"))
+                     (when-not (#{"integer" "string" "boolean"} (field s "type"))
+                       (bad (str h " must annotate a property of type integer, string or boolean")))
+                     (vswap! found conj {:header h :path path :type (field s "type")})))
+                 (doseq [[k sub] (properties s)] (walk sub (conj path k) reachable?))
+                 (doseq [k subschema-keywords
+                         :let [sub (field s k)]
+                         :when (some? sub)]
+                   (cond
+                     (and (= "$defs" k) (map? sub)) (run! #(walk % path false) (vals sub))
+                     (sequential? sub) (run! #(walk % path false) sub)
+                     :else (walk sub path false)))))]
+    (walk schema [] true)
+    (when-let [twice (some (fn [[n c]] (when (< 1 c) n)) (frequencies (map (comp str/lower-case :header) @found)))]
+      (bad (str "names " twice " twice")))
+    @found))
+
+(defn- header-string
+  "The string an Mcp-Param header carries for argument value `v`: a
+   string as it is, an integer in decimal, a boolean as true or false."
+  [v]
+  (if (boolean? v) (if v "true" "false") (str v)))
+
+(defn- check-param-headers!
+  "The Mcp-Param rule of revision 2026-07-28 for a tools/call over HTTP:
+   every annotated parameter with a value in `args` must stand in its
+   header, Base64 sentinel decoded, as `header-string` writes it, and a
+   declared header must hold only the characters a header value may
+   carry. Answers -32020 with status 400 otherwise. A parameter that is
+   absent or null expects no header."
+  [{tool-name :name :keys [header-params]} args headers]
+  (doseq [{:keys [header path]} header-params
+          :let [h (str "mcp-param-" (str/lower-case header))
+                raw (one-header headers h)
+                v (get-in args path)
+                mismatch #(rpc-error! header-mismatch (str "header mismatch: Mcp-Param-" header " " %) {:status 400})]]
+    (when (and (contains? headers h) (nil? raw))
+      (mismatch "is sent more than once"))
+    (when-not (header-text? raw)
+      (mismatch "holds a character a header value may not carry"))
+    (when (and (some? v) (not= (header-string v) (header-value raw)))
+      (mismatch (str "must equal the argument " (str/join "." path) " of " tool-name)))))
+
 (defn- object-schema?
   "Whether a schema's root says it describes an object, as revision
    2025-11-25 requires of an output schema."
@@ -539,7 +634,7 @@
    schema that does not say whether it takes other properties saying it
    takes none, as the argument check enforces."
   [tool]
-  (-> (dissoc tool :call :input-validator :output-validator)
+  (-> (dissoc tool :call :input-validator :output-validator :header-params)
       (update :inputSchema #(if (= ::absent (field % "additionalProperties" ::absent))
                               (assoc % :additionalProperties false)
                               %))))
@@ -576,6 +671,11 @@
             :when (and (some? v) (seq types) (not (fits? types v)))]
       (refuse-arguments! tool-name ::wrong-type k
                          (str tool-name " takes " k " as " (str/join " or " types) ", not " (json-type v))))
+    (doseq [{:keys [path type]} (:header-params tool)
+            :let [v (get-in args path)]
+            :when (and (= "integer" type) (integer? v) (< 9007199254740991 (abs (bigint v))))]
+      (refuse-arguments! tool-name ::unsafe-integer (first path)
+                         (str tool-name " takes " (str/join "." path) " only within plus or minus 2^53-1, as its header requires")))
     (when-let [[{:keys [path message]} :as errs] (seq (json-schema/errors (:input-validator tool) (into {} (remove (comp nil? val)) args)))]
       (throw (ex-info (str tool-name " takes " (if (seq path) (str/join "." path) "its arguments") ": " message)
                       {:type ::invalid-tool-arguments :reason ::schema :tool tool-name
@@ -625,6 +725,12 @@
    structured content as objects only, so a legacy client is listed the
    :outputSchema only when its root type is object.
 
+   A property of the input schema may carry `x-mcp-header`, which a
+   modern client over Streamable HTTP mirrors into an `Mcp-Param-<name>`
+   header; the annotation is checked when the tool is defined (see
+   `header-params`) and each call over HTTP against its headers (see
+   `check-param-headers!`), before the arguments.
+
    :call runs only once the arguments fit the input schema (see
    `check-arguments!`); arguments that do not are a tool error whose text
    is `(refusal e)` for the ::invalid-tool-arguments ex-info e, its
@@ -641,7 +747,9 @@
    (when-let [dupe (some (fn [[n c]] (when (< 1 c) n)) (frequencies (map :name defs)))]
      (throw (ex-info (str "two tools are named " dupe) {:type ::invalid-arguments :tool dupe})))
    (let [defs (mapv (fn [{tool-name :name :keys [inputSchema outputSchema] :as t}]
-                      (cond-> (assoc t :input-validator (compile-schema tool-name "input schema" inputSchema))
+                      (cond-> (assoc t
+                                     :input-validator (compile-schema tool-name "input schema" inputSchema)
+                                     :header-params (header-params tool-name inputSchema))
                         (contains? t :outputSchema)
                         (assoc :output-validator (compile-schema tool-name "output schema" outputSchema))))
                     defs)
@@ -659,8 +767,10 @@
                           (not (string? tool-name)) (rpc-error! invalid-params "tools/call needs a tool name")
                           (nil? tool) (rpc-error! invalid-params (str "unknown tool " tool-name))
                           (not (map? args)) (rpc-error! invalid-params "tool arguments must be an object")
-                          :else (if-let [e (try (check-arguments! tool args) nil
-                                                (catch ExceptionInfo e e))]
+                          :else (if-let [e (do (when (and (= :modern (:era request)) (:headers request))
+                                                 (check-param-headers! tool args (:headers request)))
+                                               (try (check-arguments! tool args) nil
+                                                    (catch ExceptionInfo e e)))]
                                   {:content [{:type "text" :text (str (refusal e))}] :isError true}
                                   (tool-result tool ((:call tool) args request) (:era request))))))}})))
 
