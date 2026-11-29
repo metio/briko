@@ -130,12 +130,20 @@
     :deadline (error-answer id mcp/internal-error "internal error: the request ran past its deadline" {:reason "deadline"})
     :cancelled nil))
 
-(defn- wait-until-idle
-  "Waits until `reg` runs no request or `ms` milliseconds passed."
-  [reg ^long ms]
+(defn- unanswered
+  "The entries of `pending`, a map of request key to briko.mcp.inflight
+   outcome promise, whose outcome is not delivered yet."
+  [pending]
+  (into {} (remove (comp realized? val)) pending))
+
+(defn- await-outcomes
+  "Waits until every outcome promise in the map `pending` is delivered or
+   `ms` milliseconds passed. Returns the entries still undelivered."
+  [pending ^long ms]
   (let [until (+ (System/currentTimeMillis) ms)]
-    (while (and (seq (inflight/running reg)) (< (System/currentTimeMillis) until))
-      (Thread/sleep 10))))
+    (doseq [p (vals pending)]
+      (deref p (max 0 (- until (System/currentTimeMillis))) nil))
+    (unanswered pending)))
 
 (defn- open-channel!
   "Attaches the legacy notification channel of session `sid` to `hub`
@@ -188,6 +196,14 @@
      input ended, before it cancels those still running (1000 unless
      given).
 
+   With :inflight, serve returns once the answer of every request it
+   started is written, or once the requests still running after
+   :shutdown-ms are cancelled and have had 100 milliseconds more to end.
+   A cancelled request is answered nothing, and nothing at all is
+   written once serve returns. Closing cancels only the requests this
+   connection started, so a registry shared with another transport
+   keeps that transport's requests running.
+
    Other options, a :port that is no Port, a registry of another kind
    and bounds that are no positive ints are refused with
    ::invalid-arguments."
@@ -214,7 +230,20 @@
        (throw (ex-info ":shutdown-ms must be a positive int" {:type ::invalid-arguments :option :shutdown-ms})))
      (let [port (or port (system-port))
            lock (Object.)
-           write! (fn [msg] (let [line (mcp/write-response msg)] (locking lock (write-line port line))) true)
+           closed? (volatile! false)
+           ;; Every write takes the lock and checks closed?, so no line
+           ;; follows serve's return: not an answer decided while serve
+           ;; closed, nor a notification of a handler that ignores its
+           ;; cancellation.
+           write! (fn [msg]
+                    (let [line (mcp/write-response msg)]
+                      (locking lock
+                        (when-not @closed? (write-line port line) true))))
+           ;; Request key -> outcome promise of the requests started here.
+           ;; briko.mcp.inflight frees a key before :on-outcome writes the
+           ;; answer and delivers the promise after it, so a delivered
+           ;; promise is the sign that the answer is written.
+           pending (atom {})
            sid (when sessions (session/open! sessions))
            channel (volatile! nil)
            next-line (line-reader port max-message-bytes)
@@ -239,6 +268,8 @@
                                                    :on-outcome (fn [o]
                                                                  (vreset! open? false)
                                                                  (when-let [r (outcome-answer id o)] (write! r)))})]
+                     (when-not (keyword? started)
+                       (swap! pending #(assoc (unanswered %) [sid id] started)))
                      (case started
                        :busy (write! (error-answer id mcp/internal-error "internal error: too many requests in flight" {:reason "busy"}))
                        :duplicate (write! (error-answer id mcp/invalid-request "invalid request: a request with this id is in flight" nil))
@@ -246,8 +277,9 @@
              (recur)))
          (finally
            (when inflight
-             (wait-until-idle inflight shutdown-ms)
-             (inflight/cancel-all! inflight :closed)
-             (wait-until-idle inflight 100))
+             (let [left (await-outcomes @pending shutdown-ms)]
+               (doseq [k (keys left)] (inflight/cancel! inflight k :closed))
+               (await-outcomes left 100)))
+           (locking lock (vreset! closed? true))
            (when-let [ch @channel] (subscriptions/detach! hub ch))
            (when sid (session/close! sessions sid))))))))
