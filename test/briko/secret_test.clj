@@ -5,6 +5,7 @@
   "Every secret in these tests is a dummy value."
   (:require [babashka.fs :as fs]
             [briko.process :as process]
+            [briko.process.fake :as fake]
             [briko.secret :as secret]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -368,3 +369,41 @@
     (is (= ::secret/refused-source (refusal #(secret/materialize-file "key" {:env "KEY"} dir "n"))))
     (is (= ::secret/invalid-spec (refusal #(secret/materialize-file "key" {:file "x" :mode 1} dir "n"))))
     (is (= ::secret/invalid-spec (refusal #(secret/materialize-file "key" 1 dir "n"))))))
+
+;; :runner
+
+(deftest a-command-runs-through-the-given-runner
+  (let [runner (fake/runner [[["pass" "show" "forge"] {:out "s3cret\nlogin: x\n"}]])]
+    (is (= "s3cret" (secret/resolve1 "token" {:command ["pass" "show" "forge"]} {:runner runner})))
+    (is (= [["pass" "show" "forge"]] (mapv :argv (fake/calls runner))))))
+
+(deftest a-shell-string-command-runs-through-sh-on-the-given-runner
+  (let [runner (fake/runner [[["sh" "-c" "pass show forge"] {:out "s3cret\n"}]])]
+    (is (= "s3cret" (secret/resolve1 "token" {:command "pass show forge"} {:runner runner})))))
+
+(deftest the-runner-gets-the-deadline-and-the-output-bound
+  (let [runner (fake/runner [[["x"] {:out "v"}]])]
+    (secret/resolve1 "token" {:command ["x"]} {:runner runner :timeout-ms 1234 :max-bytes 99})
+    (let [opts (:opts (first (fake/calls runner)))]
+      (is (= 1234 (:timeout-ms opts)))
+      (is (= 100 (:max-out-bytes opts)))
+      (is (true? (:inherit-err? opts))))))
+
+(deftest refusals-of-a-scripted-command
+  (is (= ::secret/command-not-run
+         (refusal #(secret/resolve1 "token" {:command ["x"]} {:runner (fake/runner [[["x"] (fake/not-launched)]])}))))
+  (is (= ::secret/command-timed-out
+         (refusal #(secret/resolve1 "token" {:command ["x"]} {:runner (fake/runner [[["x"] (fake/timed-out)]])}))))
+  (is (= ::secret/command-failed
+         (refusal #(secret/resolve1 "token" {:command ["x"]} {:runner (fake/runner [[["x"] {:exit 3 :out "v"}]])}))))
+  (is (= ::secret/too-large
+         (refusal #(secret/resolve1 "token" {:command ["x"]} {:runner (fake/runner [[["x"] {:out "v" :out-truncated? true}]])}))))
+  (is (= ::secret/empty
+         (refusal #(secret/resolve1 "token" {:command ["x"]} {:runner (fake/runner [[["x"] {:out "\n"}]])})))))
+
+(deftest a-runner-that-is-not-one-is-refused
+  (is (= ::secret/invalid-options (refusal #(secret/resolve1 "token" {:command ["x"]} {:runner :local})))))
+
+(deftest resolve-secrets-passes-the-runner-to-every-command
+  (let [runner (fake/runner [[["a"] {:out "1"}] [["b"] {:out "2"}]])]
+    (is (= {:x "1" :y ["2"]} (secret/resolve-secrets "cfg" {:x {:command ["a"]} :y [{:command ["b"]}]} {:runner runner})))))

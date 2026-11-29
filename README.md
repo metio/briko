@@ -162,7 +162,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   (fn [port] (http/request :get "https://git.example.org/api/v4/projects" (tunnel/connect-to port))))
 ```
 
-- `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output.
+- `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output. A `:command` runs through the `briko.process` runner given as `:runner`, so tests script it with `briko.process.fake`.
 
 ```clojure
 (require '[briko.secret :as secret])
@@ -170,6 +170,8 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (secret/resolve-secrets nil {:url "https://example.org/hook"
                              :headers {"Authorization" {:command ["pasejo" "secret" "show" "--line" "1" "api/x"]}}})
 (secret/materialize-file "ssh key" {:credential "signing-key"} private-dir "signing-key")
+(secret/resolve1 "token" {:command ["pass" "show" "forge"]}
+                 {:runner (fake/runner [[["pass" "show" "forge"] {:out "s3cret\n"}]])})  ;; => "s3cret"
 ```
 
 - `briko.sshsig` verifies OpenSSH detached signatures (the SSHSIG format of `ssh-keygen -Y sign`) in process, against allowed-signers text, for `ssh-ed25519` keys and Ed25519 security keys. A security-key signature counts only when the key reports a touch. Other key types, unknown hashes and allowed-signers lines with `valid-before`/`valid-after` are answered `:briko.sshsig/unsupported` instead of false.
