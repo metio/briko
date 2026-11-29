@@ -59,10 +59,14 @@
      input is refused rather than cut.
    - :getenv, a function from a variable name to its value or nil:
      System/getenv. It reads :env specs and $CREDENTIALS_DIRECTORY; a
-     command still inherits the real environment."
+     command still inherits the real environment.
+   - :runner, the `briko.process/Runner` a :command spec runs through: nil,
+     which is `briko.process/local-runner`. Tests pass a
+     `briko.process.fake` runner to script the command."
   {:timeout-ms 60000
    :max-bytes 65536
-   :getenv (fn [n] (System/getenv ^String n))})
+   :getenv (fn [n] (System/getenv ^String n))
+   :runner nil})
 
 (def refusal-types
   "Every :type a refusal carries."
@@ -72,6 +76,7 @@
     ::invalid-directory ::insecure-directory ::exists})
 
 (defn- refuse!
+  "Throws an ex-info carrying message, data and type as :type, with cause."
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
    (throw (ex-info message (assoc data :type type) cause))))
@@ -86,9 +91,12 @@
 (def ^:private option-checks
   {:timeout-ms [(fn [x] (and (int? x) (< 0 (long x) Integer/MAX_VALUE))) "a positive int"]
    :max-bytes [(fn [x] (and (int? x) (< 0 (long x) Integer/MAX_VALUE))) "a positive int below Integer/MAX_VALUE"]
-   :getenv [ifn? "a function"]})
+   :getenv [ifn? "a function"]
+   :runner [(fn [x] (or (nil? x) (satisfies? process/Runner x))) "nil or a briko.process/Runner"]})
 
 (defn- options
+  "opts merged over `defaults`, refusing a non-map, an unknown key or a value
+   that fails its check with ::invalid-options."
   [opts]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-options "the options must be a map" {}))
@@ -143,6 +151,7 @@
     :else (str "a " (.getName (class x)))))
 
 (defn- no-nul?
+  "Whether s holds no NUL character."
   [^String s]
   (neg? (.indexOf s (int 0))))
 
@@ -157,6 +166,9 @@
        (not (re-find #"[/\\]|\.\." n))))
 
 (defn- argv-of
+  "The argv of the command spec value c: a non-blank string run by `sh -c`,
+   or a non-empty vector of strings as it is; anything else is refused with
+   ::invalid-spec."
   [what c]
   (cond
     (and (string? c) (not (str/blank? c))) ["sh" "-c" c]
@@ -166,6 +178,8 @@
                    {:secret what})))
 
 (defn- check-spec!
+  "spec when it is a well-formed secret spec, refused with ::invalid-spec
+   otherwise; what names it in the refusal."
   [what spec]
   (when-not (spec? spec)
     (refuse! ::invalid-spec
@@ -189,6 +203,8 @@
 ;; Sources
 
 (defn- decode!
+  "bs decoded as strict UTF-8, refusing malformed or unmappable input with
+   ::not-text."
   ^String [what ^bytes bs data]
   (let [decoder (doto (.newDecoder StandardCharsets/UTF_8)
                   (.onMalformedInput CodingErrorAction/REPORT)
@@ -219,6 +235,9 @@
     (decode! what bs data)))
 
 (defn- credential-path
+  "The path of systemd credential n in $CREDENTIALS_DIRECTORY, refusing
+   with ::no-credentials-directory when that variable is unset, blank or
+   relative."
   [what n {:keys [getenv]}]
   (let [dir (getenv "CREDENTIALS_DIRECTORY")]
     (when (or (str/blank? dir) (not (fs/absolute? dir)))
@@ -231,6 +250,7 @@
     (str (fs/path dir n))))
 
 (defn- read-credential!
+  "The contents of systemd credential n, refusing one that is not present."
   ^String [what n opts]
   (let [path (credential-path what n opts)
         data {:secret what :credential n}]
@@ -243,12 +263,13 @@
 
 (defn- run-command!
   "The whole stdout of the command spec c, after it exited 0 in time."
-  ^String [what c {:keys [timeout-ms max-bytes]}]
+  ^String [what c {:keys [timeout-ms max-bytes runner]}]
   (let [argv (argv-of what c)
         program (first argv)
         data {:secret what :program program}
         {:keys [exit out err timed-out? launched? out-truncated?]}
-        (process/run argv {:timeout-ms timeout-ms
+        (process/run argv {:runner runner
+                           :timeout-ms timeout-ms
                            :max-out-bytes (inc (long max-bytes))
                            :inherit-err? true})]
     (cond
@@ -283,6 +304,8 @@
     value))
 
 (defn- resolve-checked
+  "The value of spec, already checked, named what in refusals: the variable,
+   the first line of the file, credential or command output."
   [what spec opts]
   (let [[k v] (first spec)]
     (case k
@@ -309,10 +332,13 @@
        (resolve-checked what (check-spec! what spec) opts)))))
 
 (defn- key-name
+  "The name a secret under map key k carries in refusals."
   [k]
   (if (keyword? k) (name k) (str k)))
 
 (defn- walk
+  "x with every spec inside it resolved, collections rebuilt with their own
+   type and metadata; what names the nearest enclosing map key."
   [what x opts]
   (cond
     (spec? x) (resolve-checked what (check-spec! what x) opts)
@@ -337,6 +363,8 @@
 ;; Files
 
 (defn- check-private-dir!
+  "Refuses dir unless it is an existing directory only its owner can read,
+   write or enter."
   [what dir]
   (when-not (and (some? dir) (fs/directory? dir))
     (refuse! ::invalid-directory (str what " needs an existing directory to write into") {:secret what}))
