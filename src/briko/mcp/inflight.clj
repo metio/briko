@@ -69,7 +69,8 @@
     (throw (ex-info "expected a registry from briko.mcp.inflight/registry" {:type ::invalid-arguments}))))
 
 (defn running
-  "The keys of the requests `reg` holds now."
+  "The keys of the requests `reg` holds now. A request leaves this set
+   before its :on-outcome runs (see `start!`)."
   [reg]
   (check-registry! reg)
   (set (keys @(:running reg))))
@@ -119,8 +120,12 @@
    `{:outcome :done :value v}`, `{:outcome :failed :error e}` for a
    Throwable f threw, `{:outcome :cancelled :reason r}` when the token
    was cancelled by `cancel!` or its parent, or `{:outcome :deadline}`
-   when the deadline passed before f returned. The key is free again
-   once the outcome is delivered."
+   when the deadline passed before f returned. The key is freed before
+   :on-outcome is called, so a client that reuses the id once it read
+   the answer is admitted, and `running` no longer lists the request
+   while :on-outcome runs. A caller that must know the answer is
+   written, such as a transport about to close, waits on the promise:
+   it is delivered after :on-outcome returns or throws."
   [reg key f {:keys [parent on-outcome method] :as opts}]
   (check-registry! reg)
   (when-not (fn? f) (throw (ex-info "start! runs a function" {:type ::invalid-arguments})))
