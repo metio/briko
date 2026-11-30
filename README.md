@@ -497,6 +497,17 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (hjson/get-pages "https://api.github.com/repos/metio/briko/actions/runs" {:items :workflow_runs :query {"per_page" 100}})
 ```
 
+- `briko.notify` builds the bodies chat and alerting services take for a short message, as pure data: one function each for Slack, Discord, Matrix, Mattermost, Rocket.Chat, Google Chat, Teams, ntfy, Gotify, Pushover, Telegram, Opsgenie, Alertmanager and PagerDuty, and `payload` to pick one by keyword. A message is a string or a vector of strings and `[:code s]`, `[:strong s]` or `[:em s]` segments; `plain` renders its text and `html` escapes every HTML metacharacter, so text from a ticket title or a cluster cannot add markup to Matrix's formatted body. Slack's text escapes `&`, `<` and `>` so it cannot form a link or `<!channel>`, Discord's body allows no mentions, and Matrix's carries an empty `m.mentions`. A message holds at most 65536 characters, and Discord (2000), Telegram (4096) and Matrix text beyond what the service accepts is refused, never cut. `matrix-send-request` builds the `PUT …/_matrix/client/v3/rooms/<room>/send/m.room.message/<txn>` request with both ids percent-encoded, `webhook-request` a JSON POST, and `post!` sends either through `briko.http`, so its rules and its `:transport` seam apply. No refusal carries the message or a token.
+
+```clojure
+(require '[briko.notify :as notify])
+
+(def content (notify/matrix [[:code cluster] ": " message " by " actor]))  ;; formatted_body escaped
+(notify/post! (notify/matrix-send-request homeserver "!room:example.org" (str (random-uuid)) content {:token token})
+              {:timeout-ms 10000})
+(notify/post! (notify/webhook-request url (notify/payload :slack text)))
+```
+
 - `briko.loopback` guards each request an HTTP server bound to a loopback address answers, against DNS rebinding and cross-origin pages, over a plain request map any server can build (`{:headers {"host" … "origin" …}}`, names in lower case); it starts no server. `guard` answers 421 unless Host names the server exactly (`localhost` or the canonical address it is bound to, with its port; never `127.1`, `0x7f.1`, `2130706433` or `localhost.`), 403 for an Origin other than its own, and 413 or 400 for a Content-Length over the limit or malformed. `bearer-refusal` answers 401 unless the Authorization header presents the token, compared in constant time. `read-token-file` reads a token of at least 32 characters through `briko.secret`, refusing a file its group or others can reach; `read-body` reads at most one byte past the limit. Each refusal is a fixed response map that never echoes the request.
 
 ```clojure
