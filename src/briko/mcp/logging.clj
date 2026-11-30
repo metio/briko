@@ -27,8 +27,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [briko.mcp :as mcp]
-            [briko.mcp.cancel :as cancel]
+  (:require [briko.clock :as clock]
+            [briko.mcp :as mcp]
             [briko.mcp.session :as session]))
 
 (set! *warn-on-reflection* true)
@@ -53,29 +53,30 @@
 
 (defn limiter
   "A token bucket allowing `:per-second` messages on average and
-   `:burst` at once (10 and 20 unless given); `:clock` returns
-   nanoseconds (see briko.mcp.cancel/system-clock). Other options and
+   `:burst` at once (10 and 20 unless given), refilled on the monotonic
+   reading of `:clock`, a briko.clock `Clock` (`briko.clock/system`
+   unless given). Other options and
    bounds that are no positive ints are refused with ::invalid-arguments."
   ([] (limiter nil))
   ([opts]
    (when-not (or (nil? opts) (and (map? opts) (every? #{:per-second :burst :clock} (keys opts))))
      (throw (ex-info "a limiter takes :per-second, :burst and :clock" {:type ::invalid-arguments})))
-   (let [{:keys [per-second burst clock]} (merge {:per-second 10 :burst 20 :clock cancel/system-clock} opts)]
+   (let [{:keys [per-second burst clock]} (merge {:per-second 10 :burst 20 :clock clock/system} opts)]
      (when-not (and (int? per-second) (pos? (long per-second)) (int? burst) (pos? (long burst)))
        (throw (ex-info ":per-second and :burst must be positive ints" {:type ::invalid-arguments})))
-     (when-not (fn? clock) (throw (ex-info ":clock must be a function" {:type ::invalid-arguments})))
-     (->Limiter (atom {:tokens (double burst) :at (long (clock))}) per-second burst clock))))
+     (when-not (clock/clock? clock) (throw (ex-info ":clock must be a briko.clock/Clock" {:type ::invalid-arguments})))
+     (->Limiter (atom {:tokens (double burst) :at (clock/mono-ns clock)}) per-second burst clock))))
 
 (defn take!
   "Whether limiter `l` lets one more message through now, taking a
    token from its bucket when it does."
   [^Limiter l]
-  (let [now (long ((:clock l)))
+  (let [now (clock/mono-ns (:clock l))
         allowed (volatile! false)]
     (swap! (:state l)
            (fn [{:keys [tokens at]}]
              (let [refilled (min (double (:burst l))
-                                 (+ (double tokens) (/ (* (double (- now (long at))) (double (:per-second l))) 1e9)))]
+                                 (+ (double tokens) (/ (* (double (unchecked-subtract now (long at))) (double (:per-second l))) 1e9)))]
                (vreset! allowed (<= 1.0 refilled))
                {:tokens (if (<= 1.0 refilled) (dec refilled) refilled) :at now})))
     @allowed))

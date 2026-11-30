@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.mcp-cancel-test
-  (:require [briko.mcp :as mcp]
+  (:require [briko.clock.fake :as cfake]
+            [briko.mcp :as mcp]
             [briko.mcp.cancel :as cancel]
             [briko.mcp.inflight :as inflight]
             [briko.mcp.session :as session]
@@ -15,11 +16,6 @@
   "The :type of the refusal `f` throws, or nil."
   [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
-
-(defn- manual-clock
-  "A clock reading the nanoseconds in atom `a`."
-  [a]
-  (fn [] @a))
 
 (deftest a-token-keeps-the-first-reason
   (let [t (cancel/token)]
@@ -38,17 +34,18 @@
     (is (false? (cancel/cancel! child :late)) "the parent's reason stands")))
 
 (deftest a-token-reads-as-cancelled-once-its-deadline-passes
-  (let [now (atom 0)
-        t (cancel/token {:deadline-ms 10 :clock (manual-clock now)})]
+  (let [c (cfake/clock)
+        t (cancel/token {:deadline-ms 10 :clock c})]
     (is (= 10 (cancel/remaining-ms t)))
-    (reset! now 9999999)
+    (cfake/advance-ns! c 9999999)
     (is (not (cancel/cancelled? t)) "negative control: just before the deadline")
-    (reset! now 10000000)
+    (is (= 1 (cancel/remaining-ms t)) "a partial millisecond counts as time left")
+    (cfake/advance-ns! c 1)
     (is (= :deadline (cancel/reason t)))
     (is (zero? (cancel/remaining-ms t)))))
 
 (deftest tokens-refuse-what-they-cannot-use
-  (doseq [opts [{:deadline-ms 0} {:deadline-ms 1.5} {:parent :x} {:clock 1} {:other 1} [:a]]]
+  (doseq [opts [{:deadline-ms 0} {:deadline-ms 1.5} {:parent :x} {:clock 1} {:clock (fn [] 0)} {:other 1} [:a]]]
     (is (= ::cancel/invalid-arguments (refusal #(cancel/token opts))) (pr-str opts)))
   (is (= ::cancel/invalid-arguments (refusal #(cancel/cancel! (cancel/token) nil)))))
 
@@ -96,12 +93,12 @@
     (is (= {:outcome :cancelled :reason "user"} (deref seen 2000 ::timeout)))))
 
 (deftest a-request-past-its-deadline-is-abandoned
-  (let [now (atom 0)
-        reg (inflight/registry {:deadline-ms 5 :clock (manual-clock now)})
+  (let [c (cfake/clock)
+        reg (inflight/registry {:deadline-ms 5 :clock c})
         stuck (promise)
         o (inflight/start! reg [nil 1] (fn [_] @stuck) nil)]
     (is (= ::timeout (deref o 100 ::timeout)) "negative control: the clock has not moved")
-    (reset! now 5000000)
+    (cfake/advance! c 5)
     (is (= {:outcome :deadline} (deref o 2000 ::timeout)))
     (is (empty? (inflight/running reg)))
     (deliver stuck :late)))

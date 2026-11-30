@@ -95,6 +95,7 @@
    InterruptedException with its interrupt flag set."
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
+            [briko.clock :as clock]
             [briko.net :as net]
             [briko.process.output :as po]
             [clojure.string :as str])
@@ -314,19 +315,19 @@
 ;; Deadlines
 
 (defn- deadline-of
-  "The deadline as a System/nanoTime value, or nil for a run without one."
+  "The deadline timeout-ms from now on the system clock, or nil for
+   :none. A run of a real program waits in real time, so its deadlines
+   are read on `briko.clock/system`; a test that wants no real time
+   hands the call a briko.process.fake runner instead."
   [timeout-ms]
-  (when-not (= :none timeout-ms)
-    (+ (System/nanoTime) (* 1000000 (long timeout-ms)))))
+  (clock/deadline clock/system timeout-ms))
 
 (defn- remaining-ms
   "Milliseconds until deadline, rounded up so that a partial millisecond
-   still counts as time left and zero means the deadline has passed; never
-   negative; Long/MAX_VALUE without one."
+   still counts as time left and zero means the deadline has passed;
+   Long/MAX_VALUE without one."
   ^long [deadline]
-  (if deadline
-    (max 0 (quot (+ (- (long deadline) (System/nanoTime)) 999999) 1000000))
-    Long/MAX_VALUE))
+  (clock/remaining-ms deadline))
 
 (def ^:private setup-ms
   "The bound on creating the pipes of a run without a deadline."
@@ -1141,13 +1142,13 @@
                     (-accepts? program host port (max 1 (min 200 (remaining-ms deadline))))))]
      (try
        (loop [ready-since nil]
-         (let [ready-since (or ready-since (when (ready?) (System/nanoTime)))]
+         (let [ready-since (or ready-since (when (ready?) (clock/mono-ns clock/system)))]
            (cond
              (not (-alive? program))
              (let [exit (if close-on-refusal? (close h) (-exit program))]
                (refuse! ::exited-before-ready "the program is not running and was not ready" {:exit exit}))
 
-             (and ready-since (>= (- (System/nanoTime) (long ready-since)) settle-ns))
+             (and ready-since (>= (unchecked-subtract (clock/mono-ns clock/system) (long ready-since)) settle-ns))
              h
 
              (zero? (remaining-ms deadline))

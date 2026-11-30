@@ -42,9 +42,10 @@
    repeated, so a repeat cannot double an effect, unless it is a
    `post-json` its caller declares idempotent with {:idempotent? true},
    such as a read-only JSON-RPC method; any other POST is sent once and
-   a transient answer refused. Waiting goes through the
-   `Clock` passed as :clock, `system-clock` when nil, so tests do not
-   wait.
+   a transient answer refused. Waiting goes through the briko.clock
+   `Clock` passed as :clock, `briko.clock/system` when nil, so tests do
+   not wait; the same clock reaches `briko.http/request`, whose deadline
+   it measures.
 
    `get-pages` follows the Link header's rel=\"next\" URL (RFC 8288) while
    the server sends one; a next URL on another origin than the first URL
@@ -56,7 +57,8 @@
    size asked for without saying so. Without either, the first page is
    the list. A list longer than :max-pages pages is refused with
    ::too-many-pages instead of being cut short."
-  (:require [briko.http :as http]
+  (:require [briko.clock :as clock]
+            [briko.http :as http]
             [briko.json :as json]
             [briko.text :as text]
             [clojure.string :as str])
@@ -84,27 +86,6 @@
   [e]
   (contains? refusal-types (:type (ex-data e))))
 
-;; The clock
-
-(defprotocol Clock
-  "The time retries read and wait on: `system-clock`, or the fake clock of
-   briko.http.fake in tests."
-  (-now-ms [clock]
-    "The current time in milliseconds since the epoch.")
-  (-sleep-ms [clock ms]
-    "Returns after ms milliseconds, or throws InterruptedException."))
-
-(defrecord ^:private SystemClock []
-  Clock
-  (-now-ms [_] (System/currentTimeMillis))
-  (-sleep-ms [_ ms] (Thread/sleep (long ms))))
-
-(def system-clock
-  "The `Clock` of this machine: what retries use when :clock is nil. It is
-   a record, because babashka answers false to `satisfies?` for a reify
-   created before another type extends the protocol."
-  (->SystemClock))
-
 ;; Options
 
 (def defaults
@@ -118,7 +99,8 @@
      [2000 10000].
    - :max-wait-ms, the longest wait a server may ask for and still be
      waited for: 60 s.
-   - :clock, the `Clock` to wait on, or nil for `system-clock`: nil.
+   - :clock, the briko.clock `Clock` to wait and measure on, or nil for
+     `briko.clock/system`: nil.
 
    `get-pages` also takes:
 
@@ -151,7 +133,7 @@
    :retry-pauses-ms [(fn [x] (and (vector? x) (<= (count x) 10) (every? non-negative-int? x)))
                      "a vector of at most 10 ints from 0"]
    :max-wait-ms [non-negative-int? "an int from 0"]
-   :clock [(fn [x] (or (nil? x) (satisfies? Clock x))) "nil or a briko.http.json/Clock"]
+   :clock [(fn [x] (or (nil? x) (clock/clock? x))) "nil or a briko.clock/Clock"]
    :items [ifn? "a function"]
    :page-param [(fn [x] (or (nil? x) (and (string? x) (not (str/blank? x))))) "nil or a non-blank string"]
    :max-pages [(fn [x] (and (int? x) (pos? (long x)))) "a positive int"]
@@ -184,9 +166,10 @@
     (doseq [[k [valid? wanted]] option-checks]
       (when-not (valid? (get own k))
         (refuse! ::invalid-options (str k " must be " wanted) {:option k})))
-    [own (merge {:decompress? true}
-                (apply dissoc opts (keys defaults))
-                {:as :bytes})]))
+    [own (cond-> (merge {:decompress? true}
+                        (apply dissoc opts (keys defaults))
+                        {:as :bytes})
+           (:clock own) (assoc :clock (:clock own)))]))
 
 ;; Rate limits
 
@@ -275,9 +258,9 @@
 
 (defn- sleep!
   "Waits ms on clock, refusing with ::interrupted when interrupted."
-  [clock ms url]
+  [c ms url]
   (try
-    (-sleep-ms clock ms)
+    (clock/sleep! c ms)
     (catch InterruptedException e
       (.interrupt (Thread/currentThread))
       (refuse! ::interrupted "interrupted while waiting to repeat a request"
@@ -290,7 +273,7 @@
    namespace; any other answer is refused. A POST is repeated only when
    own says it is idempotent."
   [method url own http-opts]
-  (let [clock (or (:clock own) system-clock)
+  (let [c (clock/of (:clock own))
         max-wait (long (:max-wait-ms own))
         label (str/upper-case (name method))]
     (loop [pauses (when (or (= :get method) (:idempotent? own)) (seq (:retry-pauses-ms own)))]
@@ -299,11 +282,11 @@
           (<= 200 status 299) resp
 
           (or (transient-statuses status) (rate-limited? status headers))
-          (let [wait (rate-wait-ms headers (-now-ms clock))
+          (let [wait (rate-wait-ms headers (clock/wall-ms c))
                 extra (when (pos? wait) {:wait-ms wait})]
             (if (or (nil? pauses) (< max-wait wait))
               (refuse-status! label resp extra)
-              (do (sleep! clock (max (long (first pauses)) wait) url)
+              (do (sleep! c (max (long (first pauses)) wait) url)
                   (recur (next pauses)))))
 
           :else (refuse-status! label resp nil))))))

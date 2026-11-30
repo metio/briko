@@ -20,7 +20,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [briko.mcp :as mcp]
+  (:require [briko.clock :as clock]
+            [briko.mcp :as mcp]
             [briko.mcp.inflight :as inflight]
             [briko.mcp.session :as session]
             [briko.mcp.subscriptions :as subscriptions])
@@ -138,11 +139,13 @@
 
 (defn- await-outcomes
   "Waits until every outcome promise in the map `pending` is delivered or
-   `ms` milliseconds passed. Returns the entries still undelivered."
-  [pending ^long ms]
-  (let [until (+ (System/currentTimeMillis) ms)]
+   `ms` milliseconds passed on the monotonic reading of clock `c`, which
+   a step of the wall clock does not move. Returns the entries still
+   undelivered."
+  [c pending ^long ms]
+  (let [until (clock/deadline c ms)]
     (doseq [p (vals pending)]
-      (deref p (max 0 (- until (System/currentTimeMillis))) nil))
+      (deref p (clock/remaining-ms until) nil))
     (unanswered pending)))
 
 (defn- open-channel!
@@ -194,7 +197,9 @@
      so the stream stays open while the next lines are read.
    - :shutdown-ms, how long serve lets running requests finish once the
      input ended, before it cancels those still running (1000 unless
-     given).
+     given), measured on the monotonic reading of :clock, so a step of
+     the wall clock neither extends nor cuts it short;
+   - :clock, a briko.clock `Clock` (`briko.clock/system` unless given).
 
    With :inflight, serve returns once the answer of every request it
    started is written, or once the requests still running after
@@ -211,9 +216,9 @@
   ([server opts]
    (when-not (or (nil? opts) (map? opts))
      (throw (ex-info "the options must be a map" {:type ::invalid-arguments})))
-   (when-let [unknown (seq (remove #{:port :max-message-bytes :inflight :sessions :shutdown-ms :subscriptions} (keys opts)))]
+   (when-let [unknown (seq (remove #{:port :max-message-bytes :inflight :sessions :shutdown-ms :subscriptions :clock} (keys opts)))]
      (throw (ex-info (str "unknown options " (pr-str (vec unknown))) {:type ::invalid-arguments :unknown (vec unknown)})))
-   (let [{:keys [port max-message-bytes inflight sessions shutdown-ms] hub :subscriptions}
+   (let [{:keys [port max-message-bytes inflight sessions shutdown-ms] hub :subscriptions c :clock}
          (merge {:max-message-bytes (:max-message-bytes mcp/defaults) :shutdown-ms 1000} opts)]
      (when-not (and (int? max-message-bytes) (< 0 (long max-message-bytes) Integer/MAX_VALUE))
        (throw (ex-info ":max-message-bytes must be a positive int below Integer/MAX_VALUE"
@@ -226,6 +231,8 @@
        (throw (ex-info ":sessions must come from briko.mcp.session/registry" {:type ::invalid-arguments :option :sessions})))
      (when-not (or (nil? hub) (subscriptions/hub? hub))
        (throw (ex-info ":subscriptions must come from briko.mcp.subscriptions/hub" {:type ::invalid-arguments :option :subscriptions})))
+     (when-not (or (nil? c) (clock/clock? c))
+       (throw (ex-info ":clock must be a briko.clock/Clock" {:type ::invalid-arguments :option :clock})))
      (when-not (and (int? shutdown-ms) (pos? (long shutdown-ms)))
        (throw (ex-info ":shutdown-ms must be a positive int" {:type ::invalid-arguments :option :shutdown-ms})))
      (let [port (or port (system-port))
@@ -277,9 +284,9 @@
              (recur)))
          (finally
            (when inflight
-             (let [left (await-outcomes @pending shutdown-ms)]
+             (let [left (await-outcomes (clock/of c) @pending shutdown-ms)]
                (doseq [k (keys left)] (inflight/cancel! inflight k :closed))
-               (await-outcomes left 100)))
+               (await-outcomes (clock/of c) left 100)))
            (locking lock (vreset! closed? true))
            (when-let [ch @channel] (subscriptions/detach! hub ch))
            (when sid (session/close! sessions sid))))))))

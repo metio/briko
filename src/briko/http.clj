@@ -135,6 +135,7 @@
    info, header values and response bodies never appear in a refusal's
    message or data, so a token in any of them stays out of logs."
   (:require [babashka.fs :as fs]
+            [briko.clock :as clock]
             [briko.compress :as compress]
             [briko.fs :as bfs]
             [briko.net :as net]
@@ -195,6 +196,10 @@
      host and port, which TLS still verifies: none.
    - :transport, the `Transport` that carries the request, or nil for
      `jdk-transport`: nil.
+   - :clock, the briko.clock `Clock` the deadline and the idle timeout
+     are measured on, or nil for `briko.clock/system`: nil. A test hands
+     a briko.clock.fake clock to the fake transport's request; the real
+     transport waits in real time and wants the system clock.
    - :decompress?, whether to ask for and decode gzip and deflate
      bodies: false.
    - :public-only?, whether every host must resolve to public addresses
@@ -219,6 +224,7 @@
    :max-lines nil
    :idle-timeout-ms nil
    :transport nil
+   :clock nil
    :decompress? false
    :public-only? false
    :resolver nil})
@@ -263,7 +269,8 @@
     "Opens what carries the hops of one request and returns its
      `Connection`. opts holds :url, the first URL as a string,
      :connect-timeout-ms, :ssl-context, :connect-to and :deadline, the
-     System/nanoTime by which the whole request must end."))
+     briko.clock deadline by which the whole request must end, read with
+     `briko.clock/remaining-ms`."))
 
 (defprotocol Connection
   "The hops of one request, opened by a `Transport` and closed by
@@ -461,6 +468,7 @@
    :max-lines [(fn [n] (or (nil? n) (pos-int-below? Long/MAX_VALUE n))) "nil or a positive int"]
    :idle-timeout-ms [(fn [n] (or (nil? n) (pos-int-below? Integer/MAX_VALUE n))) "nil or a positive int"]
    :transport [(fn [t] (or (nil? t) (satisfies? Transport t))) "nil or a briko.http/Transport"]
+   :clock [(fn [c] (or (nil? c) (clock/clock? c))) "nil or a briko.clock/Clock"]
    :decompress? [boolean? "a boolean"]
    :public-only? [boolean? "a boolean"]
    :resolver [(fn [r] (or (nil? r) (satisfies? net/Resolver r))) "nil or a briko.net/Resolver"]})
@@ -532,9 +540,10 @@
 ;; Deadlines
 
 (defn- remaining-ms
-  "The ms left until deadline, a System/nanoTime; negative once it passed."
-  ^long [^long deadline]
-  (quot (- deadline (System/nanoTime)) 1000000))
+  "The ms left until deadline, a briko.clock deadline, rounded up, so a
+   partial millisecond counts as time left; 0 once it passed."
+  ^long [deadline]
+  (clock/remaining-ms deadline))
 
 (defn- timed-out!
   "Refuses a request to uri that overran its deadline of timeout-ms."
@@ -562,27 +571,40 @@
   [remaining idle-timeout-ms]
   (boolean (and remaining idle-timeout-ms (< (long idle-timeout-ms) (long remaining)))))
 
-(defn- await-reader
-  "The value of the future reading, or ::timed-out once the deadline
-   passes, or ::idle once progress, the System/nanoTime of the last read
-   that delivered bytes, lies idle-timeout-ms back. Whichever bound
-   expires first wins."
-  [reading ^AtomicLong progress ^long deadline idle-timeout-ms]
-  (loop []
-    (if (realized? reading)
-      @reading
-      (let [now (System/nanoTime)
-            idle-at (when idle-timeout-ms (+ (.get progress) (* 1000000 (long idle-timeout-ms))))
-            first-at (if idle-at (min (long idle-at) deadline) deadline)]
-        (if (<= first-at now)
-          (if (and idle-at (<= (long idle-at) deadline)) ::idle ::timed-out)
-          (let [r (deref reading (max 1 (quot (+ (- first-at now) 999999) 1000000)) ::waiting)]
-            (if (= ::waiting r) (recur) r)))))))
+(defn- progress-of
+  "What the body readers record their progress in: the clock of
+   deadline and the monotonic reading of the last read that delivered
+   bytes, now to begin with."
+  [deadline]
+  (let [c (:clock deadline)]
+    {:clock c :at (AtomicLong. (clock/mono-ns c))}))
 
 (defn- touch!
   "Records in progress that a read delivered bytes just now."
-  [^AtomicLong progress]
-  (.set progress (System/nanoTime)))
+  [{:keys [clock ^AtomicLong at]}]
+  (.set at (clock/mono-ns clock)))
+
+(defn- await-reader
+  "The value of the future reading, or ::timed-out once the deadline
+   passes, or ::idle once progress, the time of the last read that
+   delivered bytes, lies idle-timeout-ms back. Whichever bound expires
+   first wins. Times are compared by their difference to the clock's
+   reading, which stays right where the monotonic counter wraps."
+  [reading progress deadline idle-timeout-ms]
+  (let [c (:clock deadline)
+        ^AtomicLong at (:at progress)]
+    (loop []
+      (if (realized? reading)
+        @reading
+        (let [now (clock/mono-ns c)
+              deadline-left (unchecked-subtract (long (:at-ns deadline)) now)
+              idle-left (when idle-timeout-ms
+                          (unchecked-subtract (unchecked-add (.get at) (* 1000000 (long idle-timeout-ms))) now))
+              first-left (if idle-left (min (long idle-left) deadline-left) deadline-left)]
+          (if (<= first-left 0)
+            (if (and idle-left (<= (long idle-left) deadline-left)) ::idle ::timed-out)
+            (let [r (deref reading (max 1 (quot (+ first-left 999999) 1000000)) ::waiting)]
+              (if (= ::waiting r) (recur) r))))))))
 
 (defn- causes
   "The exception e followed by its chain of causes."
@@ -659,7 +681,7 @@
   [connection hop deadline opts]
   (let [^URI uri (:uri hop)
         remaining (remaining-ms deadline)]
-    (when-not (pos? remaining)
+    (when (zero? remaining)
       (timed-out! uri (:timeout-ms opts)))
     (try
       (-send connection {:method (:method hop)
@@ -687,7 +709,7 @@
   "Reads in to its end, keeping at most max-bytes and touching progress
    after every read that delivers bytes. Returns {:bytes b}, {:too-large
    true} or {:error e}."
-  [^InputStream in max-bytes ^AtomicLong progress]
+  [^InputStream in max-bytes progress]
   (try
     (let [out (ByteArrayOutputStream.)
           buffer (byte-array 8192)]
@@ -727,7 +749,7 @@
   ^bytes [resp ^URI uri method deadline {:keys [max-bytes timeout-ms idle-timeout-ms] :as opts}]
   (let [^InputStream in (:body resp)]
     (check-declared! resp uri method max-bytes)
-    (let [progress (AtomicLong. (System/nanoTime))
+    (let [progress (progress-of deadline)
           reading (future (read-limited in max-bytes progress))
           result (try (await-reader reading progress deadline idle-timeout-ms)
                       (catch InterruptedException e
@@ -852,7 +874,7 @@
    body-read once the body ended. A failed read is wrapped in an ex-info,
    which briko.fs passes through unchanged, so that it is told apart from
    a failed write."
-  [^InputStream in ^FileChannel channel max-bytes declared on-progress body-read ^AtomicLong progress]
+  [^InputStream in ^FileChannel channel max-bytes declared on-progress body-read progress]
   (let [buffer (byte-array 65536)]
     (loop [written 0]
       (let [n (long (try (.read in buffer)
@@ -897,7 +919,7 @@
   (let [^InputStream in (:body resp)
         {:keys [file fsync? on-progress] :or {fsync? true}} as
         declared (declared-length resp)
-        progress (AtomicLong. (System/nanoTime))
+        progress (progress-of deadline)
         body-read (promise)
         finished (promise)
         writing (future
@@ -959,7 +981,7 @@
    {:end :max-lines}, {:stopped true}, {:too-large true}, {:line-too-long
    true}, {:handler-error true} or {:error e}."
   [^InputStream in {:keys [max-bytes max-line-bytes max-lines on-long-line]}
-   {:keys [^AtomicLong progress ^AtomicLong lines ^AtomicLong shortened emit!]}]
+   {:keys [progress ^AtomicLong lines ^AtomicLong shortened emit!]}]
   (let [truncate? (= :truncate on-long-line)
         max-line (long max-line-bytes)
         cap (inc max-line)
@@ -1032,7 +1054,7 @@
    {:keys [max-bytes max-line-bytes on-line on-long-line idle-timeout-ms] :as opts}]
   (let [^InputStream in (:body resp)
         _ (check-declared! resp uri method max-bytes)
-        progress (AtomicLong. (System/nanoTime))
+        progress (progress-of deadline)
         lines (AtomicLong. 0)
         shortened (AtomicLong. 0)
         collected (atom [])
@@ -1423,7 +1445,7 @@
          _ (when (map? as) (check-file-directory! first-uri (:file as)))
          body (let [b (:body opts)]
                 (if (string? b) (.getBytes ^String b StandardCharsets/UTF_8) b))
-         deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
+         deadline (clock/deadline (clock/of (:clock opts)) timeout-ms)
          start-origin (origin first-uri)
          open! (fn [^URI uri]
                  (-open (or transport jdk-transport)
