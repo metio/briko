@@ -126,7 +126,7 @@
                made (try (zero? (.waitFor (.start (ProcessBuilder. ^java.util.List (vec ["mkfifo" fifo]))))) (catch Exception _ false))]
            (if made
              (is (= ::digest/not-a-file (refusal #(digest/sha256-framed [{:file fifo}]))))
-             (do (println "SKIPPED a FIFO part: mkfifo is missing") (is true)))))))))
+             (println "SKIPPED a FIFO part: mkfifo is missing"))))))))
 
 (deftest a-file-too-long-for-four-byte-frames-is-refused
   (in-temp-dir
