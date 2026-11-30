@@ -11,11 +11,13 @@
    connection it arrived on. The first reason wins and stays. A handler
    reads `cancelled?` between steps; nothing interrupts it.
 
-   Time comes from the token's clock, `System/nanoTime` unless the
-   caller passes another, so a test can move it by hand.
+   Time comes from the token's briko.clock `Clock`, its monotonic
+   reading, `briko.clock/system` unless the caller passes another, so a
+   test moves it with briko.clock.fake.
 
    Every refusal is an ex-info whose data carries a stable :type, one of
-   `refusal-types`.")
+   `refusal-types`."
+  (:require [briko.clock :as clock]))
 
 (set! *warn-on-reflection* true)
 
@@ -23,19 +25,14 @@
   "Every :type a refusal carries."
   #{::invalid-arguments})
 
-(defn system-clock
-  "The monotonic clock tokens read unless given another: nanoseconds."
-  ^long []
-  (System/nanoTime))
-
-(defrecord Token [state deadline parent clock])
+(defrecord Token [state deadline parent])
 
 (defn token
   "A token that is not cancelled. `opts`: :deadline-ms, after which it
    reads as cancelled with reason :deadline; :parent, a token whose
-   cancellation it shares; :clock, a function of no arguments returning
-   nanoseconds. Other options and values of another type are refused
-   with ::invalid-arguments."
+   cancellation it shares; :clock, the briko.clock `Clock` the deadline
+   is measured on, `briko.clock/system` when nil. Other options and
+   values of another type are refused with ::invalid-arguments."
   ([] (token nil))
   ([{:keys [deadline-ms parent clock] :as opts}]
    (when-not (or (nil? opts) (and (map? opts) (every? #{:deadline-ms :parent :clock} (keys opts))))
@@ -44,13 +41,11 @@
      (throw (ex-info ":deadline-ms must be a positive int" {:type ::invalid-arguments})))
    (when-not (or (nil? parent) (instance? Token parent))
      (throw (ex-info ":parent must be a token" {:type ::invalid-arguments})))
-   (when-not (or (nil? clock) (fn? clock))
-     (throw (ex-info ":clock must be a function" {:type ::invalid-arguments})))
-   (let [clock (or clock system-clock)]
-     (->Token (atom nil)
-              (when deadline-ms (+ (long (clock)) (* 1000000 (long deadline-ms))))
-              parent
-              clock))))
+   (when-not (or (nil? clock) (clock/clock? clock))
+     (throw (ex-info ":clock must be a briko.clock/Clock" {:type ::invalid-arguments})))
+   (->Token (atom nil)
+            (when deadline-ms (clock/deadline (clock/of clock) deadline-ms))
+            parent)))
 
 (defn token?
   "Whether `x` is a token from `token`."
@@ -64,7 +59,7 @@
   (or @(:state t)
       (when-let [p (:parent t)] (reason p))
       (when-let [d (:deadline t)]
-        (when (<= (long d) (long ((:clock t)))) :deadline))))
+        (when (clock/expired? d) :deadline))))
 
 (defn cancelled?
   "Whether token `t` is cancelled."
@@ -82,8 +77,9 @@
         (compare-and-set! (:state t) nil why))))
 
 (defn remaining-ms
-  "The milliseconds left before the deadline of token `t`, at least 0,
-   or nil when it has none."
+  "The milliseconds left before the deadline of token `t`, rounded up so
+   a partial millisecond counts as time left, 0 once it passed, or nil
+   when it has none."
   [t]
   (when-let [d (:deadline t)]
-    (max 0 (quot (- (long d) (long ((:clock t)))) 1000000))))
+    (clock/remaining-ms d)))

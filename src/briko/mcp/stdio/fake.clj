@@ -6,7 +6,8 @@
    in chunks of a chosen size; `pipe` hands out what the test feeds it,
    when it feeds it, so a test can send a line while the server runs an
    earlier request. Both record every line written."
-  (:require [briko.mcp.stdio :as stdio])
+  (:require [briko.clock :as clock]
+            [briko.mcp.stdio :as stdio])
   (:import (java.io ByteArrayInputStream)
            (java.nio.charset StandardCharsets)
            (java.util.concurrent LinkedBlockingQueue)))
@@ -64,9 +65,9 @@
   "Waits up to `ms` milliseconds until `pred` holds for the lines written
    to `port`, and returns those lines either way."
   [port pred ms]
-  (let [until (+ (System/currentTimeMillis) (long ms))]
+  (let [until (clock/deadline clock/system ms)]
     (loop []
       (let [w @(:out port)]
-        (if (or (pred w) (< until (System/currentTimeMillis)))
+        (if (or (pred w) (clock/expired? until))
           w
           (do (Thread/sleep 5) (recur)))))))

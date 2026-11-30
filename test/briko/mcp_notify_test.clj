@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.mcp-notify-test
-  (:require [briko.mcp :as mcp]
+  (:require [briko.clock.fake :as cfake]
+            [briko.mcp :as mcp]
             [briko.mcp.cancel :as cancel]
             [briko.mcp.http :as http]
             [briko.mcp.http.fake :as hfake]
@@ -150,12 +151,12 @@
                           :logging))))))
 
 (deftest the-limiter-drops-what-exceeds-the-rate
-  (let [now (atom 0)
-        l (logging/limiter {:per-second 2 :burst 3 :clock (fn [] @now)})]
+  (let [c (cfake/clock)
+        l (logging/limiter {:per-second 2 :burst 3 :clock c})]
     (is (= [true true true false] (repeatedly 4 #(logging/take! l))))
-    (swap! now + 500000000)
+    (cfake/advance! c 500)
     (is (= [true false] (repeatedly 2 #(logging/take! l))) "one token in half a second")
-    (swap! now + 10000000000)
+    (cfake/advance! c 10000)
     (is (= [true true true false] (repeatedly 4 #(logging/take! l))) "refilled to the burst, no further")))
 
 (deftest logging-refuses-what-it-cannot-use

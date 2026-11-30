@@ -53,13 +53,13 @@
    request the real transport refuses is refused here too, and a body
    over the limit is refused although it came from a script.
 
-   `clock` is a fake `briko.http.json/Clock` whose sleeps return at once
-   and move its time forward, so retries are tested without waiting.
+   `clock` is a briko.clock.fake clock whose sleeps return at once and
+   move its time forward, so retries are tested without waiting.
 
    The state of a fake, its log, belongs to the transport value, so two
    tests with two fakes share nothing."
-  (:require [briko.http :as http]
-            [briko.http.json :as hjson]
+  (:require [briko.clock.fake :as cfake]
+            [briko.http :as http]
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream IOException InputStream)
            (java.nio.charset StandardCharsets)))
@@ -347,26 +347,24 @@
 
 ;; The clock
 
-(defrecord ^:private FakeClock [now slept]
-  hjson/Clock
-  (-now-ms [_] @now)
-  (-sleep-ms [_ ms]
-    (swap! slept conj ms)
-    (swap! now + (long ms))))
-
 (defn clock
-  "A `briko.http.json/Clock` that starts at start-ms, epoch milliseconds
-   (0 by default), and records every sleep instead of waiting: a sleep
-   returns at once and moves the clock's time forward by its length."
+  "A briko.clock.fake clock whose wall-clock time starts at start-ms,
+   epoch milliseconds (0 by default): sleeps return at once and move its
+   time forward. Kept beside the transport for callers that script
+   retries of briko.http.json; briko.clock.fake/clock takes more
+   options."
   ([] (clock 0))
   ([start-ms]
    (when-not (int? start-ms)
      (refuse! ::invalid-script "the start time must be an int of epoch milliseconds" {}))
-   (->FakeClock (atom (long start-ms)) (atom []))))
+   (cfake/clock {:wall-ms start-ms})))
 
 (defn sleeps
   "Every sleep the fake clock was asked for, in milliseconds, in order."
   [fake]
-  (when-not (instance? FakeClock fake)
-    (refuse! ::invalid-script "not a clock built by briko.http.fake/clock" {}))
-  @(:slept fake))
+  (try
+    (cfake/sleeps fake)
+    (catch clojure.lang.ExceptionInfo e
+      (if (cfake/refusal? e)
+        (refuse! ::invalid-script "not a clock built by briko.http.fake/clock" {})
+        (throw e)))))

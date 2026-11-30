@@ -2,7 +2,9 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.http-json-test
-  (:require [briko.http :as http]
+  (:require [briko.clock :as clock]
+            [briko.clock.fake :as cfake]
+            [briko.http :as http]
             [briko.http-fixture :as f :refer [with-server]]
             [briko.http.fake :as fake]
             [briko.http.json :as hjson]
@@ -211,8 +213,9 @@
     (is (= 1 (count (fake/calls t))))))
 
 (deftest an-interrupted-wait-is-refused
-  (let [clock (reify hjson/Clock
-                (-now-ms [_] 0)
+  (let [clock (reify clock/Clock
+                (-wall-ms [_] 0)
+                (-mono-ns [_] 0)
                 (-sleep-ms [_ _] (throw (InterruptedException.))))]
     (try
       (let [e (caught #(hjson/get-json (str base "/x") {:transport (answering {:status 503}) :clock clock}))
@@ -221,10 +224,12 @@
         (is interrupted? "the interrupt flag is set again"))
       (finally (Thread/interrupted)))))
 
-(deftest the-system-clock-tells-the-time-and-sleeps
-  (let [start (hjson/-now-ms hjson/system-clock)]
-    (hjson/-sleep-ms hjson/system-clock 20)
-    (is (<= (+ start 20) (hjson/-now-ms hjson/system-clock)))))
+(deftest the-request-deadline-is-measured-on-the-same-clock
+  (let [clock (cfake/clock)
+        t (fake/transport [[[:get (str base "/x")]
+                            (fn [_] (cfake/advance! clock 60000) {:status 200 :body (fake/stalled-body "1")})]])]
+    (is (= ::http/timeout (refusal #(hjson/get-json (str base "/x") {:transport t :clock clock})))
+        "the fake clock passed the request's 60 s deadline while the server answered")))
 
 ;; Rate waits
 

@@ -31,7 +31,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [briko.mcp.cancel :as cancel]))
+  (:require [briko.clock :as clock]
+            [briko.mcp.cancel :as cancel]))
 
 (set! *warn-on-reflection* true)
 
@@ -49,7 +50,8 @@
 
 (defn registry
   "A registry without running requests. `opts` overrides `defaults` and
-   may name a :clock for the tokens (see briko.mcp.cancel/token). Other
+   may name a :clock, the briko.clock `Clock` the tokens' deadlines are
+   measured on (see briko.mcp.cancel/token). Other
    options, bounds that are no positive ints and a :no-deadline that is
    no set of strings are refused with ::invalid-arguments."
   ([] (registry nil))
@@ -61,6 +63,8 @@
        (throw (ex-info ":max-requests and :deadline-ms must be positive ints" {:type ::invalid-arguments})))
      (when-not (and (set? no-deadline) (every? string? no-deadline))
        (throw (ex-info ":no-deadline must be a set of method names" {:type ::invalid-arguments})))
+     (when-not (or (nil? clock) (clock/clock? clock))
+       (throw (ex-info ":clock must be a briko.clock/Clock" {:type ::invalid-arguments})))
      (->Registry (atom {}) max-requests deadline-ms clock no-deadline))))
 
 (defn private-scope
