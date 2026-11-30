@@ -473,7 +473,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (map :path (tar/entries archive-bytes))
 ```
 
-- `briko.digest` computes SHA-256 and SHA-512 of bytes, text (UTF-8), streams and files, the last two in bounded memory, and prints digests as lowercase hex without a prefix; a format that writes `sha256-` or `sha256:` adds its own. `checksum-hex`, `checksum-hex-stream` and `checksum-hex-file` take `:md5`, `:sha1`, `:sha256` or `:sha512` for comparing a download with the checksum its publisher printed; MD5 and SHA-1 are offered only there. `sha256-framed`, `sha512-framed` and their hex forms digest a list of parts (strings, byte arrays, `{:file path}` streamed), each behind its length in bytes, so `["a" "bc"]` and `["ab" "c"]` never digest alike; `{:length-bytes 4}` gives the 4-byte frames kajero's Merkle tree uses, 8 bytes is the default.
+- `briko.digest` computes SHA-256 and SHA-512 of bytes, text (UTF-8), streams and files, the last two in bounded memory, and prints digests as lowercase hex without a prefix; a format that writes `sha256-` or `sha256:` adds its own. `checksum-hex`, `checksum-hex-stream` and `checksum-hex-file` take `:md5`, `:sha1`, `:sha256` or `:sha512` for comparing a download with the checksum its publisher printed; MD5 and SHA-1 are offered only there. `sha256-framed`, `sha512-framed` and their hex forms digest a list of parts (strings, byte arrays, `{:file path}` streamed), each behind its length in bytes, so `["a" "bc"]` and `["ab" "c"]` never digest alike; `{:length-bytes 4}` gives the 4-byte frames kajero's Merkle tree uses, 8 bytes is the default. `hmac-sha256` and `hmac-sha256-hex` authenticate a message under a shared key (RFC 2104) and refuse an empty key; `hmac-sha256-matches?` checks a hex signature such as a webhook's, false for anything malformed; `constant-time=` compares two secrets as SHA-256 digests, so the time taken tells neither where they differ nor their lengths.
 
 ```clojure
 (require '[briko.digest :as digest])
@@ -534,6 +534,16 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   ;; refused with :briko.http/insecure-url; the fake saw nothing
   (map :url (fake/calls transport)))
 ;; => ("https://api.example.org/items")
+```
+
+- `briko.http.server` holds what an HTTP server adds to its responses and reads from its requests, over plain maps any server hands over. `security-headers` are `X-Content-Type-Options: nosniff`, a default-deny `Content-Security-Policy` with `frame-ancestors 'none'` (a page names its own with `:csp`, which must keep `frame-ancestors`) and `Referrer-Policy: no-referrer`; `with-security-headers` adds them to a response and `wrap-security-headers` to every response of a handler, never over a header the response names itself in any case. `parse-query` reads a query string or form body into a map from each name to the vector of its values, refusing more than 1000 pairs or 65536 characters with `:briko.http.server/too-large` and a malformed escape or bytes that are not UTF-8 with `:briko.http.server/malformed`.
+
+```clojure
+(require '[briko.http.server :as server])
+
+(def handler (server/wrap-security-headers page-handler))
+(server/parse-query "bundle=https%3A%2F%2Fexample.org%2Fb.tgz&a=1&a=2")
+;; => {"bundle" ["https://example.org/b.tgz"] "a" ["1" "2"]}
 ```
 
 - `briko.http.json` GETs JSON APIs over `briko.http` and `briko.json`. `get-json` answers the parsed body of a 2xx (keys as keywords, nil for an empty body, gzip and deflate asked for and decoded); `get-pages` reads every item of a list, following `Link: <…>; rel="next"` on the first URL's origin only, or counting `:page-param` pages until one is empty or shorter than the first, and refuses a list longer than `:max-pages` (100) instead of cutting it short. Another status is refused as `::auth`, `::not-found`, `::rate-limited`, `::server` or `::client`, with `:status`, the URL without its query and a one-line `:excerpt` of the body of at most 200 code points with hidden code points escaped; a body that is not JSON is `::decode`. 500, 502, 503, 504, 429 and a rate-limited 403 are repeated after each of `:retry-pauses-ms` (2 s and 10 s), or after the longer wait `Retry-After` or `X-RateLimit-Reset` asks for, while that stays within `:max-wait-ms` (60 s); a longer wait is refused at once with `:wait-ms`. Waits go through a `Clock` (`:clock`); `briko.http.fake/clock` records them without waiting. `rate-wait-ms` reads the wait a response asks for.

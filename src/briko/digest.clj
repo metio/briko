@@ -29,6 +29,13 @@
    signatures already made in it, so the caller that owns a format adds
    its own prefix.
 
+   `hmac-sha256` authenticates a message with a shared key (RFC 2104),
+   as a webhook signature or a keyed pseudonym does, and
+   `hmac-sha256-matches?` checks a signature it is handed. Comparisons of
+   secrets go through `constant-time=`, so how long a comparison takes
+   tells nothing about where two values first differ, nor about their
+   lengths.
+
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
   (:require [babashka.fs :as fs]
@@ -39,7 +46,9 @@
            (java.nio.charset StandardCharsets)
            (java.nio.file Files OpenOption StandardOpenOption)
            (java.security MessageDigest)
-           (java.util HexFormat)))
+           (java.util HexFormat)
+           (javax.crypto Mac)
+           (javax.crypto.spec SecretKeySpec)))
 
 (set! *warn-on-reflection* true)
 
@@ -356,3 +365,59 @@
    hex. Anything but a regular file is refused. See `checksum-hex`."
   ^String [algorithm path]
   (hex (digest-file algorithm "checksum-hex" path)))
+
+;; Message authentication
+
+(defn- input-bytes
+  "x as bytes: a byte array as it is, a string as its UTF-8 bytes.
+   Refuses anything else with ::invalid-input naming what."
+  ^bytes [x what]
+  (cond
+    (bytes? x) x
+    (string? x) (.getBytes ^String x StandardCharsets/UTF_8)
+    :else (refuse! ::invalid-input (str what " must be a byte array or a string") {})))
+
+(defn hmac-sha256
+  "The HMAC-SHA256 of data under key (RFC 2104), as 32 bytes. key and
+   data are byte arrays or strings, a string taken as its UTF-8 bytes.
+   An empty key is refused with ::invalid-input: a webhook receiver whose
+   secret is unset would otherwise accept every signature made with an
+   empty one."
+  ^bytes [key data]
+  (let [k (input-bytes key "the key")
+        d (input-bytes data "the data")]
+    (when (zero? (alength k))
+      (refuse! ::invalid-input "the key must not be empty" {}))
+    (let [mac (Mac/getInstance "HmacSHA256")]
+      (.init mac (SecretKeySpec. k "HmacSHA256"))
+      (.doFinal mac d))))
+
+(defn hmac-sha256-hex
+  "The HMAC-SHA256 of data under key, as 64 lowercase hex digits; see
+   `hmac-sha256`."
+  [key data]
+  (hex (hmac-sha256 key data)))
+
+(defn constant-time=
+  "Whether a and b, byte arrays or strings (as UTF-8), are equal,
+   compared as SHA-256 digests with MessageDigest/isEqual, so the time
+   taken depends neither on where they first differ nor on their
+   lengths. Anything else is refused with ::invalid-input."
+  [a b]
+  (MessageDigest/isEqual (sha256 (input-bytes a "a value compared"))
+                         (sha256 (input-bytes b "a value compared"))))
+
+(defn hmac-sha256-matches?
+  "Whether signature, the HMAC-SHA256 of data under key as 64 hex
+   digits in either case, is the right one, compared with
+   `constant-time=`. A signature that is no such text is false, never a
+   refusal, since it comes from whoever sent the message; a scheme that
+   prefixes it, such as GitHub's `sha256=`, strips its prefix first. An
+   empty key is refused as `hmac-sha256` refuses it."
+  [key data signature]
+  (let [expected (hmac-sha256-hex key data)]
+    (boolean
+     (and (string? signature)
+          (re-matches #"[0-9a-fA-F]{64}" signature)
+          #_{:splint/disable [style/prefer-clj-string]}
+          (constant-time= expected (.toLowerCase ^String signature java.util.Locale/ROOT))))))
