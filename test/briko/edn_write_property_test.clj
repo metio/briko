@@ -37,9 +37,20 @@
 (def ^:private any-char
   (gen/fmap char (gen/such-that #(not (<= 0xD800 % 0xDFFF)) (gen/choose 0 0xFFFF) 100)))
 
+(defn- representable?
+  "Whether an #inst carries d: the text Clojure prints for it reads back
+   to the same moment. Before 1582 the text is in the Julian calendar, so
+   a Julian leap day such as 0500-02-29 is no Gregorian date, and
+   clojure.instant refuses it."
+  [^Date d]
+  (let [printed (pr-str d)]
+    (try (= d (instant/read-instant-date (subs printed 7 (dec (count printed)))))
+         (catch Exception _ false))))
+
 (def ^:private date
   ;; years 1 to 9999
-  (gen/fmap #(Date. (long %)) (gen/choose -62135596800000 253402300799999)))
+  (gen/such-that representable?
+                 (gen/fmap #(Date. (long %)) (gen/choose -62135596800000 253402300799999))))
 
 (defn- data-of
   "Data built from scalar: vectors, lists, sets and maps of it."
@@ -116,3 +127,12 @@
                 (= x (edn/read-string (edn/write-string x)))
                 (catch clojure.lang.ExceptionInfo e
                   (= ::edn/unreadable-name (:type (ex-data e)))))))))
+
+(deftest a-julian-leap-day-is-refused-and-left-out-of-the-generated-dates
+  (let [d (instant/read-instant-date "0500-03-01T00:00:00.000-00:00")
+        leap-day (Date. (dec (.getTime ^Date d)))]
+    (is (= "#inst \"0500-02-29T23:59:59.999-00:00\"" (pr-str leap-day)))
+    (is (not (representable? leap-day)))
+    (is (= ::edn/not-edn (try (edn/write-string leap-day) nil
+                              (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+    (is (representable? d))))
