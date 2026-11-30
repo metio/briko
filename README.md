@@ -167,7 +167,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;; => [{:status "R " :path "new" :from "old"} {:status "??" :path "notes/"}]
 ```
 
-- `briko.ssh-tunnel` holds an SSH local port forward open, `ssh -N -L 127.0.0.1:<port>:<target> -- <destination>` on a free loopback port, started and awaited through `briko.process` until the port accepts and ssh still runs a second later. ssh runs with `BatchMode`, `ExitOnForwardFailure`, keepalives, no agent or X11 forwarding and no connection sharing, so the forward ends with the ssh process `close` stops. The tunnel map holds `:ssh`, `:target` and optionally `:ssh-port`, and no ssh option: a destination or host starting with `-` or holding whitespace is refused. A port another program takes before ssh binds it is replaced by a fresh one, up to three in all; any other early exit is refused with `:briko.ssh-tunnel/exited` and the last line of ssh's stderr, made printable. `:runner` takes a `briko.process/Runner`, such as `briko.process.fake`.
+- `briko.ssh-tunnel` holds an SSH local port forward open, `ssh -N -L 127.0.0.1:<port>:<target> -- <destination>` on a free loopback port, started and awaited through `briko.process` until the port accepts and ssh still runs a second later. ssh runs with `BatchMode`, `ExitOnForwardFailure`, keepalives, no agent or X11 forwarding and no connection sharing, so the forward ends with the ssh process `close` stops. The tunnel map holds `:ssh`, `:target` and optionally `:ssh-port`, and no ssh option: a destination or host starting with `-` or holding whitespace is refused. A port another program takes before ssh binds it is replaced by a fresh one, up to three in all, each chosen through the `briko.net/Ports` given as `:ports`; any other early exit is refused with `:briko.ssh-tunnel/exited` and the last line of ssh's stderr, made printable. `:runner` takes a `briko.process/Runner`, such as `briko.process.fake`.
 
 ```clojure
 (require '[briko.ssh-tunnel :as tunnel])
@@ -443,7 +443,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (inventory/write! (inventory/default-path) (assoc-in inv [:sources "metio"] records))  ;; => true when changed
 ```
 
-- `briko.http` makes one HTTP request on `java.net.http` and answers `{:status :headers :body :url}` within a connect deadline (10 s) and a total deadline (60 s) that also covers the body and every redirect, with the body read into memory up to a limit (16 MiB) and refused, never cut short, beyond it. It requires https except to `localhost`, 127.0.0.0/8 and `[::1]`, follows no redirect unless `:max-redirects` is positive, never follows one from https to http, and drops `Authorization`, `Proxy-Authorization` and `Cookie` when a redirect leaves the origin. Header names must be HTTP tokens and values free of control characters. Every status is an answer; a refusal names the URL without its query and never carries a header value or the body. `trust-context` builds an `SSLContext` trusting only the certificates given, for a private authority.
+- `briko.http` makes one HTTP request on `java.net.http` and answers `{:status :headers :body :url}` within a connect deadline (10 s) and a total deadline (60 s) that also covers the body and every redirect, with the body read into memory up to a limit (16 MiB) and refused, never cut short, beyond it. It requires https except to a loopback host as `briko.net/loopback-host?` judges it, follows no redirect unless `:max-redirects` is positive, never follows one from https to http, and drops `Authorization`, `Proxy-Authorization` and `Cookie` when a redirect leaves the origin. Header names must be HTTP tokens and values free of control characters. Every status is an answer; a refusal names the URL without its query and never carries a header value or the body. `trust-context` builds an `SSLContext` trusting only the certificates given, for a private authority.
 
 `:as {:file path}` streams a 2xx body into a staged file beside `path` and renames it over `path` once it is complete, within `:max-bytes` (which may then exceed 2 GiB) and the deadline, forced to disk first; a body over the limit, past the deadline or cut off removes the staged file and leaves `path` untouched, and another status returns a nil `:body` without writing. A HEAD answer is not held to `:max-bytes` by its stated Content-Length. `:connect-to {:host :port}` sends an https request to another address, such as a forwarded port, through a loopback CONNECT tunnel that lives for the one request, while SNI, the Host header and certificate verification use the URL's host; a redirect leaving the origin is then refused.
 
@@ -510,6 +510,17 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
     (if-let [body (loopback/read-body in 16777216)]
       (handle request body)
       (:too-large loopback/refusals)))
+```
+
+- `briko.net` decides whether a host names this machine and works with the ports of its loopback interface. `loopback-host?` judges a host by its text alone, never through a resolver: `localhost`, an IPv4 address in 127.0.0.0/8 in dotted decimal without leading zeros, or ::1 in any spelling of its groups, with or without brackets; `localhost.`, `127.1`, `127.000.0.1`, `0x7f.1` and `::ffff:127.0.0.1` are refused. `briko.http` (whether plain http may go to a host) and `briko.loopback` (whether a server address is loopback) both ask it. `free-port` returns a port the kernel chose on a loopback address, `bindable` answers `:free`, `:in-use` (also for a program that binds without accepting) or `:permission-denied`, and `accepts?` connects within `:timeout-ms` (1 s by default). They bind and dial only loopback addresses, never the wildcard, through the `Ports` protocol given as `:ports`; `briko.net.fake/ports` scripts free, listening, held, denied and failing ports for tests and records every call. A free port was free when it was chosen; another program can take it before the caller binds it.
+
+```clojure
+(require '[briko.net :as net])
+
+(net/loopback-host? "[0:0::1]")                 ;; => true
+(net/loopback-host? "127.000.0.1")              ;; => false
+(let [port (net/free-port)] (net/bindable port)) ;; => :free
+(net/accepts? 8443 {:timeout-ms 200})           ;; => false when nothing listens
 ```
 
 - `briko.concurrent` runs a function over items, or a collection of thunks, on at most `:parallelism` threads at once (two more than the processors by default, as `pmap`), and returns the results in input order. It starts one worker thread per slot, never one per item, and a bound of one runs in the calling thread. The first failure in input order is rethrown as the function threw it, never wrapped in an `ExecutionException`, once the items in flight have finished, and no item starts after a failure. A caller that wants every item's outcome catches inside the function. An interrupted caller starts no further item, interrupts the workers and throws `InterruptedException`.

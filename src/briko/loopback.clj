@@ -44,6 +44,7 @@
    ex-info whose data carries a stable :type, one of `refusal-types`."
   (:require [babashka.fs :as fs]
             [briko.digest :as digest]
+            [briko.net :as net]
             [briko.secret :as secret]
             [clojure.string :as str])
   (:import (java.io InputStream)
@@ -107,16 +108,13 @@
     (.toLowerCase ^String s Locale/ROOT)))
 
 (defn loopback-literal?
-  "Whether host is written as a loopback address: `localhost`, an IPv4
-   address in 127.0.0.0/8 in dotted decimal without leading zeros, or
-   `::1` with or without brackets. Case does not matter. The text alone
-   decides; no resolver is asked."
+  "Whether host is written as a loopback address, by the one rule
+   briko.net/loopback-host? applies: `localhost`, an IPv4 address in
+   127.0.0.0/8 in dotted decimal without leading zeros, or ::1 in any
+   spelling of its groups, with or without brackets. Case does not
+   matter. The text alone decides; no resolver is asked."
   [host]
-  (let [h (ascii-lower host)]
-    (boolean (and h (or (= "localhost" h)
-                        (= "::1" h)
-                        (= "[::1]" h)
-                        (re-matches loopback-ipv4 h))))))
+  (net/loopback-host? host))
 
 (defn- host-names
   "The names a server bound to bind-host answers to in Host and Origin:

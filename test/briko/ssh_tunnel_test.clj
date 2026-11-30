@@ -7,6 +7,7 @@
    real sshd started for it on loopback, and is skipped with a SKIPPED
    line where sshd or ssh-keygen is missing."
   (:require [babashka.fs :as fs]
+            [briko.net.fake :as net-fake]
             [briko.process :as process]
             [briko.process.fake :as fake]
             [briko.ssh-sign :as ssh-sign]
@@ -372,3 +373,14 @@
                                           {:runner runner}))]
               (is (= ::tunnel/exited (:type (ex-data e))))
               (is (re-find #"Permission denied" (ex-message e))))))))))
+
+(deftest the-free-port-comes-from-the-ports-seam
+  (let [ports (net-fake/ports {:free [41001 41002 41003]})
+        runner (fake/runner [[#(= "ssh" (first %)) (losing 2)]])
+        t (tunnel/open forge {:runner runner :ports ports :settle-ms 0})]
+    (is (= 41003 (:port t)))
+    (is (= [41001 41002 41003] (mapv (comp forwarded-port :argv) (fake/calls runner))))
+    (tunnel/close t)))
+
+(deftest a-ports-value-that-is-no-ports-is-refused
+  (is (= ::tunnel/invalid-options (:type (ex-data (thrown #(tunnel/open forge {:ports :local})))))))

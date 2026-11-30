@@ -144,14 +144,10 @@
 
 ;; URLs and transport
 
-(deftest loopback-hosts-are-recognised-without-a-resolver
-  (doseq [host ["localhost" "LOCALHOST" "127.0.0.1" "127.1.2.3" "[::1]" "[0:0:0:0:0:0:0:1]" "[0::0:1]"
-                "[0000:0000:0000:0000:0000:0000:0000:0001]"]]
-    (is (true? (#'briko.http/loopback? host)) host))
-  (doseq [host ["127.0.0.1.example.org" "localhost.example.org" "128.0.0.1" "[::2]" "example.org"
-                "1270.0.0.1" "127.0.0.256" "0.0.0.0" "[::ffff:10.0.0.1]" "[::ffff:127.0.0.1]"
-                "[::1%lo]" "[1::1]" "[::1::]" "[0:0:0:0:0:0:0:0:1]" "[::00001]" "[::]" "::1" "[::1"]]
-    (is (false? (#'briko.http/loopback? host)) host)))
+(deftest plain-http-to-a-loopback-spelling-a-resolver-would-read-is-refused
+  (doseq [url ["http://127.000.0.1/x" "http://127.1/x" "http://0x7f.0.0.1/x" "http://localhost./x"
+               "http://[::ffff:127.0.0.1]/x"]]
+    (is (contains? #{::http/insecure-url ::http/invalid-url} (refusal #(http/request :get url))) url)))
 
 (deftest plain-http-to-a-host-that-is-not-loopback-is-refused-before-connecting
   (is (= ::http/insecure-url (refusal #(http/request :get "http://example.invalid/x"))))

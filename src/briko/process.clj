@@ -95,6 +95,7 @@
    InterruptedException with its interrupt flag set."
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
+            [briko.net :as net]
             [briko.process.output :as po]
             [clojure.string :as str])
   (:import (java.io File FileInputStream IOException InputStream OutputStream RandomAccessFile)
@@ -915,16 +916,6 @@
                        (daemon! (fn []))
                        (drain! (second readers) err-sink))}))))
 
-(defn- port-open?
-  "Whether a TCP connection to port on host is accepted within
-   timeout-ms."
-  [^String host port timeout-ms]
-  (try
-    (with-open [socket (java.net.Socket.)]
-      (.connect socket (java.net.InetSocketAddress. host (int port)) (int timeout-ms))
-      true)
-    (catch IOException _ false)))
-
 (defn- failed-program
   "The Program of a program that did not start: never alive, closed with
    127, its reason in the stderr of `output`."
@@ -1001,7 +992,7 @@
                   (-output [_] (po/output-of opts ((:peek out-sink)) ((:peek err-sink))))
                   (-watch [_ stream pattern matched]
                     (po/watch! (if (= :err stream) err-log out-log) pattern matched))
-                  (-accepts? [_ host port timeout-ms] (port-open? host port timeout-ms))
+                  (-accepts? [_ host port timeout-ms] (net/accepts? port {:host host :timeout-ms (max 1 (min 60000 (long timeout-ms)))}))
                   (-close [_] (close!)))]
     ;; Registered before the monitor starts, so a program that finishes at
     ;; once is unregistered after it was registered, never before.
