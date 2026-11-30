@@ -42,10 +42,10 @@
    Every function takes the `briko.process/Runner` that runs ssh as the
    :runner option, so a test hands it briko.process.fake and needs no
    ssh. Refusals throw an ex-info whose :type is in `refusal-types`."
-  (:require [briko.process :as process]
+  (:require [briko.net :as net]
+            [briko.process :as process]
             [briko.text :as text]
-            [clojure.string :as str])
-  (:import (java.net InetAddress ServerSocket)))
+            [clojure.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -57,10 +57,13 @@
    - :settle-ms, how long ssh must still run once the port accepted:
      1000. ssh exits right after authenticating when the forward fails.
    - :runner, the `briko.process/Runner` that runs ssh, or nil for
-     `briko.process/local-runner`: nil."
+     `briko.process/local-runner`: nil.
+   - :ports, the `briko.net/Ports` that chooses the free local port, or
+     nil for `briko.net/local-ports`: nil."
   {:timeout-ms 15000
    :settle-ms 1000
-   :runner nil})
+   :runner nil
+   :ports nil})
 
 (def refusal-types
   "Every :type a refusal carries."
@@ -146,7 +149,8 @@
   {:timeout-ms [(fn [x] (and (int? x) (< 0 (long x) Integer/MAX_VALUE)))
                 "a positive int below Integer/MAX_VALUE milliseconds"]
    :settle-ms [(fn [x] (and (int? x) (<= 0 (long x) Integer/MAX_VALUE)))
-               "an int from 0 to Integer/MAX_VALUE milliseconds"]})
+               "an int from 0 to Integer/MAX_VALUE milliseconds"]
+   :ports [(fn [p] (or (nil? p) (satisfies? net/Ports p))) "nil or a briko.net/Ports"]})
 
 (defn- options
   "opts merged over `defaults`; refuses with ::invalid-options what is not
@@ -189,12 +193,6 @@
 
 ;; Opening and closing
 
-(defn- free-port
-  "A loopback TCP port that was free a moment ago."
-  []
-  (with-open [socket (ServerSocket. 0 1 (InetAddress/getByName "127.0.0.1"))]
-    (.getLocalPort socket)))
-
 (defn- printable-line
   "The last non-blank line of text as `briko.text/excerpt` writes it, at
    most 300 columns, or \"\" when there is none. ssh's stderr can carry a
@@ -214,8 +212,8 @@
    exited because it could not bind the port. Refuses any other early exit with ::exited
    and a port that never became ready with ::timeout; ssh is stopped
    either way."
-  [{:keys [ssh target] :as tunnel} {:keys [timeout-ms settle-ms runner]}]
-  (let [port (free-port)
+  [{:keys [ssh target] :as tunnel} {:keys [timeout-ms settle-ms runner ports]}]
+  (let [port (net/free-port {:ports ports})
         handle (process/start (command tunnel port) {:runner runner})]
     (try
       (process/wait-ready handle {:port port :settle-ms settle-ms :timeout-ms timeout-ms})

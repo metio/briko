@@ -87,10 +87,11 @@
 ;; Loopback literals
 
 (deftest loopback-literal-judges-the-text-alone
-  (doseq [h ["localhost" "LOCALHOST" "127.0.0.1" "127.255.255.255" "127.0.0.0" "::1" "[::1]"]]
+  (doseq [h ["localhost" "LOCALHOST" "127.0.0.1" "127.255.255.255" "127.0.0.0" "::1" "[::1]"
+             "[0:0:0:0:0:0:0:1]" "0::1"]]
     (is (loopback/loopback-literal? h) h))
   (doseq [h ["localhost." "localhost.evil" "127.1" "127.0.0.01" "127.0.0.256" "0x7f.1" "0x7f000001"
-             "2130706433" "017700000001" "128.0.0.1" "[0:0:0:0:0:0:0:1]" "::ffff:127.0.0.1"
+             "2130706433" "017700000001" "128.0.0.1" "::ffff:127.0.0.1"
              "127.0.0.1.evil.com" "evil.localhost" "lоcalhost" " localhost" "" nil 127]]
     (is (not (loopback/loopback-literal? h)) (pr-str h))))
 

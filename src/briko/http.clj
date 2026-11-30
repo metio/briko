@@ -25,9 +25,10 @@
        Content-Length exceeds the limit is refused before its body is
        read, and one without a length is refused as soon as it passes the
        limit; a body is never cut short and returned.
-     - The URL must be https, or http to a loopback host: `localhost`, an
-       IPv4 address in 127.0.0.0/8 or `[::1]`. Host names other than
-       `localhost` are never resolved to decide this. Plain http to any
+     - The URL must be https, or http to a loopback host as
+       briko.net/loopback-host? judges it: `localhost`, an IPv4 address
+       in 127.0.0.0/8 in dotted decimal without leading zeros, or ::1 in
+       brackets. Host names are never resolved to decide this. Plain http to any
        other host needs {:allow-insecure-http? true}. A URL carrying user
        info is refused, because the credential would travel in the clear
        in every log that records the URL.
@@ -122,6 +123,7 @@
    message or data, so a token in any of them stays out of logs."
   (:require [babashka.fs :as fs]
             [briko.fs :as bfs]
+            [briko.net :as net]
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException InputStream OutputStream)
            (java.net InetAddress InetSocketAddress ProxySelector ServerSocket Socket URI URLEncoder)
@@ -282,43 +284,6 @@
            (redacted uri)))
        (catch Exception _ nil)))
 
-(defn- ipv4-literal?
-  "Whether host is a dotted-quad IPv4 address of four decimal parts from 0 to 255."
-  [^String host]
-  (let [parts (str/split host #"\." -1)]
-    (and (= 4 (count parts))
-         (every? (fn [^String p]
-                   (and (<= 1 (count p) 3)
-                        (every? #(Character/isDigit (char %)) p)
-                        (<= (parse-long p) 255)))
-                 parts))))
-
-(defn- ipv6-groups
-  "The eight 16-bit groups of an IPv6 literal without brackets, or nil
-   for anything else, an embedded IPv4 address and a zone included."
-  [^String s]
-  (let [hex? (fn [^String g] (and (<= 1 (count g) 4)
-                                  (every? #(<= 0 (Character/digit (char %) 16)) g)))
-        groups (fn [^String part] (if (= "" part) [] (str/split part #":" -1)))
-        [head tail & more] (str/split s #"::" -1)]
-    (when (and (nil? more) (every? hex? (concat (groups head) (groups (or tail "")))))
-      (let [h (groups head)
-            t (groups (or tail ""))
-            missing (- 8 (count h) (count t))]
-        (when (if tail (pos? missing) (zero? missing))
-          (mapv #(Long/parseLong % 16) (concat h (repeat missing "0") t)))))))
-
-(defn- loopback?
-  "Whether host names this machine without asking a resolver: localhost,
-   127.0.0.0/8 or [::1]."
-  [^String host]
-  (let [host (str/lower-case host)]
-    (boolean
-     (or (= "localhost" host)
-         (and (ipv4-literal? host) (str/starts-with? host "127."))
-         (and (str/starts-with? host "[") (str/ends-with? host "]")
-              (= [0 0 0 0 0 0 0 1] (ipv6-groups (subs host 1 (dec (count host))))))))))
-
 (defn- parse-url
   "The URI of url, refusing anything but an absolute http or https URL
    with a host and no user info. type is the refusal's :type."
@@ -343,7 +308,7 @@
   "Refuses uri with ::insecure-url when it is plain http to a host that
    is not loopback and allow-insecure-http? is false."
   [^URI uri allow-insecure-http?]
-  (when-not (or (https? uri) allow-insecure-http? (loopback? (.getHost uri)))
+  (when-not (or (https? uri) allow-insecure-http? (net/loopback-host? (.getHost uri)))
     (refuse! ::insecure-url
              "plain http is refused for a host that is not loopback; use https or pass :allow-insecure-http? true"
              {:url (redacted uri)})))
