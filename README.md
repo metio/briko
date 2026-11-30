@@ -278,7 +278,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 
 - `briko.mcp.cancel` is the cancellation token a request runs under: cancelled by `cancel!` with the first reason kept, by its deadline, or by its parent. A handler reads `briko.mcp/cancelled?` between steps; `briko.mcp/notify!` and `briko.mcp/progress!` (which sends `notifications/progress` for the request's `progressToken`, refusing a progress that does not increase) stop sending once it is cancelled.
 - `briko.mcp.inflight` is the bounded registry of running requests the transports share (`:max-requests`, `:deadline-ms`), and `feature` handles `notifications/cancelled` by cancelling the request it names on the session it arrived on, ignoring an unknown one.
-- `briko.mcp.session` is the bounded registry of legacy sessions (`:max-sessions`, least recently used ended first) where features keep per-session state.
+- `briko.mcp.session` is the bounded registry of legacy sessions (`:max-sessions`, least recently used ended first, kept in a `briko.lru` cache) where features keep per-session state.
 - `briko.mcp.subscriptions` sends the notifications nobody asked for in the same request. A `hub` names what it announces (`:lists` among tools, prompts and resources, `:subscribe` for resources) and `feature` advertises exactly that. A modern client opens a stream with `subscriptions/listen`, acknowledged with the subset the hub honours, with every message carrying the subscription id; a legacy client subscribes with `resources/subscribe` in its session and receives notifications on its session's channel (stdout, or the SSE stream of an HTTP GET). `resource-updated!` and `list-changed!` queue the notifications, `close!` ends every stream gracefully, and a subscriber whose bounded queue overflows is ended so its client lists again.
 
 ```clojure
@@ -336,13 +336,13 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (catalog/catalog (tree/read-tree "skills") limits)
 ```
 
-- `briko.lru` is a bounded map that forgets the least recently used key first, safe to share between threads, so a cache keyed by client input stays bounded. `lookup` returns `[value]` or nil, so a cached nil is a hit.
+- `briko.lru` is a bounded map that forgets the least recently used key first, safe to share between threads, so a cache keyed by client input stays bounded. `lookup` returns `[value]` or nil, so a cached nil is a hit. Entries can expire by age (`:ttl-ms`, counted from the store or, with `:ttl-from :access`, from the last use), on a `:clock` the caller passes as a function returning milliseconds, so tests advance time without sleeping; a full cache drops expired entries before live ones, and `:on-evict` hears of every entry the cache drops by itself. `through` loads a missing key once while any number of threads ask for it: they wait for the one loader and share its value or its exception. Its `:keep?` predicate decides whether a value is stored (a failed read reaches the waiting threads and is then forgotten), and its `:ttl-ms` may be a function of the value. `put-new!`, `update!`, `remove!` and `snapshot` complete the map operations; `briko.mcp.session` keeps its sessions in one.
 
 ```clojure
 (require '[briko.lru :as lru])
 
-(def c (lru/cache 64))
-(lru/through c k #(expensive k))
+(def c (lru/cache 64 {:ttl-ms 60000}))
+(lru/through c k #(expensive k) {:keep? :ok?})
 ```
 
 - `briko.utf8` decodes bytes as UTF-8 strictly: `decode` returns nil for malformed input instead of replacing it.
