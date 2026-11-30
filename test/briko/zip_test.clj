@@ -409,7 +409,7 @@
 
 (deftest a-link-is-checked-at-the-path-strip-leaves
   (is (= ::zip/escapes (refusal #(zip/entries (z/archive [(link "r/l" "../x")]) {:strip 1}))))
-  (is (= [["l" "x"]] (mapv (juxt :path :link) (zip/entries (z/archive [(link "r/l" "x")]) {:strip 1})))))
+  (is (= [["l" "x"]] (mapv #(vector (:path %) (:link %)) (zip/entries (z/archive [(link "r/l" "x")]) {:strip 1})))))
 
 (deftest an-escaping-link-anywhere-refuses-the-archive-before-anything-is-written
   (z/in-temp-dir
