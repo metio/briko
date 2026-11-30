@@ -247,9 +247,9 @@
 (deftest the-pipe-directory-is-gone-while-the-program-runs
   (let [used (atom nil)
         start-with-pipes @#'briko.process/start-with-pipes]
-    (with-redefs-fn {#'briko.process/start-with-pipes (fn [argv opts dir]
+    (with-redefs-fn {#'briko.process/start-with-pipes (fn [argv opts dir failed!]
                                                         (reset! used dir)
-                                                        (start-with-pipes argv opts dir))}
+                                                        (start-with-pipes argv opts dir failed!))}
       (fn []
         (let [h (process/start ["sh" "-c" "sleep 0.3; echo later; sleep 300"])]
           (try

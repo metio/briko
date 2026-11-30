@@ -4,7 +4,11 @@
 (ns briko.process-output-test
   (:require [babashka.fs :as fs]
             [briko.process.output :as po]
-            [clojure.test :refer [deftest is testing]])
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
   (:import (java.io IOException)
            (java.nio.charset StandardCharsets)))
 
@@ -103,3 +107,74 @@
       (unwatch))
     ((po/watch! log #"^boot$" early))
     (is (realized? early))))
+
+;; Lines
+
+(defn- holds?
+  "Runs property through quick-check n times and asserts it held."
+  [n property]
+  (let [result (tc/quick-check n property)]
+    (is (:pass? result) (pr-str (select-keys result [:seed :shrunk])))))
+
+(defn- split-lines-of
+  "The lines po/lines hands over for chunks with a limit, and the bytes
+   the wrapped sink received."
+  [limit chunks]
+  (let [seen (atom [])
+        failures (atom [])
+        sink (po/lines (po/capture-sink :head 1000000) #(swap! seen conj %) limit #(swap! failures conj %))]
+    (doseq [c chunks
+            :let [bs (bytes-of c)]]
+      ((:consume sink) bs (alength bs)))
+    ((:eof sink))
+    {:lines @seen :failures @failures :captured (text ((:finish sink)))}))
+
+(deftest lines-are-split-across-chunks
+  (is (= {:lines ["a" "b" "cd" "" "e"] :failures [] :captured "a\nb\ncd\r\n\ne"}
+         (split-lines-of 100 ["a" "\nb\nc" "d\r" "\n\ne"]))))
+
+(deftest a-carriage-return-alone-stays-in-the-line
+  (is (= ["a\rb"] (:lines (split-lines-of 100 ["a\rb\n"])))))
+
+(deftest a-line-at-the-limit-keeps-its-carriage-return-out
+  (is (= ["abcd" "x"] (:lines (split-lines-of 4 ["abcd\r\nx"]))))
+  (is (= ["abcd"] (:lines (split-lines-of 4 ["abcde\r\n"]))) "a longer line is cut"))
+
+(deftest a-cut-never-splits-a-character
+  (is (= ["é"] (:lines (split-lines-of 3 ["éé\n"]))))
+  (is (= [""] (:lines (split-lines-of 1 ["é\n"])))))
+
+(deftest a-throwing-callback-is-reported-once-and-reading-goes-on
+  (let [calls (atom 0)
+        failures (atom [])
+        sink (po/lines (po/capture-sink :head 100) (fn [_] (swap! calls inc) (throw (ex-info "no" {}))) 10 #(swap! failures conj %))]
+    (doseq [c ["a\n" "b\n" "c"]
+            :let [bs (bytes-of c)]]
+      (is (true? ((:consume sink) bs (alength bs))) "the sink keeps reading"))
+    ((:eof sink))
+    (is (= 1 @calls))
+    (is (= ["no"] (map ex-message @failures)))
+    (is (= "a\nb\nc" (text ((:finish sink)))))))
+
+(deftest lines-match-a-split-of-the-whole-text
+  (let [piece (gen/elements ["a" "é" "\n" "\r" "\r\n" "xyz" "東"])]
+    (holds? 200
+            (prop/for-all [pieces (gen/vector piece 0 30)
+                           cuts (gen/vector (gen/choose 0 40) 0 5)
+                           limit (gen/choose 1 12)]
+              (let [whole (str/join pieces)
+                    bs (bytes-of whole)
+                    points (sort (distinct (filter #(<= % (alength bs)) cuts)))
+                    bounds (concat [0] points [(alength bs)])
+                    chunks (map (fn [[a b]] (java.util.Arrays/copyOfRange bs (int a) (int b))) (partition 2 1 bounds))
+                    seen (atom [])
+                    sink (po/lines (po/discard-sink) #(swap! seen conj %) limit (fn [_]))
+                    _ (doseq [^bytes c chunks] ((:consume sink) c (alength c)))
+                    _ ((:eof sink))
+                    expected (->> (str/split whole #"\n" -1)
+                                  (#(if (= "" (last %)) (butlast %) %))
+                                  (map #(cond-> % (str/ends-with? % "\r") (subs 0 (dec (count %)))))
+                                  (map (fn [^String l]
+                                         (loop [l l]
+                                           (if (< limit (alength (bytes-of l))) (recur (subs l 0 (dec (count l)))) l)))))]
+                (= (vec expected) @seen))))))

@@ -49,9 +49,17 @@
    UTF-8 decoding of real ones: :out nil with :out-bytes and :out-error
    when stdout goes to a file, which the fake writes as `run` would;
    :stopped? with :on-start, which is called with {:pid :stop} as `run`
-   calls it; an empty :err with :inherit-err?. The fake neither reads stdin
-   nor looks at :dir, the environment or a stdin file; whether a program
-   could be launched is what the script says.
+   calls it; an empty :err when stderr is inherited or discarded, and :out
+   nil when stdout is. The scripted :out and :err are handed to
+   :on-out-line and :on-err-line line by line, a last line without a
+   newline included, under :max-line-bytes, before `run` returns; for
+   `start`, a program still running keeps its last partial line, as a
+   real one would. A callback that throws makes `run` refuse with
+   :briko.process/on-line-failed and stops a started program. The fake
+   neither reads stdin nor looks at :dir, the environment or a stdin file;
+   whether a program could be launched is what the script says. A test
+   asserts that a program ran with the terminal, or with exactly some
+   environment, from the options `calls` recorded.
 
    A pid of the fake is above 4194304, Linux's highest possible pid, so it
    never names a process on the host.
@@ -195,8 +203,21 @@
    for each stream that is captured under opts."
   [r response opts]
   (cond-> r
-    (and (:out-truncated? response) (not (:out opts))) (assoc :out-truncated? true)
-    (and (:err-truncated? response) (not (:inherit-err? opts))) (assoc :err-truncated? true)))
+    (and (:out-truncated? response) (= :capture (po/out-mode opts))) (assoc :out-truncated? true)
+    (and (:err-truncated? response) (= :capture (po/err-mode opts))) (assoc :err-truncated? true)))
+
+(defn- lined
+  "sink with its lines handed to on-line under opts when there is one,
+   a throw recorded in line-error."
+  [sink on-line {:keys [max-line-bytes]} line-error]
+  (if on-line
+    (po/lines sink on-line max-line-bytes (fn [t] (compare-and-set! line-error nil t)))
+    sink))
+
+(defn- end-of-output!
+  "Ends the line splitting of sink, which hands over a last partial line."
+  [sink]
+  (when-let [eof (:eof sink)] (eof)))
 
 (defn- on-start!
   "Calls on-start with {:pid :stop} as `briko.process/run` does, and
@@ -227,21 +248,35 @@
 (defn- run-response
   "The result `briko.process/run` gives for response under opts, with
    pid for :on-start."
-  [response {:keys [on-start inherit-err? err-keep max-err-bytes] :as opts} pid]
+  [response {:keys [on-start err-keep max-err-bytes on-out-line on-err-line] :as opts} pid]
   (if (false? (:launched? response))
     (po/launch-failure (:err response not-launched-reason) opts)
     (let [out-sink (po/stdout-sink opts)]
       (if-let [reason (:failure out-sink)]
         (po/launch-failure reason opts)
-        (let [err-sink (if inherit-err? (po/discard-sink) (po/capture-sink err-keep max-err-bytes))
+        (let [err-capture? (= :capture (po/err-mode opts))
+              err-sink (if err-capture? (po/capture-sink err-keep max-err-bytes) (po/discard-sink))
+              line-error (atom nil)
+              out-lines (if (po/piped? (po/out-mode opts)) (lined out-sink on-out-line opts line-error) out-sink)
+              err-lines (if err-capture? (lined err-sink on-err-line opts line-error) err-sink)
               done! (when on-start (on-start! on-start pid [out-sink err-sink]))
-              _ (pour! out-sink (:out response))
-              _ (pour! err-sink (:err response))
+              _ (when (po/piped? (po/out-mode opts))
+                  (pour! out-lines (:out response))
+                  (end-of-output! out-lines))
+              _ (when err-capture?
+                  (pour! err-lines (:err response))
+                  (end-of-output! err-lines))
               stopped? (boolean (when done! (done!)))
+              line-failed? (some? @line-error)
               ;; A program stopped from :on-start ends before any deadline.
-              timed-out? (and (boolean (:timed-out? response)) (not stopped?))
-              exit (cond stopped? 137 timed-out? 124 :else (:exit response 0))]
-          (cond-> (flagged (po/result exit timed-out? opts ((:finish out-sink)) ((:finish err-sink))) response opts)
+              timed-out? (and (boolean (:timed-out? response)) (not stopped?) (not line-failed?))
+              exit (cond (or stopped? line-failed?) 137 timed-out? 124 :else (:exit response 0))
+              result (po/result exit timed-out? opts ((:finish out-sink)) ((:finish err-sink)))]
+          (when line-failed?
+            (throw (ex-info "an output line callback threw; the program was stopped"
+                            {:type :briko.process/on-line-failed :exit exit}
+                            @line-error)))
+          (cond-> (flagged result response opts)
             on-start (assoc :stopped? stopped?)))))))
 
 (defn- program
@@ -249,10 +284,11 @@
    watches lines with (watch stream pattern matched), accepts connections
    on ports while it runs, and has exit, nil while it runs. Ending it,
    by close or because it had exited already, calls (finish!) once; close
-   ends a running one with 137."
-  [{:keys [pid output watch ports exit finish!]}]
+   ends a running one with 137, and so does killed? answering true when
+   it is made."
+  [{:keys [pid output watch ports exit finish! killed?]}]
   (let [lock (Object.)
-        exit (volatile! exit)]
+        exit (volatile! (if (and (nil? exit) killed? (killed?)) 137 exit))]
     (when @exit (finish!))
     (reify process/Program
       (-pid [_] pid)
@@ -271,7 +307,7 @@
 (defn- start-response
   "The Program `briko.process/start` gives for response under opts, with
    pid."
-  [response {:keys [inherit-err? max-err-bytes] :as opts} pid]
+  [response {:keys [max-err-bytes on-out-line on-err-line] :as opts} pid]
   (let [failed (fn [reason]
                  (let [output (dissoc (po/launch-failure reason opts) :exit :timed-out? :launched?)]
                    (program {:pid nil :exit 127 :ports #{}
@@ -283,16 +319,27 @@
       (let [out-sink (po/stdout-sink (assoc opts :out-keep :tail))]
         (if-let [reason (:failure out-sink)]
           (failed reason)
-          (let [out-log (po/line-log)
+          (let [err-capture? (= :capture (po/err-mode opts))
+                out-log (po/line-log)
                 err-log (po/line-log)
                 out-sink (po/watched out-sink out-log)
-                err-sink (po/watched (if inherit-err? (po/discard-sink) (po/tail-sink max-err-bytes)) err-log)]
-            (pour! out-sink (:out response))
-            (when-not inherit-err? (pour! err-sink (:err response)))
+                err-sink (po/watched (if err-capture? (po/tail-sink max-err-bytes) (po/discard-sink)) err-log)
+                line-error (atom nil)
+                out-lines (lined out-sink on-out-line opts line-error)
+                err-lines (lined err-sink on-err-line opts line-error)
+                exited? (some? (:exit response))]
+            (when (po/piped? (po/out-mode opts))
+              (pour! out-lines (:out response))
+              (when exited? (end-of-output! out-lines)))
+            (when err-capture?
+              (pour! err-lines (:err response))
+              (when exited? (end-of-output! err-lines)))
             (program {:pid pid
                       :exit (:exit response)
+                      :killed? (fn [] (some? @line-error))
                       :ports (:ports response #{})
-                      :output (fn [] (flagged (po/output-of opts ((:peek out-sink)) ((:peek err-sink))) response opts))
+                      :output (fn [] (cond-> (flagged (po/output-of opts ((:peek out-sink)) ((:peek err-sink))) response opts)
+                                       @line-error (assoc :on-line-failed? true)))
                       :watch (fn [stream pattern matched]
                                (po/watch! (if (= :err stream) err-log out-log) pattern matched))
                       :finish! (fn []

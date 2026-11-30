@@ -76,9 +76,18 @@
    file), `wait-ready` (until a line of output matches a regex or a
    loopback port accepts, within a deadline) and `close` (kills the tree
    and every holder of the output, idempotent, returns the exit). Every
-   started program still running is stopped by one JVM shutdown hook
-   unless the caller opts out with :stop-on-exit? false; a run is stopped
-   by the same hook when the caller opts in with :stop-on-exit? true.
+   run in flight and started program still running is stopped by one
+   JVM shutdown hook, also on SIGTERM or SIGHUP, unless the caller opts
+   out with :stop-on-exit? false.
+
+   A run can also keep the terminal: {:in :inherit :out :inherit :err
+   :inherit} lets an interactive program talk to the operator, with the
+   deadline, the tree kill and the shutdown hook still in force; :out and
+   :err :discard send output to the null device, so a daemon a program
+   leaves behind, such as a clipboard server, cannot hold the run open.
+   :on-out-line and :on-err-line hand each line of a captured stream to a
+   function as it arrives, bounded by :max-line-bytes, and :env gives the
+   program exactly the environment named and nothing more.
 
    Both take the `Runner` that runs the program as the :runner option,
    `local-runner` when it is nil. The argv and options are checked before
@@ -116,47 +125,77 @@
      scheduled run for minutes.
    - :extra-env, variables added to the inherited environment: none.
    - :unset-env, variables removed from it: none.
+   - :env, the program's whole environment, a map from name to value, or
+     nil to inherit this process's with :extra-env and :unset-env
+     applied: nil. A given :env rules out :extra-env and :unset-env, so
+     nothing of this process's environment, a token included, reaches
+     the program unless the map names it.
    - :dir, the working directory: the current one.
    - :in, what the program reads on stdin: nil closes stdin at once, so a
      program waiting for input reads end of file instead of hanging. A
      string or byte array is written and stdin closed after it; {:file
      path} reads the regular file at path; :tty reads /dev/tty, the
-     controlling terminal, and answers 127 where there is none.
+     controlling terminal, and answers 127 where there is none; :inherit
+     reads this process's own stdin.
    - :out, where stdout goes: nil captures it into :out; {:file path}
      writes it into the file at path, created owner-only or truncated, and
-     refused when path is a symbolic link or not a regular file.
+     refused when path is a symbolic link or not a regular file; :inherit
+     writes it to this process's stdout, such as a terminal; :discard
+     sends it to the null device. Inherited and discarded output does not
+     pass through this process, so a daemon the program leaves behind
+     holding it does not hold the run open: the run ends with the program.
+   - :err, where stderr goes: nil captures it into :err; :inherit and
+     :discard as for :out.
+   - :on-out-line and :on-err-line, a function called with each line of
+     stdout or stderr as it arrives, without its line end, on the thread
+     reading the stream, or nil: nil. A last line without a newline is
+     handed over at end of output. Capture limits still apply to :out and
+     :err. A stream needs to pass through this process for its lines: a
+     captured one or stdout to a file. A callback that throws gets no
+     further line, and the program is stopped as by :on-start's :stop;
+     `run` then refuses with ::on-line-failed. A slow callback slows the
+     program down once its pipe is full.
+   - :max-line-bytes, the longest line a callback receives, in bytes: 64
+     KiB. A longer line is cut at a whole UTF-8 character and the rest of
+     it dropped.
    - :max-out-bytes, the stdout captured: 1 MiB.
    - :max-err-bytes, the stderr captured: 64 KiB.
    - :out-keep and :err-keep, which part of a stream past its limit is
      kept: :head, its first bytes, or :tail, its last ones: :head.
    - :inherit-err?, whether stderr goes to this process's stderr instead
-     of being captured: false.
+     of being captured, the same as :err :inherit: false.
    - :on-start, a function called with the handle {:pid :stop} once the
      program has started, or nil: nil. With one, the result also carries
      :stopped?, whether :stop took effect before the run finished.
    - :stop-on-exit?, whether the program is stopped as by :stop when the
      JVM shuts down, also on SIGTERM or SIGHUP, while the run lasts:
-     false.
+     true. One shutdown hook serves every run and started program; with
+     false the program may outlive this JVM.
    - :runner, the `Runner` that runs the program, or nil for
      `local-runner`, which runs it on this host: nil."
   {:timeout-ms 60000
    :extra-env {}
    :unset-env []
+   :env nil
    :dir nil
    :in nil
    :out nil
+   :err nil
    :max-out-bytes 1048576
    :max-err-bytes 65536
    :out-keep :head
    :err-keep :head
    :inherit-err? false
+   :on-out-line nil
+   :on-err-line nil
+   :max-line-bytes 65536
    :on-start nil
-   :stop-on-exit? false
+   :stop-on-exit? true
    :runner nil})
 
 (def refusal-types
   "Every :type a refusal carries."
-  #{::invalid-argv ::invalid-options ::on-start-failed ::invalid-handle ::exited-before-ready ::ready-timeout})
+  #{::invalid-argv ::invalid-options ::on-start-failed ::on-line-failed ::invalid-handle ::exited-before-ready ::ready-timeout})
 
 (defn- refuse!
   "Throws an ex-info with message whose data is data with :type type."
@@ -245,9 +284,15 @@
                "a collection of variable names"]
    :dir [(fn [d] (or (nil? d) (string? d) (instance? File d) (instance? Path d)))
          "nil, a string, a File or a Path"]
-   :in [(fn [x] (or (nil? x) (string? x) (bytes? x) (= :tty x) (file-spec? x)))
-        "nil, a string, a byte array, :tty or {:file path}"]
-   :out [(fn [x] (or (nil? x) (file-spec? x))) "nil or {:file path}"]
+   :env [(fn [m] (or (nil? m) (and (map? m) (every? (fn [[k v]] (and (env-name? k) (string? v) (no-nul? v))) m))))
+         "nil or a map from variable name to string value"]
+   :in [(fn [x] (or (nil? x) (string? x) (bytes? x) (#{:tty :inherit} x) (file-spec? x)))
+        "nil, a string, a byte array, :tty, :inherit or {:file path}"]
+   :out [(fn [x] (or (nil? x) (#{:inherit :discard} x) (file-spec? x))) "nil, :inherit, :discard or {:file path}"]
+   :err [(fn [x] (or (nil? x) (#{:inherit :discard} x))) "nil, :inherit or :discard"]
+   :on-out-line [(fn [f] (or (nil? f) (ifn? f))) "nil or a function of one argument"]
+   :on-err-line [(fn [f] (or (nil? f) (ifn? f))) "nil or a function of one argument"]
+   :max-line-bytes [(fn [x] (and (int? x) (<= 1 (long x) 67108864))) "an int from 1 to 67108864"]
    :max-out-bytes [(partial int-at-most? (dec Integer/MAX_VALUE)) "an int from 0 below Integer/MAX_VALUE"]
    :max-err-bytes [(partial int-at-most? (dec Integer/MAX_VALUE)) "an int from 0 below Integer/MAX_VALUE"]
    :out-keep [#{:head :tail} ":head or :tail"]
@@ -260,8 +305,10 @@
 (def ^:private contradictions
   "[option given, options it rules out, why], each refused when given
    together, because the second would be silently ignored."
-  [[:out #{:max-out-bytes :out-keep} "stdout written to a file is not captured"]
-   [:inherit-err? #{:max-err-bytes :err-keep} "inherited stderr is not captured"]])
+  [[:out #{:max-out-bytes :out-keep} "stdout that goes elsewhere is not captured"]
+   [:inherit-err? #{:max-err-bytes :err-keep :err :on-err-line} "inherited stderr is not captured"]
+   [:err #{:max-err-bytes :err-keep :on-err-line} "stderr that goes elsewhere is not captured"]
+   [:env #{:extra-env :unset-env} "the environment is given whole"]])
 
 (defn- checked-options
   "opts merged over defaults, refused when an option is unknown to
@@ -279,6 +326,11 @@
         (refuse! ::invalid-options (str k " must be " wanted) {:option k})))
     (when-let [both (seq (filter (set (:unset-env opts)) (keys (:extra-env opts))))]
       (refuse! ::invalid-options (str "variables both set and unset: " (pr-str (vec both))) {:option :unset-env}))
+    (when (and (contains? given :on-out-line) (#{:inherit :discard} (:out opts)))
+      (refuse! ::invalid-options (str ":out " (:out opts) " rules out [:on-out-line]: stdout does not pass through this process")
+               {:option :on-out-line}))
+    (when (and (contains? given :max-line-bytes) (not (or (:on-out-line opts) (:on-err-line opts))))
+      (refuse! ::invalid-options ":max-line-bytes needs :on-out-line or :on-err-line" {:option :max-line-bytes}))
     (doseq [[k ruled-out why] contradictions
             :when (get opts k)
             :let [clash (sort (filter (partial contains? given) ruled-out))]
@@ -307,10 +359,10 @@
              {})))
 
 (defn- environment
-  "This process's environment with :extra-env added and :unset-env
-   removed."
-  [{:keys [extra-env unset-env]}]
-  (apply dissoc (merge (into {} (System/getenv)) extra-env) unset-env))
+  "The program's environment: :env when given, else this process's
+   environment with :extra-env added and :unset-env removed."
+  [{:keys [env extra-env unset-env]}]
+  (or env (apply dissoc (merge (into {} (System/getenv)) extra-env) unset-env)))
 
 ;; Deadlines
 
@@ -636,19 +688,50 @@
               (.join (if (.isAlive out-thread) out-thread err-thread) step))
             (recur (min 500 (* 2 interval))))))))
 
+(def ^:private null-device
+  "Where discarded output goes."
+  "/dev/null")
+
+(defn- pipe-paths
+  "The named pipes a program's output travels through under opts, below
+   pipe-dir: {:out path} for a piped stdout and {:err path} for a piped
+   stderr; empty when neither passes through this process."
+  [opts ^String pipe-dir]
+  (cond-> {}
+    (po/piped? (po/out-mode opts)) (assoc :out (str pipe-dir File/separator "out"))
+    (po/piped? (po/err-mode opts)) (assoc :err (str pipe-dir File/separator "err"))))
+
+(defn- create-pipes!
+  "Creates the named pipes of paths, a map from stream to path, within
+   deadline. Returns nil, or the reason it could not."
+  [paths deadline]
+  (when (seq paths)
+    (make-fifos! (vec (vals paths)) deadline)))
+
+(defn- redirect
+  "What babashka.process connects a stream in mode to: its pipe at path,
+   this process's own stream, or the null device."
+  [mode path]
+  (case mode
+    :inherit :inherit
+    :discard (File. ^String null-device)
+    (File. ^String path)))
+
 (defn- launch
-  "Starts the program with stdout, and stderr unless it is inherited,
-   redirected to the named pipes at paths, and opens their read ends.
-   Returns {:proc :readers}, or {:failure reason} when it did not start."
-  [argv {:keys [dir in inherit-err?] :as opts} paths]
-  (let [keepers (mapv open-keeper paths)
+  "Starts the program with each piped stream redirected to its named pipe
+   in paths, the others inherited or discarded, and opens the read ends
+   of the pipes. Returns {:proc :readers}, :readers a map from stream to
+   InputStream, or {:failure reason} when it did not start."
+  [argv {:keys [dir in] :as opts} paths]
+  (let [keepers (mapv open-keeper (vals paths))
         started (try
                   (process/process (cond-> {:cmd (vec argv)
                                             :env (environment opts)
                                             :shutdown nil
-                                            :out (File. ^String (first paths))
-                                            :err (if inherit-err? :inherit (File. ^String (second paths)))}
+                                            :out (redirect (po/out-mode opts) (:out paths))
+                                            :err (redirect (po/err-mode opts) (:err paths))}
                                      dir (assoc :dir (str dir))
+                                     (= :inherit in) (assoc :in :inherit)
                                      (input-file in) (assoc :in (input-file in))))
                   (catch Exception e e))]
     (if (instance? Exception started)
@@ -656,12 +739,28 @@
           {:failure (str "could not run the program: " (po/reason started))})
       (let [^Process proc (:proc started)]
         (try
-          {:proc proc :readers (mapv open-reader paths)}
+          {:proc proc :readers (update-vals paths open-reader)}
           (catch Exception e
             (.destroyForcibly proc)
             (throw e))
           (finally
             (run! close-quietly keepers)))))))
+
+(defn- line-sink
+  "sink, with its lines handed to on-line under opts when there is one;
+   a callback that throws is handed to failed!."
+  [sink on-line {:keys [max-line-bytes]} failed!]
+  (if on-line
+    (po/lines sink on-line max-line-bytes failed!)
+    sink))
+
+(defn- reader-thread
+  "A thread draining the reader of stream into sink, or one that has
+   finished already when the stream does not pass through this process."
+  ^Thread [readers stream sink]
+  (if-let [r (get readers stream)]
+    (drain! r sink)
+    (daemon! (fn []))))
 
 ;; Stopping on JVM exit
 
@@ -698,13 +797,12 @@
            t)))
 
 (defn- run-with-pipes
-  "Runs argv with opts, its output on named pipes created below pipe-dir,
-   until it finished, deadline passed or it was stopped, and returns its
-   result."
-  [argv {:keys [in max-err-bytes err-keep inherit-err? on-start stop-on-exit?] :as opts} deadline ^String pipe-dir]
-  (let [paths (cond-> [(str pipe-dir File/separator "out")]
-                (not inherit-err?) (conj (str pipe-dir File/separator "err")))
-        failure (make-fifos! paths (or deadline (deadline-of setup-ms)))
+  "Runs argv with opts, its piped output on named pipes created below
+   pipe-dir, until it finished, deadline passed or it was stopped, and
+   returns its result."
+  [argv {:keys [in max-err-bytes err-keep on-out-line on-err-line on-start stop-on-exit?] :as opts} deadline ^String pipe-dir]
+  (let [paths (pipe-paths opts pipe-dir)
+        failure (create-pipes! paths (or deadline (deadline-of setup-ms)))
         out-sink (when-not failure (po/stdout-sink opts))
         {:keys [^Process proc readers] :as launched} (when-not (or failure (:failure out-sink))
                                                        (launch argv opts paths))]
@@ -713,20 +811,24 @@
                         (:failure launched))]
       (do (when-let [finish (:finish out-sink)] (finish))
           (po/launch-failure reason opts))
-      (let [err-sink (if inherit-err?
-                       (po/discard-sink)
-                       (po/capture-sink err-keep max-err-bytes))
+      (let [err-sink (if (= :capture (po/err-mode opts))
+                       (po/capture-sink err-keep max-err-bytes)
+                       (po/discard-sink))
             seen (atom #{})
             {:keys [state halt! done!]} (controller proc seen pipe-dir)
+            line-error (atom nil)
+            failed! (fn [t]
+                      (when (compare-and-set! line-error nil t)
+                        (halt! :on-line-failed)))
+            out-lines (line-sink out-sink on-out-line opts failed!)
+            err-lines (line-sink err-sink on-err-line opts failed!)
             id (Object.)
             _ (when stop-on-exit?
                 @shutdown-hook
                 (swap! registry assoc id {:kill! (fn [] (halt! :stopped))}))
             _ (feed! (.getOutputStream proc) in)
-            out-thread (drain! (first readers) out-sink)
-            err-thread (if inherit-err?
-                         (daemon! (fn []))
-                         (drain! (second readers) err-sink))
+            out-thread (reader-thread readers :out out-lines)
+            err-thread (reader-thread readers :err err-lines)
             collect! (fn []
                        ;; The pipes close once the killed processes are
                        ;; gone; a short grace collects what they wrote
@@ -759,7 +861,7 @@
                                 {:type ::on-start-failed}
                                 e)))))
           (let [outcome (try
-                          (await! proc out-thread err-thread deadline seen #(= :stopped (state)))
+                          (await! proc out-thread err-thread deadline seen #(#{:stopped :on-line-failed} (state)))
                           (catch InterruptedException e
                             (interrupted! e)))
                 timed-out? (and (= :deadline outcome) (halt! :timed-out))]
@@ -770,8 +872,13 @@
                          timed-out? 124
                          ;; A killed program not reaped within the grace.
                          (.isAlive proc) 137
-                         :else (.exitValue proc))]
-              (cond-> (po/result exit (boolean timed-out?) opts ((:finish out-sink)) ((:finish err-sink)))
+                         :else (.exitValue proc))
+                  result (po/result exit (boolean timed-out?) opts ((:finish out-sink)) ((:finish err-sink)))]
+              (when-let [t @line-error]
+                (throw (ex-info "an output line callback threw; the program was stopped"
+                                {:type ::on-line-failed :exit exit}
+                                t)))
+              (cond-> result
                 on-start (assoc :stopped? (= :stopped final)))))
           (finally
             (done!)
@@ -820,10 +927,14 @@
 (def start-defaults
   "The options `start` uses where the caller gives none.
 
-   - :extra-env, :unset-env, :dir, :in and :inherit-err? as for `run`.
+   - :extra-env, :unset-env, :env, :dir, :in, :err, :inherit-err?,
+     :on-out-line, :on-err-line and :max-line-bytes as for `run`. A line
+     callback that throws stops the program, and `output` then carries
+     :on-line-failed? true.
    - :out, where stdout goes: nil keeps its last bytes; {:file path}
      writes it into the file at path, created owner-only or truncated,
-     and refused when path is a symbolic link or not a regular file.
+     and refused when path is a symbolic link or not a regular file;
+     :inherit and :discard as for `run`.
    - :max-out-bytes, the end of stdout kept: 64 KiB.
    - :max-err-bytes, the end of stderr kept: 64 KiB.
    - :stop-on-exit?, whether the program is stopped when the JVM shuts
@@ -833,18 +944,25 @@
      `local-runner`: nil."
   {:extra-env {}
    :unset-env []
+   :env nil
    :dir nil
    :in nil
    :out nil
+   :err nil
    :max-out-bytes 65536
    :max-err-bytes 65536
    :inherit-err? false
+   :on-out-line nil
+   :on-err-line nil
+   :max-line-bytes 65536
    :stop-on-exit? true
    :runner nil})
 
 (def ^:private start-contradictions
-  [[:out #{:max-out-bytes} "stdout written to a file is not kept"]
-   [:inherit-err? #{:max-err-bytes} "inherited stderr is not kept"]])
+  [[:out #{:max-out-bytes} "stdout that goes elsewhere is not kept"]
+   [:inherit-err? #{:max-err-bytes :err :on-err-line} "inherited stderr is not kept"]
+   [:err #{:max-err-bytes :on-err-line} "stderr that goes elsewhere is not kept"]
+   [:env #{:extra-env :unset-env} "the environment is given whole"]])
 
 (def wait-ready-defaults
   "The options `wait-ready` uses where the caller gives none.
@@ -883,12 +1001,12 @@
 ;; Starting
 
 (defn- start-with-pipes
-  "Launches argv with its output on named pipes below pipe-dir. Returns
-   the parts of a started program, or {:failure reason}."
-  [argv {:keys [in inherit-err? max-err-bytes] :as opts} ^String pipe-dir]
-  (let [paths (cond-> [(str pipe-dir File/separator "out")]
-                (not inherit-err?) (conj (str pipe-dir File/separator "err")))
-        failure (make-fifos! paths (deadline-of setup-ms))
+  "Launches argv with its piped output on named pipes below pipe-dir.
+   Returns the parts of a started program, or {:failure reason}.
+   line-failed! is called with what an output line callback threw."
+  [argv {:keys [in max-err-bytes on-out-line on-err-line] :as opts} ^String pipe-dir line-failed!]
+  (let [paths (pipe-paths opts pipe-dir)
+        failure (create-pipes! paths (deadline-of setup-ms))
         out-sink (when-not failure (po/stdout-sink (assoc opts :out-keep :tail)))
         launched (when-not (or failure (:failure out-sink))
                    (launch argv opts paths))]
@@ -899,9 +1017,9 @@
           {:failure reason})
       (let [^Process proc (:proc launched)
             readers (:readers launched)
-            err-sink (if inherit-err?
-                       (po/discard-sink)
-                       (po/tail-sink max-err-bytes))
+            err-sink (if (= :capture (po/err-mode opts))
+                       (po/tail-sink max-err-bytes)
+                       (po/discard-sink))
             out-log (po/line-log)
             err-log (po/line-log)
             out-sink (po/watched out-sink out-log)
@@ -912,10 +1030,8 @@
          :err-sink err-sink
          :out-log out-log
          :err-log err-log
-         :out-thread (drain! (first readers) out-sink)
-         :err-thread (if inherit-err?
-                       (daemon! (fn []))
-                       (drain! (second readers) err-sink))}))))
+         :out-thread (reader-thread readers :out (line-sink out-sink on-out-line opts line-failed!))
+         :err-thread (reader-thread readers :err (line-sink err-sink on-err-line opts line-failed!))}))))
 
 (defn- failed-program
   "The Program of a program that did not start: never alive, closed with
@@ -935,9 +1051,11 @@
   "The Program of a program started on this host. One lock orders its
    states: :running becomes :finished when the program exited and its
    output closed, or :killed when close or the shutdown hook killed it;
-   both end in :closed once close collected what was left."
+   both end in :closed once close collected what was left. Its kill is
+   delivered to kill-box, for an output line callback that throws; such
+   a throw, held in line-error, shows in `output` as :on-line-failed?."
   [{:keys [^Process proc out-sink err-sink out-log err-log ^Thread out-thread ^Thread err-thread]}
-   {:keys [stop-on-exit?] :as opts} pipe-dir]
+   {:keys [stop-on-exit?] :as opts} pipe-dir line-error kill-box]
   (let [lock (Object.)
         state (volatile! :running)
         exit (volatile! nil)
@@ -990,7 +1108,8 @@
                   (-pid [_] (.pid proc))
                   (-alive? [_] (.isAlive proc))
                   (-exit [_] (when-not (.isAlive proc) (.exitValue proc)))
-                  (-output [_] (po/output-of opts ((:peek out-sink)) ((:peek err-sink))))
+                  (-output [_] (cond-> (po/output-of opts ((:peek out-sink)) ((:peek err-sink)))
+                                 @line-error (assoc :on-line-failed? true)))
                   (-watch [_ stream pattern matched]
                     (po/watch! (if (= :err stream) err-log out-log) pattern matched))
                   (-accepts? [_ host port timeout-ms] (net/accepts? port {:host host :timeout-ms (max 1 (min 60000 (long timeout-ms)))}))
@@ -1000,6 +1119,7 @@
     (when stop-on-exit?
       @shutdown-hook
       (swap! registry assoc id {:program program :kill! kill!}))
+    (deliver kill-box kill!)
     (daemon! monitor)
     program))
 
@@ -1012,8 +1132,13 @@
                    (catch IOException e e))]
     (if (instance? IOException pipe-dir)
       (failed-program (str "could not create the output pipes: " (po/reason pipe-dir)) opts)
-      (let [parts (try
-                    (start-with-pipes argv opts pipe-dir)
+      (let [line-error (atom nil)
+            kill-box (promise)
+            line-failed! (fn [t]
+                           (when (compare-and-set! line-error nil t)
+                             (when (realized? kill-box) (@kill-box))))
+            parts (try
+                    (start-with-pipes argv opts pipe-dir line-failed!)
                     (finally
                       ;; Both ends of every pipe are open now, so the
                       ;; names can go: nothing is left on disk whatever
@@ -1023,7 +1148,10 @@
                       (try (fs/delete-tree pipe-dir) (catch IOException _ nil))))]
         (if-let [reason (:failure parts)]
           (failed-program reason opts)
-          (started-program parts opts pipe-dir))))))
+          (let [program (started-program parts opts pipe-dir line-error kill-box)]
+            ;; A callback that threw before the kill was delivered.
+            (when @line-error (@kill-box))
+            program))))))
 
 (def local-runner
   "The `Runner` that runs programs on this host, as the namespace
@@ -1107,8 +1235,10 @@
       (refuse! ::invalid-options ":pattern rules out [:host]: no port is tried" {:option :host}))
     (when (and (:port opts) (contains? given :stream))
       (refuse! ::invalid-options ":port rules out [:stream]: no output is watched" {:option :stream}))
-    (when (and (:pattern opts) (= :err (:stream opts)) (:launched? h) (:inherit-err? (::opts h)))
-      (refuse! ::invalid-options "stderr is inherited and cannot be watched" {:option :stream}))
+    (when (and (:pattern opts) (= :err (:stream opts)) (:launched? h) (not= :capture (po/err-mode (::opts h))))
+      (refuse! ::invalid-options "stderr does not pass through this process and cannot be watched" {:option :stream}))
+    (when (and (:pattern opts) (= :out (:stream opts)) (:launched? h) (#{:inherit :discard} (po/out-mode (::opts h))))
+      (refuse! ::invalid-options "stdout does not pass through this process and cannot be watched" {:option :stream}))
     opts))
 
 (defn wait-ready

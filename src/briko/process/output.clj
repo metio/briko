@@ -174,18 +174,39 @@
   ^String [^Exception e]
   (or (ex-message e) (.getName (class e))))
 
+(defn out-mode
+  "Where stdout goes under the run or start options opts: :capture,
+   :file, :inherit or :discard."
+  [{:keys [out]}]
+  (cond (nil? out) :capture
+        (map? out) :file
+        :else out))
+
+(defn err-mode
+  "Where stderr goes under the run or start options opts: :capture,
+   :inherit or :discard."
+  [{:keys [err inherit-err?]}]
+  (or err (if inherit-err? :inherit :capture)))
+
+(defn piped?
+  "Whether a stream in mode travels through a pipe this process reads."
+  [mode]
+  (contains? #{:capture :file} mode))
+
 (defn stdout-sink
   "The sink for stdout under the run or start options opts: a file sink
-   writing to the file of :out {:file path}, or a capture sink keeping
-   :max-out-bytes as :out-keep says. Returns {:failure reason} when the
-   file cannot be opened."
-  [{:keys [out out-keep max-out-bytes]}]
-  (if out
-    (try
-      (file-sink (open-output-file (:file out)))
-      (catch IOException e
-        {:failure (str "could not open the stdout file: " (reason e))}))
-    (capture-sink out-keep max-out-bytes)))
+   writing to the file of :out {:file path}, a capture sink keeping
+   :max-out-bytes as :out-keep says, or a discarding one when stdout is
+   inherited or discarded. Returns {:failure reason} when the file cannot
+   be opened."
+  [{:keys [out out-keep max-out-bytes] :as opts}]
+  (case (out-mode opts)
+    :file (try
+            (file-sink (open-output-file (:file out)))
+            (catch IOException e
+              {:failure (str "could not open the stdout file: " (reason e))}))
+    :capture (capture-sink out-keep max-out-bytes)
+    (discard-sink)))
 
 (defn- text
   "bs decoded as UTF-8, malformed bytes replaced."
@@ -195,7 +216,8 @@
 (defn launch-failure
   "The result of a run that never started, for the run options opts: exit
    127, the reason in :err and :launched? false. With stdout to a file,
-   :out is nil and :out-bytes 0 and :out-error nil are added."
+   :out is nil and :out-bytes 0 and :out-error nil are added; with stdout
+   inherited or discarded, :out is nil."
   [^String reason opts]
   (cond-> {:exit 127
            :out ""
@@ -204,23 +226,98 @@
            :launched? false
            :out-truncated? false
            :err-truncated? false}
-    (:out opts) (assoc :out nil :out-bytes 0 :out-error nil)))
+    (= :file (out-mode opts)) (assoc :out nil :out-bytes 0 :out-error nil)
+    (#{:inherit :discard} (out-mode opts)) (assoc :out nil)))
 
 (defn result
   "The result of a run that started, for the run options opts, from its
    exit, whether it timed out and the finished parts of its stdout sink
    (out) and stderr sink (err): {:exit :out :err :timed-out? :launched?
    :out-truncated? :err-truncated?}, with :out nil and :out-bytes and
-   :out-error added when stdout went to a file."
+   :out-error added when stdout went to a file, and :out nil when it was
+   inherited or discarded."
   [exit timed-out? opts out err]
   (merge {:exit exit
           :err (text (:bytes err))
           :timed-out? timed-out?
           :launched? true
           :err-truncated? (:dropped? err)}
-         (if (:out opts)
-           {:out nil :out-truncated? false :out-bytes (:written out) :out-error (:error out)}
-           {:out (text (:bytes out)) :out-truncated? (:dropped? out)})))
+         (case (out-mode opts)
+           :file {:out nil :out-truncated? false :out-bytes (:written out) :out-error (:error out)}
+           :capture {:out (text (:bytes out)) :out-truncated? (:dropped? out)}
+           {:out nil :out-truncated? false})))
+
+;; Lines, for callbacks
+
+(defn- whole-prefix
+  "The length of the longest prefix of the first n bytes of bs that ends
+   on a whole UTF-8 character, so a line cut at its byte limit does not
+   end in half a character."
+  ^long [^bytes bs n]
+  (let [n (long n)
+        lead (loop [i (dec n) seen 0]
+               (cond
+                 (or (neg? i) (= 3 seen)) -1
+                 (continuation-byte? (aget bs i)) (recur (dec i) (inc seen))
+                 :else i))]
+    (if (neg? lead)
+      n
+      (let [b (bit-and (long (aget bs lead)) 0xFF)
+            width (cond (< b 0x80) 1 (= 0xC0 (bit-and b 0xE0)) 2 (= 0xE0 (bit-and b 0xF0)) 3 (= 0xF0 (bit-and b 0xF8)) 4 :else 1)]
+        (if (< (- n lead) width) lead n)))))
+
+(defn lines
+  "sink, with every chunk also split into lines on \\n, each handed to
+   on-line as a string without its line end (a \\r before the \\n is
+   dropped too) on the thread reading the stream, after the sink took the
+   chunk. A last line without a newline is handed over at end of
+   file. A line longer than max-line-bytes is cut to its first
+   max-line-bytes bytes, at a whole UTF-8 character, and the rest of it
+   is dropped, so a program cannot make this process hold a line without
+   bound. A callback that throws gets no further line; failed! is called
+   once with what it threw, and the sink still reads to the end."
+  [sink on-line max-line-bytes failed!]
+  (let [partial (ByteArrayOutputStream.)
+        limit (long max-line-bytes)
+        dead (volatile! false)
+        emit! (fn []
+                (let [bs (.toByteArray partial)
+                      n (alength bs)
+                      cr? (and (pos? n) (= 13 (aget bs (dec n))))
+                      len (cond
+                            (and cr? (<= n (inc limit))) (dec n)
+                            (< limit n) (whole-prefix bs limit)
+                            :else n)
+                      line (String. bs 0 (int len) StandardCharsets/UTF_8)]
+                  (.reset partial)
+                  (when-not @dead
+                    (try
+                      (on-line line)
+                      #_{:splint/disable [lint/catch-throwable]}
+                      (catch Throwable t
+                        (vreset! dead true)
+                        (failed! t))))))
+        feed! (fn [^bytes buf n]
+                (let [n (long n)
+                      s (String. buf 0 (int n) StandardCharsets/ISO_8859_1)
+                      append! (fn [from to]
+                                ;; one byte of room past the limit keeps the
+                                ;; \r of a line end at the limit
+                                (let [k (min (- (long to) (long from)) (max 0 (- (inc limit) (.size partial))))]
+                                  (when (pos? k) (.write partial buf (int from) (int k)))))]
+                  (loop [from 0]
+                    (let [i (.indexOf s "\n" (int from))]
+                      (if (neg? i)
+                        (append! from n)
+                        (do (append! from i)
+                            (emit!)
+                            (recur (inc i))))))))]
+    (assoc sink
+           :consume (fn [buf n] (let [more? ((:consume sink) buf n)] (feed! buf n) more?))
+           :eof (let [eof (:eof sink)]
+                  (fn []
+                    (when (pos? (.size partial)) (emit!))
+                    (when eof (eof)))))))
 
 ;; Lines, for ready patterns
 

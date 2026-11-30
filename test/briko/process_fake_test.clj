@@ -44,6 +44,11 @@
                  ["stdout to a file" ["sh" "-c" "printf hi"] {:out {:file (str (fs/path dir "out"))}}]
                  ["with :on-start" ["sh" "-c" "printf hi"] {:on-start (fn [_])}]
                  ["inherited stderr" ["sh" "-c" "printf hi"] {:inherit-err? true}]
+                 ["discarded stdout" ["sh" "-c" "printf hi"] {:out :discard}]
+                 ["discarded stderr" ["sh" "-c" "printf hi"] {:err :discard}]
+                 ["inherited stderr by :err" ["sh" "-c" "printf hi"] {:err :inherit}]
+                 ["with line callbacks" ["sh" "-c" "printf hi"] {:on-out-line identity :on-err-line identity}]
+                 ["a whole environment" ["sh" "-c" "printf hi"] {:env {"PATH" "/usr/bin:/bin"}}]
                  ["tail kept" ["sh" "-c" "printf hi"] {:out-keep :tail :err-keep :tail}]
                  ["not launched" ["/nonexistent/briko-no-such-program"] {}]
                  ["not launched, stdout to a file" ["/nonexistent/briko-no-such-program"]
@@ -316,3 +321,83 @@
     (is (= ::fake/invalid-response (refusal #(process/run ["nil-fn"] {:runner script}))))
     (is (= ::fake/invalid-script (refusal #(fake/calls process/local-runner))))
     (is (every? fake/refusal? (map #(ex-info "" {:type %}) fake/refusal-types)))))
+
+;; Streams that do not pass through, line callbacks
+
+(deftest the-fake-hands-scripted-output-to-the-line-callbacks
+  (let [script (fake/runner [[(constantly true) {:out "a\r\nb\nlast" :err "e1\n"}]])
+        out (atom [])
+        err (atom [])
+        r (process/run ["x"] {:runner script :on-out-line #(swap! out conj %) :on-err-line #(swap! err conj %)})]
+    (is (= ["a" "b" "last"] @out) "a last line without a newline included")
+    (is (= ["e1"] @err))
+    (is (= "a\r\nb\nlast" (:out r)) "the captured stream is unchanged")))
+
+(deftest the-fake-cuts-long-lines-as-the-real-runner-does
+  (let [script (fake/runner [[(constantly true) {:out (str (str/join (repeat 50 "é")) "\nnext\n")}]])
+        seen (atom [])]
+    (process/run ["x"] {:runner script :on-out-line #(swap! seen conj %) :max-line-bytes 7})
+    (is (= ["ééé" "next"] @seen))))
+
+(deftest a-throwing-callback-makes-the-fake-run-refuse
+  (let [script (fake/runner [[(constantly true) {:out "a\nb\n" :exit 0}]])
+        seen (atom [])
+        e (try (process/run ["x"] {:runner script :on-out-line (fn [l] (swap! seen conj l) (throw (ex-info "no" {})))})
+               nil
+               (catch clojure.lang.ExceptionInfo e e))]
+    (is (= ::process/on-line-failed (:type (ex-data e))))
+    (is (= 137 (:exit (ex-data e))))
+    (is (= ["a"] @seen) "no line after the throw")))
+
+(deftest discarded-and-inherited-streams-carry-no-scripted-output
+  (let [script (fake/runner [[(constantly true) {:out "o\n" :err "e\n" :out-truncated? true :err-truncated? true}]])]
+    (is (= {:out nil :err "e\n" :out-truncated? false :err-truncated? true}
+           (select-keys (process/run ["x"] {:runner script :out :discard}) [:out :err :out-truncated? :err-truncated?])))
+    (is (= {:out "o\n" :err "" :out-truncated? true :err-truncated? false}
+           (select-keys (process/run ["x"] {:runner script :err :inherit}) [:out :err :out-truncated? :err-truncated?])))))
+
+(deftest the-fake-records-the-whole-environment-and-the-terminal
+  (let [script (fake/runner [[(constantly true) {}]])]
+    (process/run ["x"] {:runner script :env {"A" "1"} :in :inherit :out :inherit :err :inherit})
+    (is (= {:env {"A" "1"} :in :inherit :out :inherit :err :inherit}
+           (select-keys (:opts (first (fake/calls script))) [:env :in :out :err])))))
+
+(deftest a-fake-started-program-hands-over-its-lines
+  (let [script (fake/runner [[(constantly true) {:out "ready\npartial" :err "warn\n"}]])
+        out (atom [])
+        err (atom [])
+        h (process/start ["x"] {:runner script :on-out-line #(swap! out conj %) :on-err-line #(swap! err conj %)})]
+    (is (= ["ready"] @out) "a running program keeps its partial line")
+    (is (= ["warn"] @err))
+    (is (process/alive? h))
+    (process/close h))
+  (testing "an exited program's last line is handed over"
+    (let [script (fake/runner [[(constantly true) {:out "done" :exit 0}]])
+          out (atom [])]
+      (process/start ["x"] {:runner script :on-out-line #(swap! out conj %)})
+      (is (= ["done"] @out)))))
+
+(deftest a-fake-started-program-whose-callback-throws-is-killed
+  (let [script (fake/runner [[(constantly true) {:out "boom\n"}]])
+        h (process/start ["x"] {:runner script :on-out-line (fn [_] (throw (ex-info "no" {})))})]
+    (is (not (process/alive? h)))
+    (is (true? (:on-line-failed? (process/output h))))
+    (is (= 137 (process/close h)))))
+
+(deftest the-fake-refuses-the-options-the-real-runner-refuses
+  (let [script (fake/runner [[(constantly true) {}]])]
+    (doseq [opts [{:env {"A" "1"} :extra-env {"B" "2"}}
+                  {:out :discard :on-out-line identity}
+                  {:err :inherit :on-err-line identity}
+                  {:max-line-bytes 10}]]
+      (is (= ::process/invalid-options (refusal #(process/run ["x"] (assoc opts :runner script)))) (pr-str opts)))))
+
+(deftest every-scripted-line-reaches-the-callback-in-order
+  (let [line (gen/fmap #(str/replace % #"[\r\n]" "") gen/string-alphanumeric)]
+    (holds? 100
+            (prop/for-all [ls (gen/vector line 0 20)
+                           tail line]
+              (let [script (fake/runner [[(constantly true) {:out (str (str/join (map #(str % "\n") ls)) tail)}]])
+                    seen (atom [])]
+                (process/run ["x"] {:runner script :on-out-line #(swap! seen conj %)})
+                (= (cond-> ls (seq tail) (conj tail)) @seen))))))
