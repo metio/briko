@@ -383,6 +383,16 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;; => {:verdict :malformed :code :unknown-format :reason "unknown manifest format \"v2\""}
 ```
 
+- `briko.version` orders version strings as tools, registries and forges write them: digit runs by value, words case-insensitively, and a pre-release word (`alpha`, `beta`, `rc`, `dev`, ...) before the release it precedes, so `1.9 < 1.10`, `2025.12 < 2026.9` and `1.0.0-rc1 < 1.0.0 < 1.0.0.1`. `compare` is a total order, so sorting and sorted collections behave; `comparator` takes other pre-release words and bounds. Digit runs are compared by their digits, so no component overflows, and a version longer than 256 characters is refused. `older?` and `at-least?` read a comparison, `numeric` reads the first dotted number of a tool's version line as longs (nil when there is none or it does not fit), and `next-version` steps the last number for an exclusive upper bound.
+
+```clojure
+(require '[briko.version :as version])
+
+(sort version/compare ["1.10" "1.0" "1.0-rc1" "1.9"])  ;; => ("1.0-rc1" "1.0" "1.9" "1.10")
+(version/numeric "Client Version: v1.29.3")           ;; => [1 29 3]
+(version/next-version "1.09")                          ;; => "1.10"
+```
+
 - `briko.paths` names where a program keeps its files: the XDG base directories, ignoring a variable that is empty, blank or relative as the specification asks; the home directory (`$HOME` when absolute, else the `user.home` property, else a refusal); `expand-home` for `~` and `~/…`; `abbreviate-home`, its inverse for display, which writes the home directory as `~` on a path boundary only; and `load-edn-config`, which reads one map through `briko.edn` and merges it over defaults. An empty or comment-only file and a dangling symbolic link are refused unless the caller opts in with `:empty :defaults` or `:dangling :missing`.
 
 ```clojure
