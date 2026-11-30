@@ -21,6 +21,9 @@
      :console    the Console to talk through; `tty` by default
      :terminal   the briko.terminal/Terminal that decides whether an
                  operator is attended; briko.terminal/system by default
+     :when-unknown  :unattended (the default) or :console, passed to
+                 briko.terminal/attended? for streams whose kind cannot be
+                 told
      :max-bytes  the longest answer, from 1 to 65536 bytes
 
    Every refusal is an ex-info whose data carries a stable :type, one of
@@ -159,6 +162,7 @@
 (def ^:private allowed
   {:console tty
    :terminal terminal/system
+   :when-unknown :unattended
    :max-bytes default-max-bytes})
 
 (defn- options
@@ -174,6 +178,8 @@
       (refuse! ::invalid-options ":console must satisfy briko.prompt/Console" {:option :console}))
     (when-not (satisfies? terminal/Terminal (:terminal opts))
       (refuse! ::invalid-options ":terminal must satisfy briko.terminal/Terminal" {:option :terminal}))
+    (when-not (#{:unattended :console} (:when-unknown opts))
+      (refuse! ::invalid-options ":when-unknown must be :unattended or :console" {:option :when-unknown}))
     (let [n (:max-bytes opts)]
       (when-not (and (int? n) (<= 1 (long n) max-max-bytes))
         (refuse! ::invalid-options (str ":max-bytes must be an int from 1 to " max-max-bytes) {:option :max-bytes})))
@@ -215,7 +221,7 @@
   [question opts hidden?]
   (check-question! question)
   (let [{:keys [console max-bytes] :as opts} (options opts)]
-    (when-not (terminal/attended? {:terminal (:terminal opts)})
+    (when-not (terminal/attended? (select-keys opts [:terminal :when-unknown]))
       (refuse! ::unattended "nobody is at a terminal to answer" {}))
     (show! console (str (text/printable question) " "))
     (answer-text (read-answer! console max-bytes hidden?))))

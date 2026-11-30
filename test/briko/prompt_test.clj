@@ -191,3 +191,12 @@
                  (let [reply (prompt/read-line-bytes (ByteArrayInputStream. (byte-array (map unchecked-byte bs))) limit)]
                    (or (:eof reply) (:too-long reply)
                        (<= (alength ^bytes (:bytes reply)) limit))))))))
+
+(deftest the-console-may-decide-where-the-streams-cannot-be-told
+  (let [unknown {:tty {:stdin nil :stderr nil} :console true}]
+    (is (= ::prompt/unattended (refusal #(prompt/ask "q" (opts ["x"] unknown)))))
+    (is (= "x" (prompt/ask "q" (assoc (opts ["x"] unknown) :when-unknown :console))))
+    (is (= ::prompt/unattended (refusal #(prompt/ask "q" (assoc (opts ["x"] {:tty {:stdin false :stderr nil} :console true})
+                                                                :when-unknown :console))))
+        "a stream known to be redirected still refuses")
+    (is (= ::prompt/invalid-options (refusal #(prompt/ask "q" (assoc (opts ["x"]) :when-unknown :yes)))))))
