@@ -546,6 +546,18 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;; => {"bundle" ["https://example.org/b.tgz"] "a" ["1" "2"]}
 ```
 
+- `briko.http.fake-server` is a scripted HTTP server on a loopback address for tests that need real sockets: deadlines, stalls, drips, resets, TLS and what a client actually sends. Written on plain sockets, it runs under babashka. A script maps each request (`{:method :path :query :headers :body :body-bytes}`, plus `:sni` over TLS) to a response: a whole body, `:chunks` written `:pause-ms` apart (framed with `:chunked? true`), `:hold-ms` to keep the connection open, `:silent? true` to never answer, `:reset? true` to end with a TCP reset, or `:write` to write the bytes itself. The server binds a loopback address only, reads a request head within 64 KiB and 100 headers and a body within `:max-body-bytes`, and records every request. HTTPS takes the caller's `:ssl-context`; no key ships with briko. `with-server` starts one for a function and stops it afterwards.
+
+```clojure
+(require '[briko.http.fake-server :as fake-server])
+
+(fake-server/with-server
+  (fn [request] {:status 200 :chunks ["a" "b"] :pause-ms 500})
+  (fn [{:keys [url] :as server}]
+    (http/request :get url {:timeout-ms 200})   ;; refused with :briko.http/timeout
+    (fake-server/requests server)))
+```
+
 - `briko.http.json` calls JSON APIs over `briko.http` and `briko.json`. `get-json` answers the parsed body of a 2xx (keys as keywords, nil for an empty body, gzip and deflate asked for and decoded); `get-pages` reads every item of a list, following `Link: <…>; rel="next"` on the first URL's origin only, or counting `:page-param` pages until one is empty or shorter than the first, and refuses a list longer than `:max-pages` (100) instead of cutting it short. Another status is refused as `::auth`, `::not-found`, `::rate-limited`, `::server` or `::client`, with `:status`, the URL without its query and a one-line `:excerpt` of the body of at most 200 code points with hidden code points escaped; a body that is not JSON is `::decode`. 500, 502, 503, 504, 429 and a rate-limited 403 are repeated after each of `:retry-pauses-ms` (2 s and 10 s), or after the longer wait `Retry-After` or `X-RateLimit-Reset` asks for, while that stays within `:max-wait-ms` (60 s); a longer wait is refused at once with `:wait-ms`. Waits go through a `Clock` (`:clock`); `briko.http.fake/clock` records them without waiting. `rate-wait-ms` reads the wait a response asks for. `post-json` posts a value written by `briko.json` as `application/json` and answers the parsed result with the same classified refusals; it is sent once, and a transient answer is repeated only for a call the caller declares `:idempotent? true`, such as a read-only JSON-RPC method.
 
 ```clojure
