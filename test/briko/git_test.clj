@@ -294,7 +294,8 @@
     (is (= ::git/invalid-url (refusal #(git/clone-url record))) (pr-str record))))
 
 (deftest every-refusal-type-is-listed
-  (is (= #{::git/invalid-arguments ::git/failed ::git/truncated ::git/option-like ::git/invalid-url ::git/refused-url}
+  (is (= #{::git/invalid-arguments ::git/failed ::git/truncated ::git/option-like ::git/invalid-url ::git/refused-url
+           ::git/not-a-repository ::git/unexpected-output}
          git/refusal-types))
   (is (git/refusal? (try (git/operand "-x") (catch clojure.lang.ExceptionInfo e e))))
   (is (not (git/refusal? (ex-info "other" {:type ::other}))))
