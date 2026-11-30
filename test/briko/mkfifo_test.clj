@@ -6,6 +6,7 @@
    on a JVM with native access through briko.mkfifo, which is loaded only
    at run time because babashka has no foreign function API."
   (:require [babashka.fs :as fs]
+            [briko.clock :as clock]
             [briko.process :as process]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -32,7 +33,7 @@
 (deftest the-mkfifo-program-makes-owner-only-pipes
   (with-temp-dir [dir]
     (let [paths [(str (fs/path dir "out")) (str (fs/path dir "err"))]]
-      (is (nil? (#'briko.process/run-mkfifo! paths (+ (System/nanoTime) 60000000000))))
+      (is (nil? (#'briko.process/run-mkfifo! paths (clock/deadline clock/system 60000))))
       (doseq [p paths]
         (is (= "fifo 600" (kind-and-mode p)) p)))))
 
