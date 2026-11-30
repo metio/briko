@@ -7,6 +7,8 @@
    end run the real ssh-keygen (briko.ssh-keygen-fixture reports a missing
    one)."
   (:require [babashka.fs :as fs]
+            [briko.exit :as exit]
+            [briko.exit.fake :as exit-fake]
             [briko.process :as process]
             [briko.process.fake :as fake]
             [briko.ssh-keygen-fixture :as kf]
@@ -302,48 +304,42 @@
 
 ;; Exit while a temporary key is in use
 
-(defn- held
-  "The directories the shutdown hook would delete now."
-  []
-  @@#'ssh-sign/key-directories)
-
-(deftest the-shutdown-hook-deletes-a-temporary-key-in-use
-  (let [seen (atom nil)]
+(deftest an-exit-inside-the-call-deletes-the-temporary-key
+  (let [hooks (exit-fake/hooks)
+        registry (exit/registry {:hooks hooks})
+        seen (atom nil)]
     (is (= :done
-           (ssh-sign/with-temporary-key {:runner (runner (writing))}
+           (ssh-sign/with-temporary-key {:runner (runner (writing)) :registry registry}
              (fn [k]
                (let [dir (fs/parent (:key-file k))]
                  (reset! seen k)
-                 (is (contains? (set (map str (held))) (str dir)))
-                 (is (fs/exists? (:key-file k)) "negative control: the key is there before the hook")
-                 ;; The JVM starts the hook Thread on exit; this one runs
-                 ;; the same function, started by hand.
-                 (let [hook (Thread. ^Runnable (fn [] (#'ssh-sign/delete-key-directories!)))]
-                   (.start hook)
-                   (.join hook 10000)
-                   (is (false? (.isAlive hook))))
-                 (is (not (fs/exists? dir)) "the hook deleted the directory with the key")
-                 (is (not (contains? (set (map str (held))) (str dir))))
+                 (is (= 1 (count (exit/registered registry))))
+                 (is (fs/exists? (:key-file k)) "negative control: the key is there before the exit")
+                 (is (= 1 (exit-fake/exit! hooks)))
+                 (is (not (fs/exists? dir)) "the exit deleted the directory with the key")
+                 (is (empty? (exit/registered registry)))
                  :done)))))
     (is (not (fs/exists? (fs/parent (:key-file @seen)))) "the call still returns normally")))
 
-(deftest the-shutdown-hook-is-registered-once-and-holds-nothing-after-the-calls
-  (let [r (runner (writing))
-        before (held)]
-    (ssh-sign/with-temporary-key {:runner r} (fn [_]))
-    (let [hook @@#'ssh-sign/key-shutdown-hook]
-      (dotimes [_ 5]
-        (ssh-sign/with-temporary-key {:runner r} (fn [_]))
-        (try (ssh-sign/with-temporary-key {:runner r} (fn [_] (throw (ex-info "failed" {}))))
-             (catch clojure.lang.ExceptionInfo _)))
-      (is (= :refused (try (ssh-sign/with-temporary-key {:runner (runner {:exit 1})} (fn [_]))
-                           (catch clojure.lang.ExceptionInfo _ :refused)))
-          "a key ssh-keygen did not make leaves nothing held either")
-      (is (= before (held)))
-      (is (identical? hook @@#'ssh-sign/key-shutdown-hook))
-      (is (= "NEW" (str (.getState ^Thread hook))))
-      (is (true? (.removeShutdownHook (Runtime/getRuntime) hook)) "the hook is registered")
-      (.addShutdownHook (Runtime/getRuntime) hook))))
+(deftest one-hook-serves-every-call-and-holds-nothing-after-them
+  (let [hooks (exit-fake/hooks)
+        registry (exit/registry {:hooks hooks})
+        r (runner (writing))]
+    (dotimes [_ 5]
+      (ssh-sign/with-temporary-key {:runner r :registry registry} (fn [_]))
+      (try (ssh-sign/with-temporary-key {:runner r :registry registry} (fn [_] (throw (ex-info "failed" {}))))
+           (catch clojure.lang.ExceptionInfo _)))
+    (is (= :refused (try (ssh-sign/with-temporary-key {:runner (runner {:exit 1}) :registry registry} (fn [_]))
+                         (catch clojure.lang.ExceptionInfo _ :refused)))
+        "a key ssh-keygen did not make leaves nothing registered either")
+    (is (= 1 (exit-fake/installed hooks)))
+    (is (empty? (exit/registered registry)))
+    (testing "without :registry, the JVM's own"
+      (let [before (exit/registered)]
+        (ssh-sign/with-temporary-key {:runner r}
+          (fn [_] (is (= (inc (count before)) (count (exit/registered))))))
+        (is (= before (exit/registered)))))
+    (is (= ::ssh-sign/invalid-options (refusal #(ssh-sign/with-temporary-key {:registry {}} (fn [_])))))))
 
 (def ^:private this-runtime
   "The argv prefix that runs a Clojure expression on the runtime running

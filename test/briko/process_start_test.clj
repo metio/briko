@@ -3,6 +3,7 @@
 
 (ns briko.process-start-test
   (:require [babashka.fs :as fs]
+            [briko.exit :as exit]
             [briko.process :as process]
             [briko.process.fake :as fake]
             [clojure.string :as str]
@@ -397,17 +398,14 @@
           (process/close kept)
           (run! kill! pids))))))
 
-(deftest the-shutdown-hook-is-registered-once-and-not-started
+(deftest the-exit-cleanup-is-registered-once-and-not-run
   (let [h (process/start ["true"])
-        hook @@#'briko.process/shutdown-hook]
+        handle @@#'briko.process/shutdown-hook]
     (process/close h)
     (process/close (process/start ["true"]))
-    (is (identical? hook @@#'briko.process/shutdown-hook))
-    (is (= "NEW" (str (.getState ^Thread hook))))
-    (is (false? (.removeShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn []))))
-        "negative control: a thread never added is not a hook")
-    (is (true? (.removeShutdownHook (Runtime/getRuntime) hook)) "the hook is registered")
-    (.addShutdownHook (Runtime/getRuntime) hook)))
+    (is (identical? handle @@#'briko.process/shutdown-hook))
+    (is (identical? (exit/default-registry) (:registry handle)) "the JVM's one hook runs it")
+    (is (= 1 (count (filter #{@#'briko.process/exit-cleanup-name} (exit/registered)))))))
 
 (deftest the-registry-does-not-grow
   (let [before (count @@#'briko.process/registry)]
