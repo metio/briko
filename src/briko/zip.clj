@@ -348,12 +348,13 @@
    regular file, and unzip reads it as a directory. One declaring bytes
    is refused with ::corrupt. Otherwise the Unix mode's type bits decide,
    then the MS-DOS directory attribute, and a file is the default."
-  [name unix? ^long attributes ^long usize types]
-  (let [fmt (bit-and (bit-shift-right attributes 16) 0170000)
+  [name unix? attributes usize types]
+  (let [attributes (long attributes)
+        fmt (bit-and (bit-shift-right attributes 16) 0170000)
         unix-type (when (and unix? (pos? fmt)) (get unix-types fmt :unknown))
         type (cond
                (str/ends-with? name "/")
-               (if (zero? usize)
+               (if (zero? (long usize))
                  :dir
                  (refuse! ::corrupt (str "the entry " (shown name) " ends with / but holds data") {:entry name}))
                unix-type unix-type
