@@ -448,8 +448,8 @@
           (fs/create-dirs (fs/parent (fs/path dir "src" name)))
           (spit (str (fs/path dir "src" name)) "inhalt\n")
           (let [{:keys [exit err]} (process/shell {:out :string :err :string :continue true}
-                                            "tar" "--create" "--format=pax" "--file" file
-                                                           "--directory" (str dir "/src") "release")]
+                                                  "tar" "--create" "--format=pax" "--file" file
+                                                  "--directory" (str dir "/src") "release")]
             (is (zero? exit) err))
           (is (= [[name :file "inhalt\n"]]
                  (filterv #(= :file (second %)) (summary (fs/read-all-bytes file))))))
