@@ -87,6 +87,23 @@
   (is (= "gone" (po/reason (IOException. "gone"))))
   (is (= "java.io.IOException" (po/reason (IOException.)))))
 
+(deftest a-watcher-finds-its-line-in-the-kept-output
+  (let [log (po/line-log)
+        sink (po/watched (po/capture-sink :tail 100) log)
+        seen (promise)]
+    ;; deliver calls the matched value with true, so a function stands in
+    ;; for the promise and reads the kept output at that moment
+    (po/watch! log #"^ready$" (fn [_] (deliver seen ((:peek sink)))))
+    (feed sink "ready\n")
+    (let [kept (deref seen 1000 :never)]
+      (is (= "ready\n" (String. ^bytes (:bytes kept) "UTF-8"))))))
+
+(deftest a-watched-sink-answers-what-its-sink-answers
+  (let [bs (.getBytes "line\n" "UTF-8")]
+    (doseq [answer [true false]]
+      (let [sink (po/watched {:consume (fn [_ _] answer)} (po/line-log))]
+        (is (= answer ((:consume sink) bs (alength bs))))))))
+
 (deftest a-watched-sink-splits-lines-for-watchers
   (let [log (po/line-log)
         sink (po/watched (po/capture-sink :head 100) log)
