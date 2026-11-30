@@ -22,9 +22,20 @@
    - :failing, the ports whose bind fails for another reason.
 
    A port in none of the sets is free to bind and refuses connections.
-   The script is the same for every loopback address."
-  (:require [briko.net :as net])
-  (:import (java.io IOException)))
+   The script is the same for every loopback address.
+
+   `resolver` is a scripted briko.net/Resolver: each host maps to the
+   addresses it resolves to, as IP literals, or to a function of no
+   arguments returning them, called on each lookup, for a name whose
+   answer changes between lookups (DNS rebinding) or never comes.
+
+     (fake/resolver {\"api.example.org\" [\"93.184.216.34\" \"2606:2800:220:1::1\"]
+                     \"rebind.example\" (let [n (atom 0)]
+                                        #(if (= 1 (swap! n inc)) [\"93.184.216.34\"] [\"10.0.0.1\"]))})"
+  (:require [briko.net :as net]
+            [clojure.string :as str])
+  (:import (java.io IOException)
+           (java.net InetAddress UnknownHostException)))
 
 (set! *warn-on-reflection* true)
 
@@ -74,5 +85,47 @@
   "Every call the fake received, in order, as maps with :op (:free-port,
    :bind or :accepts?), :address (the address as text), and :port and
    :timeout-ms where the call has them."
+  [fake]
+  @(:log fake))
+
+;; Resolver
+
+(defn- literal
+  "The InetAddress of the IP literal text, parsed without a resolver;
+   refuses anything that is no IP literal."
+  ^InetAddress [text]
+  (if (and (string? text)
+           (or (re-matches #"[0-9]{1,3}(?:\.[0-9]{1,3}){3}" text)
+               (re-matches #"[0-9A-Fa-f:.]{2,45}" text))
+           (or (str/includes? text ":") (not-any? #(> (parse-long %) 255) (str/split text #"\."))))
+    (InetAddress/getByName text)
+    (throw (ex-info (str "the fake resolver answers IP literals only, not " (pr-str text))
+                    {:type ::net/invalid-arguments}))))
+
+(defrecord FakeResolver [script log]
+  net/Resolver
+  (-resolve [_ host]
+    (swap! log conj host)
+    (let [answer (get script host ::unscripted)]
+      (when (= ::unscripted answer)
+        (throw (UnknownHostException. "the script names no such host")))
+      (mapv literal (if (fn? answer) (answer) answer)))))
+
+(defn resolver
+  "A briko.net/Resolver answering from script, a map from host to a
+   vector of IP literals or a function of no arguments returning one. A
+   host the script does not name is unknown, as an empty vector is.
+   Refuses a script of another shape with briko.net/invalid-arguments."
+  [script]
+  (when-not (and (map? script)
+                 (every? string? (keys script))
+                 (every? #(or (fn? %) (and (vector? %) (every? string? %))) (vals script)))
+    (throw (ex-info "the script maps host names to vectors of IP literals or functions"
+                    {:type ::net/invalid-arguments})))
+  (doseq [v (vals script) :when (vector? v)] (run! literal v))
+  (->FakeResolver script (atom [])))
+
+(defn lookups
+  "Every host the fake resolver was asked for, in order."
   [fake]
   @(:log fake))
