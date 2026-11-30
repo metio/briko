@@ -402,7 +402,7 @@
   "homeserver without a trailing slash, refused unless it is an absolute
    http or https URL without user info, query or fragment."
   [homeserver]
-  (let [uri (try (URI. (str homeserver)) (catch URISyntaxException _ nil))]
+  (let [^URI uri (try (URI. (str homeserver)) (catch URISyntaxException _ nil))]
     (when-not (and uri
                    (#{"http" "https"} (.getScheme uri))
                    (some? (.getHost uri))
