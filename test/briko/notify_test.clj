@@ -157,7 +157,7 @@
                  (let [e (notify/encode-path-segment s)]
                    ;; URLDecoder reads + as a space; encode-path-segment never writes one
                    (and (re-matches #"(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})*" e)
-                        (= s (URLDecoder/decode e StandardCharsets/UTF_8)))))))))
+                        (= s (URLDecoder/decode ^String e StandardCharsets/UTF_8)))))))))
 
 (deftest escaped-html-holds-no-markup
   (is (:pass? (tc/quick-check
