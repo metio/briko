@@ -70,6 +70,22 @@
    ext:: one that runs a command, and are refused; a password in a URL is
    refused, since git would store it in the config in clear text.
 
+   The queries answer read-only questions about the repository at a
+   directory: `rev` (the object a revision names, or nil),
+   `current-branch` (nil when detached), `common-dir`, `work-tree?`,
+   `ancestor?`, `changes` (the entries of `git status`), `clean?` and
+   `tracked?`. Each runs `git -C dir …` through `git`, with its :runner,
+   and tells a \"no\" (nil or false, from the exit git documents for it)
+   apart from a failure: ::not-a-repository when dir lies in no
+   repository, ::failed for anything else, ::unexpected-output for an
+   answer of a shape it does not read. A revision goes after
+   --end-of-options and a path after `--`, so neither is read as an
+   option. A query has a deadline of 60 s unless the caller gives one,
+   takes no optional locks, never fetches missing objects of a partial
+   clone, reads pathspecs literally, and drops GIT_DIR, GIT_WORK_TREE and
+   the other variables that would point git at another repository than
+   dir's (`query-environment`, `repository-variables`).
+
    A function that cannot do its job throws an ex-info whose :type is in
    `refusal-types`."
   (:require [briko.process :as process]
@@ -82,7 +98,8 @@
 
 (def refusal-types
   "Every :type a refusal of this namespace carries."
-  #{::invalid-arguments ::failed ::truncated ::option-like ::invalid-url ::refused-url})
+  #{::invalid-arguments ::failed ::truncated ::option-like ::invalid-url ::refused-url
+    ::not-a-repository ::unexpected-output})
 
 (defn- refuse!
   "Throws an ex-info with message whose data is data with :type type."
@@ -320,6 +337,312 @@
                 {:subcommand sub :max-out-bytes (:max-out-bytes opts (:max-out-bytes defaults))})
 
        :else out))))
+
+;; Queries
+
+(def query-environment
+  "The variables every query adds to `non-interactive`, under the
+   caller's :extra-env: no optional locks, so `changes` never refreshes
+   the index on disk; no lazy fetch of objects missing from a partial
+   clone, so a query never reaches the network (git 2.44 and later;
+   older versions ignore it); pathspecs read literally, so a path holding
+   `*` names that path alone; and the batch ssh command, which also
+   spares the core.sshCommand lookup a query has no use for."
+  {"GIT_OPTIONAL_LOCKS" "0"
+   "GIT_NO_LAZY_FETCH" "1"
+   "GIT_LITERAL_PATHSPECS" "1"
+   "GIT_SSH_COMMAND" batch-ssh})
+
+(def repository-variables
+  "The variables a query removes from the environment unless the
+   caller's :extra-env sets them, since each would make git answer about
+   another repository, index or object store than the one at the
+   directory asked about."
+  ["GIT_DIR" "GIT_WORK_TREE" "GIT_COMMON_DIR" "GIT_INDEX_FILE" "GIT_OBJECT_DIRECTORY"
+   "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_NAMESPACE" "GIT_PREFIX"])
+
+(def query-defaults
+  "The briko.process options a query uses where the caller gives none: a
+   deadline of 60 s, and 64 KiB of stdout for the queries that answer
+   one line. `changes` keeps the 64 MiB of `defaults`."
+  {:timeout-ms 60000
+   :max-out-bytes 65536})
+
+(def ^:private max-revision-chars
+  "The longest revision a query passes to git."
+  4096)
+
+(defn- directory
+  "dir, the directory a query asks about, as a string. Refuses an empty
+   one, which `git -C` would read as the current directory, and anything
+   that is no string, Path or File, with ::invalid-arguments."
+  [dir]
+  (let [d (when (or (string? dir) (instance? Path dir) (instance? File dir)) (str dir))]
+    (if (seq d)
+      d
+      (refuse! ::invalid-arguments "the directory of a query must be a non-empty string, Path or File" {}))))
+
+(defn- revision
+  "spec, a revision for git, when it is a non-empty string of at most
+   `max-revision-chars` characters without a control character. Refuses
+   anything else with ::invalid-arguments, without echoing it."
+  [spec]
+  (if (and (string? spec)
+           (<= 1 (count spec) max-revision-chars)
+           (not (re-find #"\p{Cc}" spec)))
+    spec
+    (refuse! ::invalid-arguments
+             (str "a revision must be a non-empty string of at most " max-revision-chars
+                  " characters without control characters")
+             {})))
+
+(defn- path-operand
+  "p, a path for git, as a string. Refuses an empty one, one holding a
+   NUL, and anything that is no string, Path or File, with
+   ::invalid-arguments."
+  [p]
+  (let [s (when (or (string? p) (instance? Path p) (instance? File p)) (str p))]
+    (if (and (seq s) (not (str/includes? s "\u0000")))
+      s
+      (refuse! ::invalid-arguments "a path must be a non-empty string, Path or File without NUL" {}))))
+
+(defn- query-options
+  "The git options of a query: opts without the query's own keys, over
+   `query-defaults` and max-out-bytes, with `query-environment` under
+   the caller's :extra-env and `repository-variables` added to
+   :unset-env unless :extra-env sets them. Refuses opts that are not a
+   map with ::invalid-arguments."
+  [opts own-keys max-out-bytes]
+  (when-not (or (nil? opts) (map? opts))
+    (refuse! ::invalid-arguments "the options must be a map" {}))
+  (let [given (:extra-env opts)
+        given (if (map? given) given {})
+        unset (:unset-env opts)]
+    (cond-> (merge query-defaults {:max-out-bytes max-out-bytes} (apply dissoc opts own-keys))
+      true (assoc :extra-env (merge query-environment given))
+      (or (nil? unset) (and (coll? unset) (not (map? unset))))
+      (assoc :unset-env (into (vec unset) (remove #(contains? given %)) repository-variables)))))
+
+(defn- not-a-repository?
+  "Whether result is git's answer that its directory lies in no
+   repository."
+  [{:keys [exit err]}]
+  (boolean (and (= 128 exit) (re-find #"(?m)^fatal: not a git repository" (str err)))))
+
+(defn- query
+  "Runs git with args in dir as a query and returns its result, or
+   throws when it failed: ::not-a-repository when dir lies in no
+   repository, ::failed for any exit other than 0 and those in no-exits
+   (a timeout, a git that cannot be started and dubious ownership
+   included), ::truncated when parse? and stdout overran its limit. The
+   refusals carry :subcommand, :exit, :timed-out?, :launched? and :err,
+   the `excerpt` of stderr, as `git!`'s do."
+  [dir args opts {:keys [own-keys max-out-bytes no-exits parse?]
+                  :or {max-out-bytes (:max-out-bytes query-defaults) no-exits #{}}}]
+  (let [dir (directory dir)
+        qopts (query-options opts own-keys max-out-bytes)
+        sub (first args)
+        {:keys [exit err timed-out? launched? out-truncated?] :as result} (git (into ["-C" dir] args) qopts)
+        data {:subcommand sub :exit exit :timed-out? timed-out? :launched? launched? :err (excerpt err)}]
+    (cond
+      (not-a-repository? result)
+      (refuse! ::not-a-repository (str "git " sub " found no repository at the directory") data)
+
+      (not (or (zero? (long exit)) (and launched? (not timed-out?) (contains? no-exits exit))))
+      (refuse! ::failed (str "git " sub " failed with exit " exit ": " (:err data)) data)
+
+      (and parse? (zero? (long exit)) out-truncated?)
+      (refuse! ::truncated (str "the output of git " sub " exceeds its limit")
+               {:subcommand sub :max-out-bytes (:max-out-bytes qopts)})
+
+      :else result)))
+
+(defn- unexpected!
+  "Throws ::unexpected-output for an answer of git subcommand sub that
+   does not have the shape the query reads, without echoing it."
+  [sub]
+  (refuse! ::unexpected-output (str "git " sub " answered in a shape the query does not read") {:subcommand sub}))
+
+(defn- line
+  "out without its one trailing newline, refused with ::unexpected-output
+   for subcommand sub when it has none."
+  [sub out]
+  (if (str/ends-with? out "\n")
+    (subs out 0 (dec (count out)))
+    (unexpected! sub)))
+
+(defn rev
+  "The object id that spec, a revision such as HEAD, a branch or
+   `origin/main^{commit}`, names in the repository at dir, lowercase hex
+   of 40 (SHA-1) or 64 (SHA-256) digits, or nil when it names no object.
+   Runs `git -C dir rev-parse --verify --quiet --end-of-options spec`,
+   so a spec starting with `-` is looked up as a name and never read as
+   an option.
+
+   opts are the options of `git`, :runner and :env included, over
+   `query-defaults`; see the namespace docstring for the environment of
+   a query. Refuses a spec that is not a non-empty string of at most
+   4096 characters without control characters with ::invalid-arguments,
+   and a directory in no repository with ::not-a-repository; every other
+   failure throws ::failed, and an answer that is no object id
+   ::unexpected-output."
+  ([dir spec] (rev dir spec nil))
+  ([dir spec opts]
+   (let [spec (revision spec)
+         {:keys [exit out]} (query dir ["rev-parse" "--verify" "--quiet" "--end-of-options" spec] opts
+                                   {:no-exits #{1} :parse? true})]
+     (when (zero? (long exit))
+       (let [id (line "rev-parse" out)]
+         (if (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" id) id (unexpected! "rev-parse")))))))
+
+(defn current-branch
+  "The branch checked out at dir without refs/heads/, such as main or
+   feature/x, or nil when HEAD is detached. Reads the full ref through
+   `git symbolic-ref --quiet HEAD`, since the short form of rev-parse
+   --abbrev-ref writes heads/x for a branch whose name a tag shares. A
+   branch without commits yet is named too. opts and refusals as `rev`."
+  ([dir] (current-branch dir nil))
+  ([dir opts]
+   (let [{:keys [exit out]} (query dir ["symbolic-ref" "--quiet" "HEAD"] opts {:no-exits #{1} :parse? true})]
+     (when (zero? (long exit))
+       (let [ref (line "symbolic-ref" out)]
+         (if (and (str/starts-with? ref "refs/heads/") (< (count "refs/heads/") (count ref)))
+           (subs ref (count "refs/heads/"))
+           (unexpected! "symbolic-ref")))))))
+
+(defn common-dir
+  "The absolute path of the directory holding the repository shared by
+   every worktree of the one at dir, as git writes it: the .git of a
+   plain clone, the repository itself for a bare one, the main
+   repository's for a linked worktree. Symbolic links are not resolved;
+   a caller that compares paths canonicalizes both. opts and refusals as
+   `rev`; a relative answer is refused with ::unexpected-output."
+  ([dir] (common-dir dir nil))
+  ([dir opts]
+   (let [{:keys [out]} (query dir ["rev-parse" "--path-format=absolute" "--git-common-dir"] opts {:parse? true})
+         p (line "rev-parse" out)]
+     (if (and (seq p) (.isAbsolute (File. ^String p)))
+       p
+       (unexpected! "rev-parse")))))
+
+(defn work-tree?
+  "Whether dir lies inside the work tree of a repository: false for a
+   directory in no repository, inside a .git directory or in a bare
+   repository. Runs `git -C dir rev-parse --is-inside-work-tree`. opts as
+   `rev`; a git that cannot answer, such as one that refuses a
+   repository of another owner, throws ::failed rather than answering
+   false."
+  ([dir] (work-tree? dir nil))
+  ([dir opts]
+   (let [result (try
+                  (query dir ["rev-parse" "--is-inside-work-tree"] opts {:parse? true})
+                  (catch clojure.lang.ExceptionInfo e
+                    (when-not (= ::not-a-repository (:type (ex-data e))) (throw e))))]
+     (case (some->> result :out (line "rev-parse"))
+       nil false
+       "true" true
+       "false" false
+       (unexpected! "rev-parse")))))
+
+(defn ancestor?
+  "Whether the commit revision a names is an ancestor of the one b names
+   in the repository at dir, a commit counting as its own ancestor.
+   Runs `git -C dir merge-base --is-ancestor --end-of-options a b`. A
+   revision that names no commit throws ::failed. opts and the other
+   refusals as `rev`."
+  ([dir a b] (ancestor? dir a b nil))
+  ([dir a b opts]
+   (let [a (revision a)
+         b (revision b)
+         {:keys [exit]} (query dir ["merge-base" "--is-ancestor" "--end-of-options" a b] opts {:no-exits #{1}})]
+     (zero? (long exit)))))
+
+(def ^:private status-codes
+  "The characters of the two status columns of porcelain v1."
+  #{\space \M \T \A \D \R \C \U \? \!})
+
+(defn- parse-changes
+  "The entries of out, the output of `git status --porcelain=v1 -z`:
+   records `XY path` ended by NUL, a rename or copy followed by the path
+   it came from. Refuses anything else with ::unexpected-output."
+  [^String out]
+  (when-not (or (empty? out) (str/ends-with? out "\u0000"))
+    (unexpected! "status"))
+  (loop [fields (butlast (str/split out #"\u0000" -1))
+         entries []]
+    (if-let [[^String f & more] fields]
+      (do
+        (when-not (and (<= 4 (count f))
+                       (= \space (.charAt f 2))
+                       (status-codes (.charAt f 0))
+                       (status-codes (.charAt f 1)))
+          (unexpected! "status"))
+        (let [xy (subs f 0 2)
+              entry {:status xy :path (subs f 3)}]
+          (if (some #{\R \C} xy)
+            (let [[from & rest-fields] more]
+              (when-not (seq from) (unexpected! "status"))
+              (recur rest-fields (conj entries (assoc entry :from from))))
+            (recur more (conj entries entry)))))
+      entries)))
+
+(def untracked-modes
+  "The values `changes` takes as :untracked."
+  #{:all :normal :no})
+
+(defn changes
+  "The changes git reports for the work tree at dir, a vector of
+   {:status :path}, plus :from for a rename or copy: :status is the
+   two-column code of `git status --porcelain=v1` (\" M\" changed in the
+   work tree, \"A \" added to the index, \"??\" untracked, \"!!\"
+   ignored, …), :path the path relative to the top of the work tree as
+   git stores it, :from the path a rename or copy came from. Reads
+   NUL-separated output, so no path is quoted, and asks for rename
+   detection explicitly, whatever status.renames says.
+
+   Besides the options of `git`, opts take :untracked, one of
+   `untracked-modes`, how untracked files are listed: each one (:all,
+   the default), a directory of them as the directory (:normal, git's
+   default), or not at all (:no); and :ignored?, whether ignored files
+   are listed as \"!!\" too (false). stdout is kept up to the 64 MiB of
+   `defaults` unless :max-out-bytes says otherwise, and an answer cut at
+   that limit throws ::truncated. Refuses other values of the two with
+   ::invalid-arguments, and fails as `rev` does otherwise."
+  ([dir] (changes dir nil))
+  ([dir opts]
+   (let [untracked (get opts :untracked :all)
+         ignored? (get opts :ignored? false)]
+     (when-not (contains? untracked-modes untracked)
+       (refuse! ::invalid-arguments ":untracked must be :all, :normal or :no" {:option :untracked}))
+     (when-not (boolean? ignored?)
+       (refuse! ::invalid-arguments ":ignored? must be a boolean" {:option :ignored?}))
+     (let [args (cond-> ["status" "--porcelain=v1" "-z" "--renames" (str "--untracked-files=" (name untracked))]
+                  ignored? (conj "--ignored=matching"))
+           {:keys [out]} (query dir args opts {:own-keys [:untracked :ignored?]
+                                               :max-out-bytes (:max-out-bytes defaults)
+                                               :parse? true})]
+       (parse-changes out)))))
+
+(defn clean?
+  "Whether `changes` reports nothing for the work tree at dir with opts:
+   by default untracked files count as changes and ignored ones do not."
+  ([dir] (clean? dir nil))
+  ([dir opts]
+   (empty? (changes dir opts))))
+
+(defn tracked?
+  "Whether the index of the repository at dir holds path, a file path
+   relative to dir, or a file below it when path names a directory. Runs
+   `git -C dir ls-files --error-unmatch -z -- path` with literal
+   pathspecs, so `*` or `:(glob)` in path match nothing but themselves.
+   Refuses an empty path or one holding a NUL with ::invalid-arguments;
+   a path outside the repository throws ::failed. opts and the other
+   refusals as `rev`."
+  ([dir path] (tracked? dir path nil))
+  ([dir path opts]
+   (let [path (path-operand path)
+         {:keys [exit]} (query dir ["ls-files" "--error-unmatch" "-z" "--" path] opts {:no-exits #{1}})]
+     (zero? (long exit)))))
 
 ;; Remote URLs
 
