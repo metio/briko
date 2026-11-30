@@ -377,10 +377,15 @@
       (emit-line! log))))
 
 (defn watched
-  "sink, with every chunk also split into lines on log."
+  "sink, with every chunk also split into lines on log. The chunk goes to
+   sink first, so a watcher a line fires finds that line in the output
+   already; consume answers what sink's consume answered."
   [sink log]
   (assoc sink
-         :consume (fn [buf n] (feed-lines! log buf n) ((:consume sink) buf n))
+         :consume (fn [buf n]
+                    (let [more? ((:consume sink) buf n)]
+                      (feed-lines! log buf n)
+                      more?))
          :eof (fn [] (flush-line! log))))
 
 (defn watch!
