@@ -472,16 +472,62 @@
          (finally
            (fs/delete-tree staging)))))))
 
+(defonce ^:private key-directories
+  ;; The directories with-temporary-key made that still hold a key: added
+  ;; once the directory exists, removed once the call has deleted it.
+  (atom #{}))
+
+(defn- delete-key-directories!
+  "Deletes every directory in `key-directories` with what it holds, each
+   on its own, so one that fails does not keep the others. What the
+   shutdown hook runs."
+  []
+  (doseq [dir @key-directories]
+    #_{:splint/disable [lint/catch-throwable]}
+    (try
+      (fs/delete-tree dir)
+      (swap! key-directories disj dir)
+      (catch Throwable _ nil))))
+
+(defonce ^:private key-shutdown-hook
+  ;; One hook for every temporary key of this JVM, registered on the first
+  ;; with-temporary-key call. System/exit, the end of the main thread and
+  ;; SIGTERM, SIGINT and SIGHUP run shutdown hooks without unwinding the
+  ;; thread inside the body, so its finally never runs. The hook is an
+  ;; unstarted Thread and keeps no JVM alive.
+  (delay (let [t (Thread. ^Runnable (fn [] (delete-key-directories!)) "briko.ssh-sign shutdown")]
+           (.addShutdownHook (Runtime/getRuntime) t)
+           t)))
+
 (defn with-temporary-key
   "Calls `f` with a key pair `generate-key!` made with `opts` in a fresh
    temporary directory only this user can enter, and removes the
    directory with the keys when f returns or throws. Returns what f
    returns. For a key that signs one batch and is thrown away, and for
-   tests. Refuses as `generate-key!` does."
+   tests. Refuses as `generate-key!` does.
+
+   The directory is also removed when the JVM exits while f runs: on
+   `System/exit` from any thread, when the last non-daemon thread ends,
+   and on SIGTERM, SIGINT or SIGHUP. One shutdown hook, registered once
+   per JVM, deletes every directory a call still holds, so no hook
+   accumulates across calls. Nothing removes it when the process dies
+   without running shutdown hooks: SIGKILL, `Runtime/halt`, a crash of
+   the JVM or of the machine leave the unencrypted private key in the
+   temporary directory, readable by its owner only, until something
+   deletes it. A passphrase in opts keeps such a leftover encrypted."
   ([f] (with-temporary-key nil f))
   ([opts f]
+   @key-shutdown-hook
    (with-private-directory
-     (fn [dir] (f (generate-key! dir opts))))))
+     (fn [dir]
+       (swap! key-directories conj dir)
+       (try
+         (f (generate-key! dir opts))
+         (finally
+           (try
+             (fs/delete-tree dir)
+             (finally
+               (swap! key-directories disj dir)))))))))
 
 ;; Signing
 
