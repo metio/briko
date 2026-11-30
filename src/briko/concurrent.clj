@@ -25,6 +25,11 @@
    a worker finishes the item it is running, or abandons it when the item
    honours the interrupt, and then ends.
 
+   `within` runs one thunk on a thread of its own under a timeout and,
+   when the timeout passes first, interrupts that thread instead of
+   abandoning it, so work given up on does not keep issuing commands
+   after its caller moved on.
+
    Every refusal is an ex-info whose data carries a :type from
    `refusal-types`."
   (:import (java.util.concurrent.atomic AtomicLong)))
@@ -168,3 +173,77 @@
    (when-not (map? m)
      (refuse! ::invalid-input "the thunks must be given as a map" {}))
    (zipmap (keys m) (all (vals m) opts))))
+
+;; One thunk under a timeout
+
+(def within-defaults
+  "The options of `within` and their defaults.
+
+   - :on-timeout, what `within` returns when the timeout passes first:
+     ::timed-out.
+   - :grace-ms, how long `within` waits for the interrupted thread to
+     end after the timeout, an int from 0 to 60000: 100."
+  {:on-timeout ::timed-out :grace-ms 100})
+
+(defn- within-options
+  "opts merged over `within-defaults`, refused when unknown or invalid."
+  [opts]
+  (when-not (or (nil? opts) (map? opts))
+    (refuse! ::invalid-options "the options must be a map" {}))
+  (when-let [unknown (seq (remove (set (keys within-defaults)) (keys opts)))]
+    (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
+  (let [{:keys [grace-ms] :as o} (merge within-defaults opts)]
+    (when-not (and (int? grace-ms) (<= 0 (long grace-ms) 60000))
+      (refuse! ::invalid-options ":grace-ms must be an int from 0 to 60000" {:option :grace-ms}))
+    o))
+
+(defn within
+  "(f) run on a daemon thread of its own that carries the caller's
+   dynamic bindings, waited for at most timeout-ms milliseconds, a
+   positive int of at most Integer/MAX_VALUE.
+
+   Returns f's value when it returns in time, and rethrows what it threw,
+   unwrapped. When the timeout passes first, the thread is interrupted,
+   `within` waits up to :grace-ms for it to end and returns :on-timeout
+   (see `within-defaults`), also when f finished during the grace: the
+   caller asked for an answer by the timeout. A caller interrupted while
+   it waits interrupts the thread too and throws InterruptedException.
+
+   Java cannot stop a thread that ignores its interrupt. f must therefore
+   let an interrupt end it, as blocking JDK calls and briko.process do; a
+   thread that ignores it runs on as a daemon, which never keeps the JVM
+   alive. Refuses with ::invalid-input when f is not a function or the
+   timeout is out of range, and with ::invalid-options for options
+   outside `within-defaults`."
+  ([f timeout-ms] (within f timeout-ms nil))
+  ([f timeout-ms opts]
+   (let [{:keys [on-timeout grace-ms]} (within-options opts)]
+     (when-not (ifn? f)
+       (refuse! ::invalid-input "f must be a function" {}))
+     (when-not (and (int? timeout-ms) (<= 1 (long timeout-ms) Integer/MAX_VALUE))
+       (refuse! ::invalid-input "the timeout must be a positive int of at most Integer/MAX_VALUE milliseconds" {}))
+     (when (.isInterrupted (Thread/currentThread))
+       (interrupted!))
+     (let [outcome (promise)
+           worker (bound-fn []
+                    (deliver outcome
+                             (try {:value (f)}
+                                  ;; Errors too: the caller rethrows whatever f threw.
+                                  #_{:splint/disable [lint/catch-throwable]}
+                                  (catch Throwable t {:thrown t}))))
+           thread (doto (Thread. ^Runnable worker "briko-within")
+                    (.setDaemon true)
+                    (.start))
+           result (try
+                    (deref outcome timeout-ms ::waiting)
+                    (catch InterruptedException e
+                      (.interrupt thread)
+                      (throw e)))]
+       (if (= ::waiting result)
+         (do (.interrupt thread)
+             (when (pos? (long grace-ms))
+               (.join thread (long grace-ms)))
+             on-timeout)
+         (if-let [t (:thrown result)]
+           (throw ^Throwable t)
+           (:value result)))))))
