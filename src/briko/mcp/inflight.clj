@@ -7,9 +7,14 @@
 
    A registry is a value the application creates with `registry` and
    hands to its transports and to `feature`. It holds at most
-   :max-requests running requests, each under a key of the session it
-   arrived on and its JSON-RPC id, with the briko.mcp.cancel token that
-   stops it. `start!` runs a request on a thread of its own under a
+   :max-requests running requests, each under a key `[scope id]` with
+   the briko.mcp.cancel token that stops it: id is the request's JSON-RPC
+   id, and scope what a client's ids are unique within. A transport
+   scopes a request by the legacy session it arrived on, by nil when the
+   connection itself is the client (stdio), and by a `private-scope` of
+   its own when nothing names the client, as for a request over HTTP
+   without a session: two clients that both send id 1 then never share a
+   key, and no notification can name, and so cancel, such a request. `start!` runs a request on a thread of its own under a
    token with the registry's deadline and answers the outcome once the
    request ends: its value, :cancelled when it was cancelled, or
    :deadline when the deadline passed first. A request whose deadline
@@ -21,7 +26,8 @@
    and 2026-07-28 define it (basic/utilities/cancellation,
    basic/patterns/cancellation): it cancels the request the notification
    names on the session it arrived on, and ignores one it does not know,
-   as the specification asks.
+   as the specification asks. A request under a `private-scope` is never
+   cancelled this way; its transport cancels it when its client goes.
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
@@ -56,6 +62,12 @@
      (when-not (and (set? no-deadline) (every? string? no-deadline))
        (throw (ex-info ":no-deadline must be a set of method names" {:type ::invalid-arguments})))
      (->Registry (atom {}) max-requests deadline-ms clock no-deadline))))
+
+(defn private-scope
+  "A scope equal to no other, for the key of a request that nothing
+   else may name (see the namespace docstring)."
+  []
+  (Object.))
 
 (defn registry?
   "Whether `x` is a registry from `registry`."
