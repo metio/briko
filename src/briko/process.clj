@@ -54,7 +54,7 @@
    callback that throws has the program stopped the same way, and `run`
    refuses with ::on-start-failed, the callback's exception as cause.
 
-   Stopping. A timeout, an interruption, :stop, a line callback that
+   Stopping. A timeout, an interruption, :stop, an output callback that
    throws, `close` and the JVM's exit all stop a program the same way.
    With :stop-grace-ms 0, the default, the program is killed with
    SIGKILL, then every descendant seen while it ran, then, where /proc
@@ -101,8 +101,11 @@
    :err :discard send output to the null device, so a daemon a program
    leaves behind, such as a clipboard server, cannot hold the run open.
    :on-out-line and :on-err-line hand each line of a captured stream to a
-   function as it arrives, bounded by :max-line-bytes, and :env gives the
-   program exactly the environment named and nothing more.
+   function as it arrives, bounded by :max-line-bytes, :on-out-text and
+   :on-err-text each piece of its text as soon as it was read, so a
+   progress line or a prompt without a line end can be relayed at once,
+   and :env gives the program exactly the environment named and nothing
+   more.
 
    Both take the `Runner` that runs the program as the :runner option,
    `local-runner` when it is nil. The argv and options are checked before
@@ -176,6 +179,20 @@
      further line, and the program is stopped as by :on-start's :stop;
      `run` then refuses with ::on-line-failed. A slow callback slows the
      program down once its pipe is full.
+   - :on-out-text and :on-err-text, a function called with each piece of
+     stdout or stderr as a string as soon as it was read, decoded as
+     UTF-8, on the thread reading the stream, or nil: nil. How the text
+     is cut into pieces depends on how the program wrote it and how the
+     pipe delivered it; the pieces joined are the whole stream. The bytes
+     of a character split between two reads are held back until it is
+     complete, malformed bytes become U+FFFD, and so does a character left
+     incomplete at end of output. It may be given beside a line callback
+     for the same stream. Capture limits still apply to :out and :err. A
+     stream needs to pass through this process for its text, as for its
+     lines, and a callback that throws gets no further text and is
+     treated as a line callback that throws: the program is stopped and
+     `run` refuses with ::on-line-failed. A slow callback slows the
+     program down once its pipe is full.
    - :max-line-bytes, the longest line a callback receives, in bytes: 64
      KiB. A longer line is cut at a whole UTF-8 character and the rest of
      it dropped.
@@ -215,6 +232,8 @@
    :inherit-err? false
    :on-out-line nil
    :on-err-line nil
+   :on-out-text nil
+   :on-err-text nil
    :max-line-bytes 65536
    :on-start nil
    :stop-on-exit? true
@@ -320,6 +339,8 @@
    :err [(fn [x] (or (nil? x) (#{:inherit :discard} x))) "nil, :inherit or :discard"]
    :on-out-line [(fn [f] (or (nil? f) (ifn? f))) "nil or a function of one argument"]
    :on-err-line [(fn [f] (or (nil? f) (ifn? f))) "nil or a function of one argument"]
+   :on-out-text [(fn [f] (or (nil? f) (ifn? f))) "nil or a function of one argument"]
+   :on-err-text [(fn [f] (or (nil? f) (ifn? f))) "nil or a function of one argument"]
    :max-line-bytes [(fn [x] (and (int? x) (<= 1 (long x) 67108864))) "an int from 1 to 67108864"]
    :max-out-bytes [(partial int-at-most? (dec Integer/MAX_VALUE)) "an int from 0 below Integer/MAX_VALUE"]
    :max-err-bytes [(partial int-at-most? (dec Integer/MAX_VALUE)) "an int from 0 below Integer/MAX_VALUE"]
@@ -335,8 +356,8 @@
   "[option given, options it rules out, why], each refused when given
    together, because the second would be silently ignored."
   [[:out #{:max-out-bytes :out-keep} "stdout that goes elsewhere is not captured"]
-   [:inherit-err? #{:max-err-bytes :err-keep :err :on-err-line} "inherited stderr is not captured"]
-   [:err #{:max-err-bytes :err-keep :on-err-line} "stderr that goes elsewhere is not captured"]
+   [:inherit-err? #{:max-err-bytes :err-keep :err :on-err-line :on-err-text} "inherited stderr is not captured"]
+   [:err #{:max-err-bytes :err-keep :on-err-line :on-err-text} "stderr that goes elsewhere is not captured"]
    [:env #{:extra-env :unset-env} "the environment is given whole"]])
 
 (defn- checked-options
@@ -355,9 +376,10 @@
         (refuse! ::invalid-options (str k " must be " wanted) {:option k})))
     (when-let [both (seq (filter (set (:unset-env opts)) (keys (:extra-env opts))))]
       (refuse! ::invalid-options (str "variables both set and unset: " (pr-str (vec both))) {:option :unset-env}))
-    (when (and (contains? given :on-out-line) (#{:inherit :discard} (:out opts)))
-      (refuse! ::invalid-options (str ":out " (:out opts) " rules out [:on-out-line]: stdout does not pass through this process")
-               {:option :on-out-line}))
+    (doseq [k [:on-out-line :on-out-text]]
+      (when (and (contains? given k) (#{:inherit :discard} (:out opts)))
+        (refuse! ::invalid-options (str ":out " (:out opts) " rules out [" k "]: stdout does not pass through this process")
+                 {:option k})))
     (when (and (contains? given :max-line-bytes) (not (or (:on-out-line opts) (:on-err-line opts))))
       (refuse! ::invalid-options ":max-line-bytes needs :on-out-line or :on-err-line" {:option :max-line-bytes}))
     (doseq [[k ruled-out why] contradictions
@@ -834,13 +856,11 @@
           (finally
             (run! close-quietly keepers)))))))
 
-(defn- line-sink
-  "sink, with its lines handed to on-line under opts when there is one;
-   a callback that throws is handed to failed!."
-  [sink on-line {:keys [max-line-bytes]} failed!]
-  (if on-line
-    (po/lines sink on-line max-line-bytes failed!)
-    sink))
+(defn- callback-sink
+  "sink, with the line and text callbacks opts names for stream, :out or
+   :err; a callback that throws is handed to failed!."
+  [sink stream opts failed!]
+  (po/with-callbacks sink stream opts failed!))
 
 (defn- reader-thread
   "A thread draining the reader of stream into sink, or one that has
@@ -893,7 +913,7 @@
   "Runs argv with opts, its piped output on named pipes created below
    pipe-dir, until it finished, deadline passed or it was stopped, and
    returns its result."
-  [argv {:keys [in max-err-bytes err-keep on-out-line on-err-line on-start stop-on-exit? stop-grace-ms] :as opts} deadline ^String pipe-dir]
+  [argv {:keys [in max-err-bytes err-keep on-start stop-on-exit? stop-grace-ms] :as opts} deadline ^String pipe-dir]
   (let [paths (pipe-paths opts pipe-dir)
         failure (create-pipes! paths (or deadline (deadline-of setup-ms)))
         out-sink (when-not failure (po/stdout-sink opts))
@@ -915,8 +935,8 @@
             failed! (fn [t]
                       (when (compare-and-set! line-error nil t)
                         (daemon! (fn [] (halt! :on-line-failed)))))
-            out-lines (line-sink out-sink on-out-line opts failed!)
-            err-lines (line-sink err-sink on-err-line opts failed!)
+            out-lines (callback-sink out-sink :out opts failed!)
+            err-lines (callback-sink err-sink :err opts failed!)
             id (Object.)
             _ (when stop-on-exit?
                 @shutdown-hook
@@ -970,7 +990,7 @@
                          :else (.exitValue proc))
                   result (po/result exit (boolean timed-out?) opts ((:finish out-sink)) ((:finish err-sink)))]
               (when-let [t @line-error]
-                (throw (ex-info "an output line callback threw; the program was stopped"
+                (throw (ex-info "an output callback threw; the program was stopped"
                                 {:type ::on-line-failed :exit exit}
                                 t)))
               (cond-> result
@@ -1023,9 +1043,9 @@
   "The options `start` uses where the caller gives none.
 
    - :extra-env, :unset-env, :env, :dir, :in, :err, :inherit-err?,
-     :on-out-line, :on-err-line and :max-line-bytes as for `run`. A line
-     callback that throws stops the program, and `output` then carries
-     :on-line-failed? true.
+     :on-out-line, :on-err-line, :on-out-text, :on-err-text and
+     :max-line-bytes as for `run`. A line or text callback that throws
+     stops the program, and `output` then carries :on-line-failed? true.
    - :out, where stdout goes: nil keeps its last bytes; {:file path}
      writes it into the file at path, created owner-only or truncated,
      and refused when path is a symbolic link or not a regular file;
@@ -1051,6 +1071,8 @@
    :inherit-err? false
    :on-out-line nil
    :on-err-line nil
+   :on-out-text nil
+   :on-err-text nil
    :max-line-bytes 65536
    :stop-on-exit? true
    :stop-grace-ms 0
@@ -1058,8 +1080,8 @@
 
 (def ^:private start-contradictions
   [[:out #{:max-out-bytes} "stdout that goes elsewhere is not kept"]
-   [:inherit-err? #{:max-err-bytes :err :on-err-line} "inherited stderr is not kept"]
-   [:err #{:max-err-bytes :on-err-line} "stderr that goes elsewhere is not kept"]
+   [:inherit-err? #{:max-err-bytes :err :on-err-line :on-err-text} "inherited stderr is not kept"]
+   [:err #{:max-err-bytes :on-err-line :on-err-text} "stderr that goes elsewhere is not kept"]
    [:env #{:extra-env :unset-env} "the environment is given whole"]])
 
 (def wait-ready-defaults
@@ -1101,8 +1123,9 @@
 (defn- start-with-pipes
   "Launches argv with its piped output on named pipes below pipe-dir.
    Returns the parts of a started program, or {:failure reason}.
-   line-failed! is called with what an output line callback threw."
-  [argv {:keys [in max-err-bytes on-out-line on-err-line] :as opts} ^String pipe-dir line-failed!]
+   line-failed! is called with what an output line or text callback
+   threw."
+  [argv {:keys [in max-err-bytes] :as opts} ^String pipe-dir line-failed!]
   (let [paths (pipe-paths opts pipe-dir)
         failure (create-pipes! paths (deadline-of setup-ms))
         out-sink (when-not failure (po/stdout-sink (assoc opts :out-keep :tail)))
@@ -1128,8 +1151,8 @@
          :err-sink err-sink
          :out-log out-log
          :err-log err-log
-         :out-thread (reader-thread readers :out (line-sink out-sink on-out-line opts line-failed!))
-         :err-thread (reader-thread readers :err (line-sink err-sink on-err-line opts line-failed!))}))))
+         :out-thread (reader-thread readers :out (callback-sink out-sink :out opts line-failed!))
+         :err-thread (reader-thread readers :err (callback-sink err-sink :err opts line-failed!))}))))
 
 (defn- failed-program
   "The Program of a program that did not start: never alive, closed with
@@ -1150,7 +1173,7 @@
    states: :running becomes :finished when the program exited and its
    output closed, or :killed when close or the shutdown hook killed it;
    both end in :closed once close collected what was left. Its kill is
-   delivered to kill-box, for an output line callback that throws; such
+   delivered to kill-box, for an output callback that throws; such
    a throw, held in line-error, shows in `output` as :on-line-failed?."
   [{:keys [^Process proc out-sink err-sink out-log err-log ^Thread out-thread ^Thread err-thread]}
    {:keys [stop-on-exit? stop-grace-ms] :as opts} pipe-dir line-error kill-box]

@@ -14,7 +14,8 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str])
   (:import (java.io ByteArrayOutputStream IOException OutputStream)
-           (java.nio.charset StandardCharsets)
+           (java.nio ByteBuffer CharBuffer)
+           (java.nio.charset CharsetDecoder CodingErrorAction StandardCharsets)
            (java.nio.file Files LinkOption OpenOption StandardOpenOption)
            (java.util Arrays)))
 
@@ -318,6 +319,77 @@
                   (fn []
                     (when (pos? (.size partial)) (emit!))
                     (when eof (eof)))))))
+
+;; Text, for callbacks
+
+(defn- utf8-decoder
+  "A UTF-8 decoder that replaces malformed input with U+FFFD."
+  ^CharsetDecoder []
+  (-> StandardCharsets/UTF_8
+      (.newDecoder)
+      (.onMalformedInput CodingErrorAction/REPLACE)
+      (.onUnmappableCharacter CodingErrorAction/REPLACE)))
+
+(defn texts
+  "sink, with every chunk also decoded as UTF-8 and handed to on-text as a
+   string as soon as it was read, on the thread reading the stream, after
+   the sink took the chunk; a chunk the sink no longer takes, because the
+   run it belongs to has returned, is not handed over. The bytes of a character split between two
+   reads are held back until the rest of it arrives, so no string ends in
+   half a character; malformed bytes become U+FFFD, and so does a
+   character left incomplete at end of file. A chunk that completes no
+   character calls nothing. At most three bytes are ever held back, so
+   memory stays bounded whatever the program writes. A callback that
+   throws gets no further text; failed! is called once with what it
+   threw, and the sink still reads to the end."
+  [sink on-text failed!]
+  (let [decoder (utf8-decoder)
+        ;; the bytes of an incomplete character, at most three
+        held (volatile! (byte-array 0))
+        dead (volatile! false)
+        emit! (fn [^CharBuffer out]
+                (.flip out)
+                (when (and (.hasRemaining out) (not @dead))
+                  (try
+                    (on-text (str out))
+                    #_{:splint/disable [lint/catch-throwable]}
+                    (catch Throwable t
+                      (vreset! dead true)
+                      (failed! t)))))
+        decode! (fn [^bytes bs n end?]
+                  (let [^bytes before @held
+                        k (alength before)
+                        n (long n)
+                        in (ByteBuffer/allocate (int (+ k n)))
+                        out (CharBuffer/allocate (int (+ k n 1)))]
+                    (.put in before)
+                    (.put in bs 0 (int n))
+                    (.flip in)
+                    (.decode decoder in out (boolean end?))
+                    (when end? (.flush decoder out))
+                    (let [rest (byte-array (.remaining in))]
+                      (.get in rest)
+                      (vreset! held rest))
+                    (emit! out)))]
+    (assoc sink
+           :consume (fn [buf n] (let [more? ((:consume sink) buf n)] (when more? (decode! buf n false)) more?))
+           :eof (let [eof (:eof sink)]
+                  (fn []
+                    (when (and (pos? (alength ^bytes @held)) (not @dead)) (decode! (byte-array 0) 0 true))
+                    (when eof (eof)))))))
+
+(defn with-callbacks
+  "sink with the output callbacks opts names for stream, :out or :err:
+   its lines handed to :on-out-line or :on-err-line under
+   :max-line-bytes (`lines`), its text to :on-out-text or :on-err-text
+   (`texts`). Either callback throwing calls failed! with what it threw."
+  [sink stream opts failed!]
+  (let [[on-line on-text] (case stream
+                            :out [(:on-out-line opts) (:on-out-text opts)]
+                            :err [(:on-err-line opts) (:on-err-text opts)])]
+    (cond-> sink
+      on-line (lines on-line (:max-line-bytes opts) failed!)
+      on-text (texts on-text failed!))))
 
 ;; Lines, for ready patterns
 
