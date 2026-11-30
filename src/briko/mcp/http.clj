@@ -182,6 +182,15 @@
   (when-not (or (nil? max-message-bytes) (and (int? max-message-bytes) (< 0 (long max-message-bytes) Integer/MAX_VALUE)))
     (invalid! ":max-message-bytes must be a positive int below Integer/MAX_VALUE")))
 
+(defn- request-key
+  "The briko.mcp.inflight key of request `id`: under its legacy session
+   `sid`, where `notifications/cancelled` on that session names it, or
+   under a scope of this HTTP request alone when it has no session, so
+   two clients sending one id never share a key and no other request's
+   notification can cancel it."
+  [sid id]
+  [(or sid (inflight/private-scope)) id])
+
 (defn- run-request
   "The briko.mcp.inflight outcome of request `id` calling `method` on
    session `sid`: run under `inflight` when given, else on this thread
@@ -189,7 +198,7 @@
    `(fn [token] response-map)`."
   [inflight sid id method signal run]
   (if inflight
-    (let [started (inflight/start! inflight [sid id] run (cond-> {:method method} signal (assoc :parent signal)))]
+    (let [started (inflight/start! inflight (request-key sid id) run (cond-> {:method method} signal (assoc :parent signal)))]
       (if (keyword? started) {:outcome started} @started))
     (let [t (cancel/token (cond-> {} signal (assoc :parent signal)))]
       (try (let [v (run t)]
@@ -332,8 +341,13 @@
    - :guard, required, as `exchange` takes it;
    - :max-message-bytes;
    - :inflight, a briko.mcp.inflight registry the request runs under, so
-     `notifications/cancelled` from another POST reaches it and its
-     deadline holds; a request beyond the registry's bound answers 503;
+     its deadline holds and a request beyond the registry's bound answers
+     503. A legacy request of a session is keyed by the session, so
+     `notifications/cancelled` from another POST of that session cancels
+     it; a request without a session is keyed by a private scope of its
+     own, so another client's request with the same id neither collides
+     with it nor cancels it, and it is cancelled only through :signal or
+     a closed stream;
    - :sessions, a briko.mcp.session registry: a legacy `initialize`
      opens a session and answers its id as Mcp-Session-Id, and every
      other legacy request must name a session the registry holds (400
@@ -379,3 +393,71 @@
                                  (session/close! sessions sid) {:status 204 :headers {} :body ""}
                                  :else {:status 404 :headers {} :body ""})))
         (respond! r (assoc-in method-not-allowed [:headers "Allow"] (allowed opts)))))))
+
+;; A whole-response endpoint
+
+(defn whole-responder
+  "A `Responder` that answers in one piece, for a server whose handler
+   returns a response map: the response is delivered to the promise
+   `result`, and a stream of events becomes one text/event-stream body,
+   the notifications of the request and then its response, each as
+   `data: <json>` and a blank line. Every event is taken, so a request
+   answered this way is never cancelled by its client going away."
+  [result]
+  (let [events (StringBuilder.)
+        headers (volatile! nil)]
+    (reify Responder
+      (respond! [_ response] (deliver result response))
+      (open-stream! [_ hs] (vreset! headers hs))
+      (send-event! [_ data] (.append events (str "data: " data "\n\n")) true)
+      (close-stream! [_] (deliver result {:status 200 :headers @headers :body (str events)})))))
+
+(defn loopback-guard
+  "The guard of an MCP endpoint on a loopback server, for `serve!` and
+   `handler`: a request carrying an Origin other than the server's own
+   (briko.loopback/origin-refusal under the server's :host and :port) is
+   refused with 403, so a web page cannot drive the endpoint through DNS
+   rebinding, and then one without the bearer :token with 401. The
+   Origin check comes first, so a foreign page learns nothing about the
+   token. With :check-host? true the whole briko.loopback/guard (Host,
+   Origin, and the Content-Length within :max-body-bytes when given)
+   runs first instead, for an endpoint whose server checks no Host
+   itself.
+
+   :token is the bearer token as briko.loopback/token takes it, checked
+   here; :host defaults to 127.0.0.1. Invalid options are refused with
+   ::invalid-arguments, or with briko.loopback's refusal for the host,
+   port or token."
+  [{:keys [host port token check-host? max-body-bytes] :or {host "127.0.0.1"} :as opts}]
+  (when-not (map? opts) (invalid! "the guard options must be a map"))
+  (when-let [unknown (seq (remove #{:host :port :token :check-host? :max-body-bytes} (keys opts)))]
+    (invalid! (str "unknown options " (pr-str (vec unknown)))))
+  (let [cfg (loopback/config (cond-> {:host host :port port} max-body-bytes (assoc :max-body-bytes max-body-bytes)))
+        token (loopback/token token)]
+    (if check-host?
+      (fn [request] (or (loopback/guard cfg request) (loopback/bearer-refusal token request)))
+      (fn [request] (or (loopback/origin-refusal cfg request) (loopback/bearer-refusal token request))))))
+
+(defn handler
+  "A handler of the MCP endpoint of `server` for a server that takes a
+   function from request map to response map, such as httpkit or a ring
+   adapter: each request is answered through `serve!` with a
+   `whole-responder`, on the calling thread. The request is
+   `{:method :headers :body}` as `exchange` takes it; a ring
+   `:request-method` stands in for a missing :method.
+
+   `opts` are those of `serve!` without :subscriptions, whose stream a
+   whole response cannot carry: :guard (required; `loopback-guard`
+   builds the loopback one), :max-message-bytes, :inflight, :sessions and
+   :signal. They are checked once, here."
+  [server {:keys [subscriptions] :as opts}]
+  (when subscriptions
+    (invalid! "a handler answers whole and cannot carry the :subscriptions stream; use serve! with a streaming Responder"))
+  (check-serve-opts! opts)
+  (fn [request]
+    (let [result (promise)
+          request (cond-> request
+                    (and (nil? (:method request)) (:request-method request))
+                    (assoc :method (:request-method request)))]
+      (serve! server request (whole-responder result) opts)
+      @result)))

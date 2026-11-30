@@ -317,17 +317,58 @@
     (is (true? (deref cancelled 2000 false)))
     (is (= [[:respond {:status 204 :headers {} :body ""}]] (deref f 2000 ::timeout)))))
 
-(deftest http-cancels-a-request-through-another-post
+(defn- wait-running
+  "Waits until `reg` runs a request, for up to a second; its keys."
+  [reg]
+  (loop [n 0] (if (or (seq (inflight/running reg)) (< 200 n)) (inflight/running reg) (do (Thread/sleep 5) (recur (inc n))))))
+
+(deftest http-cancels-a-legacy-request-through-another-post-of-its-session
   (let [reg (inflight/registry)
+        sessions (session/registry)
         cancelled (promise)
-        server (demo {:reg reg :cancelled cancelled})
-        f (future (post server (modern-call "w" "wait" {} {}) (modern-headers "wait" {"accept" "text/event-stream"}) {:inflight reg} nil))]
-    (is (seq (loop [n 0] (if (or (seq (inflight/running reg)) (< 200 n)) (inflight/running reg) (do (Thread/sleep 5) (recur (inc n)))))))
+        server (demo {:reg reg :cancelled cancelled :sessions sessions})
+        opts {:inflight reg :sessions sessions}
+        init (post server {"jsonrpc" "2.0" "id" 1 "method" "initialize" "params" {"protocolVersion" "2025-11-25"}} {} opts nil)
+        sid (get-in (second (first init)) [:headers "Mcp-Session-Id"])
+        legacy {"mcp-protocol-version" "2025-11-25" "mcp-session-id" sid}
+        f (future (post server {"jsonrpc" "2.0" "id" "w" "method" "tools/call" "params" {"name" "wait" "arguments" {}}}
+                        legacy opts nil))]
+    (is (= #{[sid "w"]} (wait-running reg)))
+    (let [log (post server {"jsonrpc" "2.0" "method" "notifications/cancelled" "params" {"requestId" "w"}} legacy opts nil)]
+      (is (= 202 (:status (second (first log))))))
+    (is (true? (deref cancelled 2000 false)))
+    (is (= [[:respond {:status 204 :headers {} :body ""}]] (deref f 2000 ::timeout)))))
+
+(deftest a-sessionless-notification-cannot-cancel-another-clients-request
+  (let [reg (inflight/registry)
+        gate (promise)
+        cancelled (promise)
+        server (demo {:reg reg :gate gate :cancelled cancelled})
+        f (future (post server (modern-call "w" "wait" {} {}) (modern-headers "wait" {}) {:inflight reg} nil))]
+    (is (= 1 (count (wait-running reg))))
     (let [log (post server {"jsonrpc" "2.0" "method" "notifications/cancelled" "params" {"requestId" "w" "_meta" modern-meta}}
                     {"mcp-protocol-version" "2026-07-28" "mcp-method" "notifications/cancelled"} {:inflight reg} nil)]
       (is (= 202 (:status (second (first log))))))
-    (is (true? (deref cancelled 2000 false)))
-    (is (= [:open :close] (map first (deref f 2000 ::timeout))) "an empty stream for a client that takes events")))
+    (is (= ::not-cancelled (deref cancelled 200 ::not-cancelled)))
+    (deliver gate true)
+    (is (= "released" (get-in (json/parse-string (:body (second (first (deref f 2000 ::timeout)))))
+                              ["result" "content" 0 "text"])))))
+
+(deftest two-sessionless-clients-may-run-the-same-id-at-once
+  (let [reg (inflight/registry)
+        gate (promise)
+        server (demo {:reg reg :gate gate})
+        call #(future (post server (modern-call 1 "wait" {} {}) (modern-headers "wait" {}) {:inflight reg} nil))
+        a (call)
+        b (call)]
+    (is (= 2 (count (loop [n 0] (let [r (inflight/running reg)]
+                                  (if (or (= 2 (count r)) (< 200 n)) r (do (Thread/sleep 5) (recur (inc n)))))))))
+    (deliver gate true)
+    (doseq [f [a b]]
+      (let [[[kind response]] (deref f 2000 ::timeout)]
+        (is (= :respond kind))
+        (is (= 200 (:status response)))
+        (is (= "released" (get-in (json/parse-string (:body response)) ["result" "content" 0 "text"])))))))
 
 (deftest http-legacy-sessions-are-minted-checked-and-ended
   (let [sessions (session/registry)
