@@ -151,19 +151,19 @@
 
 (defn- open-channel!
   "Attaches the legacy notification channel of session `sid` to `hub`
-   and writes what arrives on it through `write!` on a daemon thread
-   until the channel ends. Returns the subscriber, or nil when the hub
-   has no room."
+   and writes what arrives on it through `write!` on a daemon thread,
+   with the dynamic bindings of the calling thread, until the channel
+   ends. Returns the subscriber, or nil when the hub has no room."
   [hub sid write!]
   (let [ch (subscriptions/attach! hub {:session sid})]
     (when-not (keyword? ch)
-      (doto (Thread. ^Runnable (fn []
-                                 (let [m (subscriptions/next! ch 200)]
-                                   (cond
-                                     (map? m) (do (write! m) (recur))
-                                     (nil? m) (recur)
-                                     :else nil)))
-                     "briko-mcp-channel")
+      (doto (let [^Runnable pump (bound-fn []
+                                   (let [m (subscriptions/next! ch 200)]
+                                     (cond
+                                       (map? m) (do (write! m) (recur))
+                                       (nil? m) (recur)
+                                       :else nil)))]
+              (Thread. pump "briko-mcp-channel"))
         (.setDaemon true)
         (.start))
       ch)))

@@ -108,10 +108,12 @@
   (run! #(cancel/cancel! % why) (vals @(:running reg))))
 
 (defn- spawn!
-  "Runs `f` on a new daemon thread, delivering its value, or the
+  "Runs `f` on a new daemon thread with the dynamic bindings of the
+   calling thread, as `future` does, delivering its value, or the
    Throwable it threw, to the returned promise."
   [f]
-  (let [p (promise)]
+  (let [p (promise)
+        f (bound-fn* f)]
     (doto (Thread. ^Runnable (fn []
                                (deliver p (try (f)
                                                ;; Delivered to the waiting transport, which
@@ -136,7 +138,9 @@
    `{:outcome :done :value v}`, `{:outcome :failed :error e}` for a
    Throwable f threw, `{:outcome :cancelled :reason r}` when the token
    was cancelled by `cancel!` or its parent, or `{:outcome :deadline}`
-   when the deadline passed before f returned a value. The key is freed before
+   when the deadline passed before f returned a value. f and :on-outcome
+   run on threads of their own with the dynamic bindings of the thread
+   that called `start!`. The key is freed before
    :on-outcome is called, so a client that reuses the id once it read
    the answer is admitted, and `running` no longer lists the request
    while :on-outcome runs. A caller that must know the answer is
