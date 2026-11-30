@@ -36,13 +36,14 @@
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
   (:require [clojure.string :as str])
-  (:import (java.util.regex Pattern)))
+  (:import (java.util Locale)
+           (java.util.regex Pattern)))
 
 (set! *warn-on-reflection* true)
 
 (def refusal-types
   "Every :type a refusal carries."
-  #{::invalid-width ::invalid-columns ::invalid-sgr})
+  #{::invalid-width ::invalid-columns ::invalid-sgr ::invalid-options ::invalid-number ::too-long})
 
 (defn- refuse!
   "Throws an ex-info with message whose data is data with :type type."
@@ -336,10 +337,14 @@
 
 ;; Tables
 
-(defn- pad
-  "s followed by spaces up to width columns."
+(defn pad
+  "s followed by spaces up to width columns (see `columns`), so a coloured
+   or wide text still fills exactly width columns; a text already as wide
+   or wider is returned as it is. Takes anything and prints it with str."
   [s width]
-  (str s (str/join (repeat (- (long width) (columns s)) \space))))
+  (let [width (check-width! "width" width)
+        s (str s)]
+    (str s (str/join (repeat (- width (columns s)) \space)))))
 
 (defn table
   "The lines of rows laid out as an aligned table, the header line first.
@@ -413,3 +418,285 @@
   (when-not (and (string? sgr) (re-matches #"\d{1,3}(?:;\d{1,3}){0,15}" sgr))
     (refuse! ::invalid-sgr "sgr must be numbers separated by semicolons, such as \"1;31\"" {}))
   (str "\u001b[" sgr "m" text "\u001b[0m"))
+
+;; Excerpts
+
+(def ^:private excerpt-starts
+  "Where an excerpt is taken from."
+  #{:head :tail :first-line :last-line})
+
+(def ^:private line-break
+  "One line break: CR LF, LF, CR, next line, or a line or paragraph
+   separator."
+  #"\r\n|[\n\r\x{85}\x{2028}\x{2029}]")
+
+(defn- excerpt-options
+  "opts merged over {:from :head :max-columns 200}, refusing what is not a
+   map, an unknown key, a :from outside `excerpt-starts` and a :max-columns
+   that is not an int from 0 with ::invalid-options."
+  [opts]
+  (when-not (or (nil? opts) (map? opts))
+    (refuse! ::invalid-options "the options must be a map" {}))
+  (when-let [unknown (seq (remove #{:from :max-columns} (keys opts)))]
+    (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
+  (let [{:keys [from max-columns] :as opts} (merge {:from :head :max-columns 200} opts)]
+    (when-not (contains? excerpt-starts from)
+      (refuse! ::invalid-options ":from must be one of :head, :tail, :first-line or :last-line" {:option :from}))
+    (when-not (and (int? max-columns) (<= 0 (long max-columns) Integer/MAX_VALUE))
+      (refuse! ::invalid-options ":max-columns must be an int from 0 to Integer/MAX_VALUE" {:option :max-columns}))
+    opts))
+
+(defn- window
+  "At most n characters of s from its start (at-end? false) or its end,
+   moved by one where the edge would split a surrogate pair. The bound
+   keeps the work an excerpt does independent of the length of s."
+  ^String [^String s n at-end?]
+  (let [len (.length s)
+        n (long n)]
+    (cond
+      (<= len n) s
+      at-end? (let [from (- len n)]
+                (subs s (if (Character/isLowSurrogate (.charAt s from)) (inc from) from)))
+      :else (subs s 0 (if (Character/isHighSurrogate (.charAt s (dec n))) (dec n) n)))))
+
+(defn- fit-head
+  "s, printable, cut at its end to width columns with … as the last
+   column, also when it fits but cut? says text after it was left out."
+  [s width cut?]
+  (let [width (long width)]
+    (cond
+      (and (not cut?) (<= (bare-columns s) width)) s
+      (zero? width) ""
+      :else (let [parts (clusters s)]
+              (str (str/trimr (texts (take (fitting parts (dec width)) parts))) "…")))))
+
+(defn- fit-tail
+  "s, printable, cut at its start to width columns with … as the first
+   column, also when it fits but cut? says text before it was left out."
+  [s width cut?]
+  (let [width (long width)]
+    (cond
+      (and (not cut?) (<= (bare-columns s) width)) s
+      (zero? width) ""
+      :else (let [parts (clusters s)]
+              (str "…" (str/triml (texts (take-last (fitting (rseq parts) (dec width)) parts))))))))
+
+(defn excerpt
+  "A short piece of untrusted text s, such as a program's stderr, a
+   server's answer or a banner, as one line that is safe to put into a
+   message: made `printable` (escape sequences removed, line breaks and
+   runs of spaces turned into one space, hidden code points shown as
+   \\uXXXX) and cut to at most :max-columns terminal columns (see
+   `columns`), with … marking every cut.
+
+   :from chooses the piece: :head (the default) keeps the start of s,
+   :tail its end, where a program usually says what went wrong,
+   :first-line and :last-line the first or last line that is not blank,
+   cut at its end. :max-columns defaults to 200.
+
+   The cuts fall between grapheme clusters, so a cut never splits a code
+   point, a surrogate pair or a character from its combining marks. Only
+   a window of 1024 + 8 * :max-columns characters at the chosen end of s
+   is read, so the work is bounded whatever the length of s, and text left
+   outside the window counts as cut. Refuses options that are not a map
+   of those keys with ::invalid-options. Takes anything and prints it with
+   str."
+  ([s] (excerpt s nil))
+  ([s opts]
+   (let [{:keys [from max-columns]} (excerpt-options opts)
+         s (str s)
+         at-end? (contains? #{:tail :last-line} from)
+         w (window s (+ 1024 (* 8 (long max-columns))) at-end?)
+         windowed? (< (.length w) (.length s))]
+     (case from
+       :head (fit-head (printable w) max-columns windowed?)
+       :tail (fit-tail (printable w) max-columns windowed?)
+       (let [lines (remove str/blank? (map printable (str/split w line-break)))
+             line (if (= :first-line from) (first lines) (last lines))]
+         (fit-head (or line "") max-columns false))))))
+
+;; Quantities for people
+
+(def ^:private duration-units
+  "The units of `duration-text`, largest first, with their milliseconds."
+  [["d" 86400000] ["h" 3600000] ["m" 60000] ["s" 1000] ["ms" 1]])
+
+(defn duration-text
+  "The duration of ms milliseconds for a person, largest units first:
+   `3d 4h`, `5m`, `1m 30s`, `250ms`, `0ms`. At most :units units are
+   shown (2 by default, 1 to 5), counted from the largest that is not
+   zero; a unit that is zero after it is left out, and what is too small
+   to show is dropped, never rounded up, so the text never says more time
+   passed than did. Refuses an ms that is not a non-negative int with
+   ::invalid-number and options that are not a map holding only :units
+   from 1 to 5 with ::invalid-options."
+  ([ms] (duration-text ms nil))
+  ([ms opts]
+   (when-not (or (nil? opts) (map? opts))
+     (refuse! ::invalid-options "the options must be a map" {}))
+   (when-let [unknown (seq (remove #{:units} (keys opts)))]
+     (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
+   (let [units (get opts :units 2)]
+     (when-not (and (int? units) (<= 1 (long units) 5))
+       (refuse! ::invalid-options ":units must be an int from 1 to 5" {:option :units}))
+     (when-not (and (int? ms) (not (neg? (long ms))))
+       (refuse! ::invalid-number "a duration must be a non-negative int of milliseconds" {}))
+     (let [parts (loop [left (long ms) [[unit size] & more] duration-units parts []]
+                   (if unit
+                     (let [n (quot left (long size))]
+                       (recur (rem left (long size)) more (conj parts [n unit])))
+                     parts))
+           shown (->> parts
+                      (drop-while (comp zero? first))
+                      (take units)
+                      (remove (comp zero? first)))]
+       (if (seq shown)
+         (str/join " " (map (fn [[n unit]] (str n unit)) shown))
+         "0ms")))))
+
+(def ^:private byte-units
+  "The unit names of `bytes-text` above bytes, per base."
+  {1024 ["KiB" "MiB" "GiB" "TiB" "PiB" "EiB"]
+   1000 ["kB" "MB" "GB" "TB" "PB" "EB"]})
+
+(defn bytes-text
+  "The size of n bytes for a person: `512 B` below one :base, else in the
+   largest unit that keeps the number at least 1, with one decimal below
+   10 and none from 10, rounded half up: `1.5 KiB`, `12 MiB`. :base 1024
+   (the default) writes the IEC units KiB, MiB, GiB, TiB, PiB and EiB;
+   :base 1000 the SI units kB, MB, GB, TB, PB and EB. A number that rounds
+   up to a whole :base moves to the next unit, so `1024 KiB` is written
+   `1.0 MiB`. Digits are written the same way in every locale. Refuses an
+   n that is not a non-negative int with ::invalid-number and options
+   that are not a map holding only :base 1024 or 1000 with
+   ::invalid-options."
+  ([n] (bytes-text n nil))
+  ([n opts]
+   (when-not (or (nil? opts) (map? opts))
+     (refuse! ::invalid-options "the options must be a map" {}))
+   (when-let [unknown (seq (remove #{:base} (keys opts)))]
+     (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
+   (let [base (get opts :base 1024)]
+     (when-not (contains? byte-units base)
+       (refuse! ::invalid-options ":base must be 1024 or 1000" {:option :base}))
+     (when-not (and (int? n) (not (neg? (long n))))
+       (refuse! ::invalid-number "a size must be a non-negative int of bytes" {}))
+     (if (< (long n) (long base))
+       (str n " B")
+       (loop [value (/ (double n) (double base)) [unit & more] (byte-units base)]
+         (let [^String pattern (if (< value 9.95) "%.1f" "%.0f")
+               text (String/format Locale/ROOT pattern (object-array [value]))]
+           (if (and (seq more) (>= (Double/parseDouble text) (double base)))
+             (recur (/ value (double base)) more)
+             (str text " " unit))))))))
+
+;; Similarity
+
+(def max-similarity-code-points
+  "The most code points `edit-distance` compares in one string."
+  4096)
+
+(defn- code-points
+  "The code points of s as an int array, refusing more than
+   `max-similarity-code-points` with ::too-long."
+  ^ints [^String s]
+  (when (> (.codePointCount s 0 (.length s)) (long max-similarity-code-points))
+    (refuse! ::too-long (str "a string to compare holds more than " max-similarity-code-points " code points") {:limit max-similarity-code-points}))
+  (.toArray (.codePoints s)))
+
+(defn- next-row
+  "Fills current, the row of the distance table after previous, for the
+   code point x of the first string against ys, and returns the row's
+   smallest value."
+  ^long [^ints previous ^ints current x ^ints ys]
+  (let [m (alength ys)
+        x (int x)]
+    (loop [j 0
+           row-min (long (aget current 0))]
+      (if (< j m)
+        (let [cost (if (= x (aget ys j)) 0 1)
+              v (min (inc (aget current j))
+                     (inc (aget previous (inc j)))
+                     (+ (aget previous j) cost))]
+          (aset current (inc j) (int v))
+          (recur (inc j) (min row-min v)))
+        row-min))))
+
+(defn edit-distance
+  "The Levenshtein distance between the strings a and b, counted in code
+   points: how many insertions, deletions and substitutions of one code
+   point turn a into b. With bound, nil as soon as the distance is known
+   to exceed bound, so the work stops at the first row of the table that
+   cannot lead back within it. Refuses a string longer than
+   `max-similarity-code-points` with ::too-long, and anything but two
+   strings and a bound that is nil or a non-negative int with
+   ::invalid-options."
+  ([a b] (edit-distance a b nil))
+  ([a b bound]
+   (when-not (and (string? a) (string? b))
+     (refuse! ::invalid-options "edit-distance compares two strings" {}))
+   (when-not (or (nil? bound) (and (int? bound) (<= 0 (long bound) Integer/MAX_VALUE)))
+     (refuse! ::invalid-options "the bound must be nil or an int from 0 to Integer/MAX_VALUE" {:option :bound}))
+   (let [xs (code-points a)
+         ys (code-points b)
+         n (alength xs)
+         m (alength ys)
+         limit (if bound (long bound) Long/MAX_VALUE)]
+     (when (<= (abs (- n m)) limit)
+       (loop [i 0
+              ^ints previous (int-array (range (inc m)))]
+         (if (= i n)
+           (let [d (long (aget previous m))]
+             (when (<= d limit) d))
+           (let [current (int-array (inc m))]
+             (aset current 0 (int (inc i)))
+             (when (<= (next-row previous current (aget xs i) ys) limit)
+               (recur (inc i) current)))))))))
+
+(defn closest
+  "The candidates, strings, nearest to target by `edit-distance`, nearest
+   first and in their given order among equals: the names to offer after
+   an unknown command, option or book. A candidate is near when it lies
+   within :max-distance edits (by default a third of target's code
+   points, at least 1), and at most :limit (3 by default) are returned.
+   A candidate whose length alone puts it out of reach costs nothing, so
+   only target is bounded by `max-similarity-code-points`. Refuses
+   options that are not a map of those keys with non-negative int values
+   with ::invalid-options."
+  ([target candidates] (closest target candidates nil))
+  ([target candidates opts]
+   (when-not (or (nil? opts) (map? opts))
+     (refuse! ::invalid-options "the options must be a map" {}))
+   (when-let [unknown (seq (remove #{:max-distance :limit} (keys opts)))]
+     (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
+   (when-not (string? target)
+     (refuse! ::invalid-options "the target must be a string" {}))
+   (let [n (alength (code-points target))
+         {:keys [max-distance limit]} (merge {:max-distance (max 1 (quot n 3)) :limit 3} opts)]
+     (doseq [[k v] {:max-distance max-distance :limit limit}]
+       (when-not (and (int? v) (<= 0 (long v) Integer/MAX_VALUE))
+         (refuse! ::invalid-options (str k " must be an int from 0 to Integer/MAX_VALUE") {:option k})))
+     (->> candidates
+          (keep-indexed (fn [i c]
+                          (when-not (string? c)
+                            (refuse! ::invalid-options "every candidate must be a string" {}))
+                          (when (<= (abs (- n (.codePointCount ^String c 0 (.length ^String c)))) (long max-distance))
+                            (when-let [d (edit-distance target c max-distance)]
+                              [d i c]))))
+          (sort-by (fn [[d i]] [d i]))
+          (take limit)
+          (mapv peek)))))
+
+(defn jaccard
+  "The Jaccard similarity of the sets a and b: the size of their
+   intersection over the size of their union, from 0.0 (nothing shared)
+   to 1.0 (equal). Two empty sets share nothing and give 0.0. Tokenizing
+   text into such sets (which words count, which spellings are one) is
+   the caller's."
+  [a b]
+  (let [a (set a)
+        b (set b)
+        union (count (into a b))]
+    (if (zero? union)
+      0.0
+      (/ (double (count (filter #(contains? a %) b))) union))))

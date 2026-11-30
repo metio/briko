@@ -44,12 +44,16 @@
 
    Nothing here prints or exits; the caller decides what a refusal does.
    Every refusal is an ex-info whose data carries a stable :type, one of
-   `refusal-types`, and `:option` or `:command` naming what it refuses.
+   `refusal-types`, and `:option` or `:command` naming what it refuses;
+   an unknown option or command also carries `:suggestions`, the spec's
+   names nearest to it (`briko.text/closest`), when any is near, and the
+   message offers them.
    No refusal message or data carries an option value, so a secret given
    on the command line never reaches a log through a refusal. The help
    text prints the `:default` values of the spec and nothing the user
    typed."
-  (:require [clojure.string :as str]))
+  (:require [briko.text :as text]
+            [clojure.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -64,12 +68,23 @@
   (throw (ex-info message (assoc data :type type))))
 
 (defn- printable
-  "s with every character outside printable ASCII written as ? and cut to
-   64 characters, for naming user input in a refusal without letting it
-   steer a terminal."
-  [^String s]
-  (let [clean (str/replace s #"[^\x21-\x7e]" "?")]
-    (if (< 64 (count clean)) (str (subs clean 0 64) "...") clean)))
+  "s as `briko.text/excerpt` writes it, one printable line of at most 64
+   columns, for naming user input in a refusal without letting it steer a
+   terminal."
+  [s]
+  (text/excerpt s {:max-columns 64}))
+
+(defn- suggestion
+  "The message tail and data that offer the names nearest to token among
+   names (`briko.text/closest`): [\"; did you mean a or b?\" {:suggestions
+   [a b]}], or [nil {}] when none is near. The names come from the spec,
+   so only they, never the typed token, are named in full. A token
+   longer than 256 characters is not compared."
+  [token names]
+  (let [near (when (<= (count token) 256) (text/closest token (sort names) {:limit 3}))]
+    (if (seq near)
+      [(str "; did you mean " (str/join " or " near) "?") {:suggestions near}]
+      [nil {}])))
 
 ;; --- the spec -----------------------------------------------------------------
 
@@ -184,7 +199,9 @@
         head (if i (subs token 0 i) token)
         negated (when-not (contains? (:tokens idx) head) (get (:negations idx) head))
         option (or (get (:tokens idx) head) negated
-                   (refuse! ::unknown-option (str "unknown option " (printable head)) {:option (printable head)}))
+                   (let [[tail data] (suggestion head (concat (keys (:tokens idx)) (keys (:negations idx))))]
+                     (refuse! ::unknown-option (str "unknown option " (printable head) tail)
+                              (assoc data :option (printable head)))))
         flag (long-form option)
         k (:name option)]
     (when (and (contains? (:opts state) k) (not (:repeat? option)))
@@ -214,7 +231,9 @@
   [idx state token]
   (if (and (:commands idx) (nil? (:command state)))
     (let [command (or (get (:commands idx) token)
-                      (refuse! ::unknown-command (str "unknown command " (printable token)) {:command (printable token)}))]
+                      (let [[tail data] (suggestion token (keys (:commands idx)))]
+                        (refuse! ::unknown-command (str "unknown command " (printable token) tail)
+                                 (assoc data :command (printable token)))))]
       (assoc state :command token :pass-through? (boolean (:pass-through? command))))
     (cond-> (update state :args conj token)
       (:pass-through? state) (assoc :options? false))))
@@ -263,24 +282,14 @@
 ;; --- help ---------------------------------------------------------------------
 
 (defn- wrap
-  "The words of text as lines of at most width characters, a word longer
-   than width alone on its line."
+  "The words of text, line breaks included, as one paragraph wrapped by
+   `briko.text/wrap` to lines of at most width terminal columns, a word
+   wider than width alone on its line; no lines for blank text."
   [text width]
   (let [words (remove str/blank? (str/split (str/trim (str text)) #"\s+"))]
-    (persistent!
-     (reduce (fn [lines w]
-               (let [i (dec (count lines))
-                     line (when (<= 0 i) (nth lines i))]
-                 (if (and line (<= (+ (count line) 1 (count w)) width))
-                   (assoc! lines i (str line " " w))
-                   (conj! lines w))))
-             (transient [])
-             words))))
-
-(defn- pad
-  "s followed by spaces up to n characters."
-  [s n]
-  (str s (str/join (repeat (- n (count s)) " "))))
+    (if (seq words)
+      (text/wrap (str/join " " words) width)
+      [])))
 
 (defn- table
   "The lines of rows ([left description] ...) as a two-column table
@@ -288,17 +297,17 @@
    too wide for the description column puts its description on the
    lines below."
   [rows width]
-  (let [widest (reduce max 0 (map (comp count first) rows))
+  (let [widest (reduce max 0 (map (comp text/columns first) rows))
         column (min (+ 2 widest 2) (max 8 (quot width 2)))
         room (max 1 (- width column))
-        indent (pad "" column)]
+        indent (text/pad "" column)]
     (mapcat (fn [[left desc]]
               (let [head (str "  " left)
                     lines (wrap desc room)]
                 (cond
                   (empty? lines) [head]
-                  (<= (+ (count head) 2) column) (cons (str (pad head column) (first lines))
-                                                       (map #(str indent %) (rest lines)))
+                  (<= (+ (text/columns head) 2) column) (cons (str (text/pad head column) (first lines))
+                                                              (map #(str indent %) (rest lines)))
                   :else (cons head (map #(str indent %) lines)))))
             rows)))
 
@@ -314,7 +323,7 @@
         value (when-not (switch? option)
                 (str " " (or (:ref option) (str/upper-case (name (:name option))))
                      (when (:repeat? option) "...")))]
-    [(str (pad aliases alias-width) flag value)
+    [(str (text/pad aliases alias-width) flag value)
      (str/join " " (remove str/blank? [(:desc option)
                                        (when (:repeat? option) "(repeatable)")
                                        (when (and (contains? option :default) (not (switch? option)))
@@ -330,13 +339,13 @@
    it. A word longer than the width keeps its line to itself.
 
    Refuses a spec `parse` would refuse (::invalid-spec) and a width that
-   is not a positive integer (::invalid-width)."
+   is not an int from 1 to Integer/MAX_VALUE (::invalid-width)."
   ([spec] (help spec {}))
   ([spec opts]
    (let [width (get opts :width 80)
          idx (index spec)
-         _ (when-not (and (int? width) (pos? width))
-             (refuse! ::invalid-width "the help width must be a positive integer" {}))
+         _ (when-not (and (int? width) (<= 1 (long width) Integer/MAX_VALUE))
+             (refuse! ::invalid-width "the help width must be an int from 1 to Integer/MAX_VALUE" {}))
          {:keys [usage notes]} spec
          options (:options idx)
          alias-width (reduce max 0 (map #(* 4 (count (:aliases %))) options))

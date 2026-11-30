@@ -297,21 +297,13 @@
          opts (git-options opts)]
      (process/run (into ["git"] args) (call-options args opts)))))
 
-(def ^:private excerpt-chars
-  "How many characters of stderr a ::failed refusal carries."
-  2000)
-
 (defn- excerpt
-  "The end of s, at most `excerpt-chars` of its characters, prefixed with
-   an ellipsis when cut, made one printable line by
-   `briko.text/printable`: escape sequences removed, line breaks turned
-   into spaces and every hidden code point written as \\uXXXX, so it
-   prints on a terminal without moving the cursor or hiding text."
+  "The end of s, where git says what went wrong, as `briko.text/excerpt`
+   writes it: one printable line of at most 2000 columns, an ellipsis
+   marking the cut, so it prints on a terminal without moving the cursor
+   or hiding text."
   [s]
-  (let [s (str/trim (str s))]
-    (if (> (count s) excerpt-chars)
-      (str "…" (text/printable (subs s (- (count s) excerpt-chars))))
-      (text/printable s))))
+  (text/excerpt s {:from :tail :max-columns 2000}))
 
 (defn git!
   "Runs git as `git` does and returns its stdout as it came, untrimmed,

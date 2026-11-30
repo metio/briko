@@ -57,7 +57,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (json/write-string {:a [1]} {:indent 2 :key-separator ": " :indent-arrays? true}) ;; => "{\n  \"a\": [\n    1\n  ]\n}"
 ```
 
-- `briko.text` prepares text for a terminal, as pure functions of strings. `strip-escapes` removes escape sequences (colours, cursor motion, OSC strings such as hyperlinks and clipboard writes, control strings), in their 7-bit and 8-bit forms. `printable` turns untrusted text into one safe line: sequences removed, line breaks and tabs turned into spaces, and every other hidden code point (`hidden?`, the set `briko.json` escapes) shown as a visible `\uXXXX`, so `admin\u200B` cannot pass for `admin`. `columns` measures the terminal columns a text takes, wide East Asian characters as two and combining marks and zero-width characters as none, erring wide where terminals disagree; `cut` and `elide` shorten a text to a width at grapheme cluster boundaries, `wrap` word-wraps it, `table` aligns rows, `printable-data` makes every string in a structure printable and cut, and `paint` wraps text in an SGR colour.
+- `briko.text` prepares text for a terminal, as pure functions of strings. `strip-escapes` removes escape sequences (colours, cursor motion, OSC strings such as hyperlinks and clipboard writes, control strings), in their 7-bit and 8-bit forms. `printable` turns untrusted text into one safe line: sequences removed, line breaks and tabs turned into spaces, and every other hidden code point (`hidden?`, the set `briko.json` escapes) shown as a visible `\uXXXX`, so `admin\u200B` cannot pass for `admin`. `columns` measures the terminal columns a text takes, wide East Asian characters as two and combining marks and zero-width characters as none, erring wide where terminals disagree; `cut` and `elide` shorten a text to a width at grapheme cluster boundaries, `wrap` word-wraps it, `pad` fills it to a width, `table` aligns rows, `printable-data` makes every string in a structure printable and cut, and `paint` wraps text in an SGR colour. `excerpt` turns untrusted text (a program's stderr, a server's answer, a banner) into one printable line for a message: its head, its tail, or its first or last non-blank line, cut to a number of columns with `…` marking every cut, reading only a bounded window of the text. `duration-text` and `bytes-text` write durations (`1d 4h`, never rounded up) and sizes (`1.5 KiB`, or SI units with `:base 1000`) the same in every locale. `edit-distance` is a Levenshtein distance over code points that stops past a bound, `closest` picks the near names to offer after a typo, and `jaccard` compares token sets.
 
 ```clojure
 (require '[briko.text :as text])
@@ -67,6 +67,10 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (text/cut "a long description" 8)                    ;; => "a long …"
 (text/elide "sha256-0123456789abcdef" 11)            ;; => "sha25…bcdef"
 (text/table [["NAME" :name] ["SIZE" :size]] [{:name "a" :size 1}])  ;; => ["NAME  SIZE" "a     1"]
+(text/excerpt stderr {:from :tail :max-columns 200})  ;; => "…fatal: repository not found"
+(text/duration-text 5400000)                          ;; => "1h 30m"
+(text/bytes-text 1536)                                ;; => "1.5 KiB"
+(text/closest "statsu" ["status" "deploy"])           ;; => ["status"]
 ```
 
 - `briko.process` runs a program as an argv, never through a shell, within a deadline (60 s by default) and with stdout and stderr captured up to a byte limit (1 MiB and 64 KiB). It never throws for a program that cannot be started (exit 127) or that overruns its deadline (exit 124, after its process tree was killed). Its output travels through named pipes, so `mkfifo` must be on the PATH; a run that finds none answers 127. On a JVM with native access enabled for briko (`--enable-native-access=ALL-UNNAMED`, Java 22 or later), the pipes are created in process through `mkfifo(3)` instead, which saves starting a program per run; without it the JVM would print a warning on the first call, so briko then uses the program.
@@ -345,12 +349,13 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (lru/through c k #(expensive k) {:keep? :ok?})
 ```
 
-- `briko.utf8` decodes bytes as UTF-8 strictly: `decode` returns nil for malformed input instead of replacing it.
+- `briko.utf8` decodes bytes as UTF-8 strictly: `decode` returns nil for malformed input instead of replacing it. `encoded-length` counts the bytes a string takes in UTF-8 without encoding it on the JVM, and answers -1 for a string holding a surrogate standing alone, which no UTF-8 can carry; briko's `:max-bytes` limits measure with it.
 
 ```clojure
 (require '[briko.utf8 :as utf8])
 
 (utf8/decode (byte-array [0x61 -1]))  ;; => nil
+(utf8/encoded-length "Größe")         ;; => 7
 ```
 
 - `briko.skill-manifest` encodes, signs and verifies the `skill-manifest-v1` manifest of an agent skill served through the MCP Skills extension. A manifest names one skill, lists its SKILL.md, and holds only `skill://` URIs without `.` or `..` segments. The signature namespace and the size limits are arguments of every call. A `:malformed` verdict carries a stable `:code` from `malformed-codes` beside its human-readable `:reason`, so a caller branches on the code.
@@ -407,7 +412,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   (map first (fake/steps ops)))                            ; => (:write :force :link :force-directory)
 ```
 
-- `briko.tar` reads tar archives that may come from anywhere, plain or gzip-compressed (detected by magic): ustar, GNU long names and sparse files, and pax headers. `reduce-entries` and `entries` give the members as data over an InputStream or bytes, without touching a file system; `unpack!` writes them below an existing directory through `briko.fs`, so no member is written through a symbolic link or a file on its way. A name that is absolute or holds `..` or NUL, a symbolic link that could resolve outside the root (absolute, or with a `..` after another component or above the root), a hard link to anything but a file unpacked before it, devices, FIFOs and unknown entry types are refused, as is every type left out of `:types`. Caps hold by default and are checked from the headers before data is read: 20000 headers, 64 MiB in total, 16 MiB per entry and 4096-byte names (`defaults`). Every header checksum and a gzip stream's own checksum are verified, and an archive without its end-of-archive marker is refused as truncated. Permissions keep the rwx bits with the owner always able to read and write; owner, times, setuid, setgid and sticky bits are not restored.
+- `briko.tar` reads tar archives that may come from anywhere, plain or gzip-compressed (detected by magic): ustar, GNU long names and sparse files, and pax headers. `reduce-entries` and `entries` give the members as data over an InputStream or bytes, without touching a file system; `unpack!` writes them below an existing directory through `briko.fs`, so no member is written through a symbolic link or a file on its way. A name that is not valid UTF-8, is absolute or holds `..` or NUL, a symbolic link that could resolve outside the root (absolute, or with a `..` after another component or above the root), a hard link to anything but a file unpacked before it, devices, FIFOs and unknown entry types are refused, as is every type left out of `:types`. Caps hold by default and are checked from the headers before data is read: 20000 headers, 64 MiB in total, 16 MiB per entry and 4096-byte names (`defaults`). Every header checksum and a gzip stream's own checksum are verified, and an archive without its end-of-archive marker is refused as truncated. Permissions keep the rwx bits with the owner always able to read and write; owner, times, setuid, setgid and sticky bits are not restored.
 
 ```clojure
 (require '[briko.tar :as tar])
@@ -517,7 +522,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (concurrent/values {:pods #(get-pods ctx) :events #(get-events ctx)}) ;; => {:pods … :events …}
 ```
 
-- `briko.cli` parses a command line from one spec and renders the help text from the same spec, so the two cannot drift. Each option is declared once: name, single-letter `:aliases`, valued or a switch (`:coerce :boolean`), coercion (`:string`, `:long`, or a function, set or map), `:repeat?`, `:default`, `:desc` and a `:ref` placeholder. `parse` reads options anywhere among the positionals; a valued option takes `--name=value` or the next token unless that token looks like an option, `--no-name` turns a switch off, `--` ends the options and a lone `-` is a positional. With `:commands`, the first positional names the command, and a `:pass-through?` command hands on everything from its first argument unread. Unknown options and commands, a missing value, a value given to a switch, a repeated option and a value its coercion refuses are refused with a stable `:type`; no refusal carries an option value. `help` wraps to the width the caller passes, such as `briko.terminal/width`. Nothing prints or exits.
+- `briko.cli` parses a command line from one spec and renders the help text from the same spec, so the two cannot drift. Each option is declared once: name, single-letter `:aliases`, valued or a switch (`:coerce :boolean`), coercion (`:string`, `:long`, or a function, set or map), `:repeat?`, `:default`, `:desc` and a `:ref` placeholder. `parse` reads options anywhere among the positionals; a valued option takes `--name=value` or the next token unless that token looks like an option, `--no-name` turns a switch off, `--` ends the options and a lone `-` is a positional. With `:commands`, the first positional names the command, and a `:pass-through?` command hands on everything from its first argument unread. Unknown options and commands (offering the spec's nearest names through `briko.text/closest`), a missing value, a value given to a switch, a repeated option and a value its coercion refuses are refused with a stable `:type`; no refusal carries an option value. `help` wraps to the width the caller passes, such as `briko.terminal/width`, counting terminal columns through `briko.text`. Nothing prints or exits.
 
 ```clojure
 (require '[briko.cli :as cli])

@@ -192,4 +192,6 @@
     (is (= ::text/invalid-columns (refusal #(text/table bad [{:a 1}]))) (pr-str bad)))
   (doseq [bad [nil "" "31m" "1;" "31;\u001b]0;x" "1234" 31 (str/join ";" (repeat 17 "1"))]]
     (is (= ::text/invalid-sgr (refusal #(text/paint "x" bad))) (pr-str bad)))
-  (is (= #{::text/invalid-width ::text/invalid-columns ::text/invalid-sgr} text/refusal-types)))
+  (is (= #{::text/invalid-width ::text/invalid-columns ::text/invalid-sgr ::text/invalid-options
+           ::text/invalid-number ::text/too-long}
+         text/refusal-types)))

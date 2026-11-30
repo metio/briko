@@ -218,23 +218,14 @@
 
 ;; Refusals
 
-(def ^:private max-excerpt
-  "The most code points of a body an excerpt keeps."
-  200)
-
 (defn- excerpt
-  "The start of body, bytes read as UTF-8, as one line for a message: cut
-   to `max-excerpt` code points with … marking the cut, then made safe to
-   print by `briko.text/printable`, which removes escape sequences, turns
-   runs of whitespace into one space and writes every hidden code point as
-   \\uXXXX."
+  "The start of body, bytes read as UTF-8 with malformed bytes replaced,
+   as `briko.text/excerpt` writes it: one printable line of at most 200
+   columns, … marking the cut, escape sequences removed, runs of
+   whitespace turned into one space and every hidden code point written
+   as \\uXXXX."
   [^bytes body]
-  (let [text (String. body StandardCharsets/UTF_8)
-        n (.codePointCount text 0 (count text))
-        cut (if (< max-excerpt n)
-              (str (subs text 0 (.offsetByCodePoints text 0 (int max-excerpt))) "…")
-              text)]
-    (text/printable cut)))
+  (text/excerpt (String. body StandardCharsets/UTF_8) {:max-columns 200}))
 
 (defn- status-type
   "The refusal :type of an answer with status and headers."
