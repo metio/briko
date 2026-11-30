@@ -28,7 +28,11 @@
    `write-string` is the other direction: EDN text that read-string reads
    back to an equal value, printed the same whatever print vars the
    calling thread binds, with every hidden code point (briko.json/hidden?)
-   escaped, and refusing anything EDN cannot carry.
+   escaped, and refusing anything EDN cannot carry. `write-pretty` writes
+   the same text laid out over lines at a width, for files people read
+   and diff. Both relax a refusal only when the caller asks (see
+   `write-defaults`), so a writer that needs records, ratios or
+   unreadable names says so at the call.
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    the keywords in `refusal-types`, so a caller can branch on it without
@@ -402,6 +406,8 @@
   [x]
   (cond
     (nil? x) "nil"
+    ;; type, since babashka gives every record one class
+    (record? x) (str "a record " (type x))
     (map? x) "a map"
     (vector? x) "a vector"
     (set? x) "a set"
@@ -565,22 +571,43 @@
         (and (= v x) (identical? eof (edn/read opts in))))
       (catch Exception _ false))))
 
-(defn- name-text
-  "The text of the keyword or symbol x, refusing one the reader would not
-   read back as x, or that holds a hidden code point, for which EDN has
-   no escape. known is a volatile set of names already checked in this
-   write."
-  ^String [x known]
-  (let [text (str x)]
-    (when-not (contains? @known x)
-      (when-not (and (= text (json/escape-hidden text))
-                     (token-shaped? text)
-                     (reads-back? text x))
+(defn- readable-name?
+  "Whether the keyword or symbol x prints as text the reader reads back as
+   x and that holds no hidden code point, for which EDN has no escape.
+   known is a volatile set of names already found readable in this write."
+  [x known]
+  (or (contains? @known x)
+      (let [text (str x)]
+        (when (and (= text (json/escape-hidden text))
+                   (token-shaped? text)
+                   (reads-back? text x))
+          (vswap! known conj x)
+          true))))
+
+(def ^:private name-rebuilders
+  "The function rebuilding a keyword or symbol of each kind from the text
+   a tagged name carries: the keyword's text without its colon, the
+   symbol's text."
+  {:keyword keyword :symbol symbol})
+
+(defn- name-node
+  "The text of the keyword or symbol x, which sits inside depth frames.
+   A name that does not read back is written as the tag :name-tags names
+   for its kind over its text as a string, when the caller named one and
+   the tag's reader rebuilds exactly x from that string, and refused with
+   ::unreadable-name otherwise."
+  ^String [x ^long depth {:keys [known name-tags]}]
+  (if (readable-name? x known)
+    (str x)
+    (let [kind (if (keyword? x) :keyword :symbol)
+          tag (get name-tags kind)
+          text (if (keyword? x) (subs (str x) 1) (str x))]
+      (when-not (and tag (= x ((name-rebuilders kind) text)))
         (refuse! ::unreadable-name
-                 (str "a " (if (keyword? x) "keyword" "symbol") " does not print as EDN that reads back as itself")
-                 {:kind (if (keyword? x) :keyword :symbol)}))
-      (vswap! known conj x))
-    text))
+                 (str "a " (name kind) " does not print as EDN that reads back as itself")
+                 {:kind kind}))
+      (frame! depth)
+      (str "#" tag " " (string-literal text)))))
 
 (defn- double-text
   "The EDN text of the double d: ##NaN, ##Inf or ##-Inf, each a frame
@@ -593,16 +620,17 @@
     :else (Double/toString d)))
 
 (defn- number-text
-  "The EDN text of the number x as Clojure prints it. Refuses ratios and
-   floats, which EDN cannot carry exactly, and a literal longer than the
-   reader's default :max-number-chars."
-  ^String [x ^long depth]
+  "The EDN text of the number x as Clojure prints it. Refuses floats,
+   which EDN cannot carry exactly, ratios unless ratios? is true, and a
+   literal longer than the reader's default :max-number-chars."
+  ^String [x ^long depth ratios?]
   (let [text (cond
                (or (instance? Long x) (instance? Integer x) (instance? Short x) (instance? Byte x)
                    (instance? BigInteger x)) (str x)
                (instance? clojure.lang.BigInt x) (str x "N")
                (instance? Double x) (double-text x depth)
                (instance? BigDecimal x) (str x "M")
+               (and ratios? (ratio? x)) (str x)
                :else (not-edn! x))
         limit (long (:max-number-chars defaults))]
     (when (> (.length ^String text) limit)
@@ -623,6 +651,19 @@
       (refuse! ::not-edn "an #inst cannot represent this date" {:class "java.util.Date"}))
     (str "#inst \"" text "\"")))
 
+;; A write first turns the value into a tree of nodes: a string is an
+;; atom's text, a map with :open, :close, :items and :length is a
+;; collection, whose :items are nodes or, when :pairs? is true, [key
+;; value] pairs of nodes. Every check runs while the tree is built, so
+;; both layouts refuse the same values, and :length lets the pretty
+;; layout decide whether a collection fits on the rest of a line without
+;; writing it twice.
+
+(defn- node-length
+  "The length of node n written on one line."
+  ^long [n]
+  (if (string? n) (.length ^String n) (long (:length n))))
+
 (defn- separated!
   "Calls (f x) for every x of xs, appending sep to sb between two calls."
   [^StringBuilder sb ^String sep xs f]
@@ -632,34 +673,204 @@
       (.append sb sep)
       (f x))))
 
-(defn- emit!
-  "Appends the EDN text of x, which sits inside depth frames, to sb."
-  [^StringBuilder sb x ^long depth known]
+(defn- flat!
+  "Appends node n to sb on one line, as write-string writes it."
+  [^StringBuilder sb n]
+  (if (string? n)
+    (.append sb ^String n)
+    (let [{:keys [^String open ^String close items pairs?]} n]
+      (.append sb open)
+      (if pairs?
+        (separated! sb ", " items (fn [[k v]] (flat! sb k) (.append sb " ") (flat! sb v)))
+        (separated! sb " " items (fn [item] (flat! sb item))))
+      (.append sb close))))
+
+(defn- flat-text
+  "Node n written on one line."
+  ^String [n]
+  (if (string? n)
+    n
+    (let [sb (StringBuilder.)]
+      (flat! sb n)
+      (str sb))))
+
+(defn- distinct-texts!
+  "Refuses nodes, of a map's keys or a set's elements, when two of them
+   write the same text, which would read back as a duplicate. Only a
+   record written as a map writes the same text as another value."
+  [nodes]
+  (let [texts (map flat-text nodes)]
+    (when-not (or (empty? texts) (apply distinct? texts))
+      (refuse! ::not-edn "a record written as a map would read back as a duplicate key or element"
+               {:class "clojure.lang.IRecord"}))))
+
+(defn- seq-node
+  "The node of a collection whose item nodes are items, between open and
+   close."
+  [^String open ^String close items]
+  {:open open :close close :items items
+   :length (+ (.length open) (.length close)
+              (max 0 (dec (count items)))
+              (long (reduce + 0 (map node-length items))))})
+
+(declare node)
+
+(defn- map-node
+  "The node of the map entries of x, which sits inside depth frames, in
+   their own order, or ordered by the text of their keys when
+   :sort-keys? is true."
+  [x ^long depth {:keys [sort-keys? records] :as ctx}]
+  (frame! depth)
   (let [inner (inc depth)
-        item! (fn [item] (emit! sb item inner known))
-        items! (fn [^String open xs ^String close]
-                 (frame! depth)
-                 (.append sb open)
-                 (separated! sb " " xs item!)
-                 (.append sb close))]
+        pairs (mapv (fn [[k v]] [(node k inner ctx) (node v inner ctx)]) x)
+        _ (when (= :as-maps records) (distinct-texts! (map first pairs)))
+        pairs (if sort-keys?
+                (vec (sort-by (comp flat-text first) pairs))
+                pairs)]
+    {:open "{" :close "}" :items pairs :pairs? true
+     :length (+ 2
+                (* 2 (max 0 (dec (count pairs))))
+                (long (reduce + 0 (map (fn [[k v]] (+ 1 (node-length k) (node-length v))) pairs))))}))
+
+(defn- node
+  "The node of x, which sits inside depth frames, written under the
+   options of ctx."
+  [x ^long depth ctx]
+  (let [items (fn [xs] (frame! depth) (mapv #(node % (inc depth) ctx) xs))]
     (cond
-      (nil? x) (.append sb "nil")
-      (boolean? x) (.append sb (if x "true" "false"))
-      (string? x) (.append sb (string-literal x))
-      (or (keyword? x) (symbol? x)) (.append sb (name-text x known))
-      (char? x) (.append sb (char-literal x))
-      (number? x) (.append sb (number-text x depth))
-      (instance? UUID x) (do (frame! depth) (.append sb (str "#uuid \"" x "\"")))
-      (= Date (class x)) (.append sb (instant-text x depth))
-      (record? x) (not-edn! x)
-      (map? x) (do (frame! depth)
-                   (.append sb "{")
-                   (separated! sb ", " x (fn [[k v]] (item! k) (.append sb " ") (item! v)))
-                   (.append sb "}"))
-      (vector? x) (items! "[" x "]")
-      (set? x) (items! "#{" x "}")
-      (seq? x) (items! "(" x ")")
+      (nil? x) "nil"
+      (boolean? x) (if x "true" "false")
+      (string? x) (string-literal x)
+      (or (keyword? x) (symbol? x)) (name-node x depth ctx)
+      (char? x) (char-literal x)
+      (number? x) (number-text x depth (:ratios? ctx))
+      (instance? UUID x) (do (frame! depth) (str "#uuid \"" x "\""))
+      (= Date (class x)) (instant-text x depth)
+      (record? x) (if (= :as-maps (:records ctx)) (map-node x depth ctx) (not-edn! x))
+      (map? x) (map-node x depth ctx)
+      (vector? x) (seq-node "[" "]" (items x))
+      (set? x) (let [elements (items x)]
+                 (when (= :as-maps (:records ctx)) (distinct-texts! elements))
+                 (seq-node "#{" "}" elements))
+      (seq? x) (seq-node "(" ")" (items x))
       :else (not-edn! x))))
+
+(defn- spaces
+  "A string of n spaces."
+  ^String [^long n]
+  (str/join (repeat n " ")))
+
+(defn- layout!
+  "Appends node n to sb starting at column col and returns the column
+   after it. A node that fits before width is written on one line;
+   otherwise each item of a collection goes on its own line, aligned
+   after the opening bracket, and a map's value follows its key."
+  ^long [^StringBuilder sb n ^long col ^long width]
+  (if (or (string? n) (<= (+ col (node-length n)) width))
+    (do (flat! sb n)
+        (+ col (node-length n)))
+    (let [{:keys [^String open ^String close items pairs?]} n
+          inner (+ col (.length open))
+          indent (spaces inner)]
+      (.append sb open)
+      (loop [items (seq items)
+             first? true
+             c inner]
+        (if items
+          (do (when-not first?
+                (.append sb "\n")
+                (.append sb indent))
+              (let [item (first items)
+                    end (if pairs?
+                          (let [[k v] item
+                                after-key (layout! sb k inner width)]
+                            (.append sb " ")
+                            (layout! sb v (inc after-key) width))
+                          (layout! sb item inner width))]
+                (recur (next items) false end)))
+          (do (.append sb close)
+              (+ c (.length close))))))))
+
+;; Options of the write
+
+(def write-defaults
+  "The options a write uses where the caller gives none.
+
+   - :records, what a record becomes: :refuse, or :as-maps to write it
+     as the map of its fields, which reads back as a plain map: :refuse.
+   - :ratios?, whether a ratio is written as a ratio literal such as
+     1/2, which clojure.edn and `read-string` read back exactly but the
+     EDN specification does not define: false.
+   - :name-tags, a map from :keyword and :symbol to a namespaced tag
+     symbol: a keyword or symbol that would not read back as itself is
+     written as that tag over its text as a string, read back by the
+     readers `name-readers` makes from the same map: nil, so such a name
+     is refused.
+
+   `write-pretty` also takes:
+
+   - :width, the column a line should not pass, a positive int: 80.
+   - :sort-keys?, whether a map's entries are ordered by the text of
+     their keys instead of the map's own order: false."
+  {:records :refuse
+   :ratios? false
+   :name-tags nil
+   :width 80
+   :sort-keys? false})
+
+(defn- tag-symbol?
+  "Whether x is a namespaced symbol that writes as a tag and reads back."
+  [x]
+  (and (symbol? x)
+       (some? (namespace x))
+       (readable-name? x (volatile! #{}))))
+
+(def ^:private write-option-checks
+  {:records [#{:refuse :as-maps} ":refuse or :as-maps"]
+   :ratios? [boolean? "a boolean"]
+   :name-tags [(fn [m]
+                 (or (nil? m)
+                     (and (map? m)
+                          (seq m)
+                          (every? #{:keyword :symbol} (keys m))
+                          (every? tag-symbol? (vals m))
+                          (apply distinct? (vals m)))))
+               "nil or a map from :keyword and :symbol to distinct namespaced tag symbols"]
+   :width [(partial pos-int-below? Integer/MAX_VALUE) "a positive int"]
+   :sort-keys? [boolean? "a boolean"]})
+
+(defn- write-options
+  "opts merged over `write-defaults`, refusing opts that are not a map, a
+   key outside allowed and a value that fails its check."
+  [opts allowed]
+  (when-not (or (nil? opts) (map? opts))
+    (refuse! ::invalid-options "the options must be a map" {}))
+  (when-let [unknown (seq (remove allowed (keys opts)))]
+    (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
+  (let [opts (merge write-defaults opts)]
+    (doseq [k allowed
+            :let [[valid? wanted] (write-option-checks k)]]
+      (when-not (valid? (get opts k))
+        (refuse! ::invalid-options (str k " must be " wanted) {:option k})))
+    (assoc opts :known (volatile! #{}))))
+
+(defn name-readers
+  "The reader functions for the tags of `name-tags`, the :name-tags option
+   of a write, as a map for the :readers option of `read-string`: each
+   rebuilds the keyword or symbol from the string the write put under its
+   tag, and refuses anything but a string. Refuses name-tags that the
+   write would refuse with ::invalid-options."
+  [name-tags]
+  (when-not ((first (write-option-checks :name-tags)) name-tags)
+    (refuse! ::invalid-options (str ":name-tags must be " (second (write-option-checks :name-tags))) {:option :name-tags}))
+  (into {}
+        (map (fn [[kind tag]]
+               (let [rebuild (name-rebuilders kind)]
+                 [tag (fn [text]
+                        (if (string? text)
+                          (rebuild text)
+                          (throw (ex-info (str "#" tag " takes a string") {}))))])))
+        name-tags))
 
 (defn write-string
   "x as EDN text that `read-string` reads back to an equal value, given
@@ -683,8 +894,42 @@
    deeper than the reader's default :max-depth; and with
    ::number-too-long a number longer than its default :max-number-chars.
    The text is not held to :max-bytes; a caller reading it back names the
-   limit that fits."
-  ^String [x]
-  (let [sb (StringBuilder.)]
-    (emit! sb x 0 (volatile! #{}))
-    (str sb)))
+   limit that fits.
+
+   opts relax three refusals, each only when asked (see `write-defaults`):
+   :records :as-maps writes a record as the map of its fields, so the text
+   reads back equal to x with every record replaced by its map, and
+   refuses with ::not-edn a map or set where that would read back as a
+   duplicate; :ratios? true writes ratios; :name-tags writes an
+   unreadable keyword or symbol under a tag that `name-readers` reads
+   back. A name that tag could not rebuild exactly, such as a symbol
+   whose namespace holds a slash, stays refused."
+  (^String [x] (write-string x nil))
+  (^String [x opts]
+   (let [sb (StringBuilder.)]
+     (flat! sb (node x 0 (write-options opts #{:records :ratios? :name-tags})))
+     (str sb))))
+
+(defn write-pretty
+  "x as EDN text laid out over lines, ending with one newline, for files
+   that people read and diff and programs read back: accepts, escapes and
+   refuses exactly what `write-string` does with the same opts, and
+   `read-string` reads the text back to the same value.
+
+   The layout depends only on x and opts, never on print vars. A
+   collection that fits before :width is written on one line as
+   write-string writes it; otherwise each of its items goes on its own
+   line, aligned one column after its opening bracket, and each value of
+   a map follows its key on the key's line. A line passes :width only
+   where a key, string or other atom is too long to fit, since atoms are
+   never broken. A map keeps its own entry order (array maps and sorted
+   maps write in the order they hold), or with :sort-keys? true is
+   ordered by the text of its keys, which orders keys of any type
+   without comparing them."
+  (^String [x] (write-pretty x nil))
+  (^String [x opts]
+   (let [opts (write-options opts #{:records :ratios? :name-tags :width :sort-keys?})
+         sb (StringBuilder.)]
+     (layout! sb (node x 0 opts) 0 (:width opts))
+     (.append sb "\n")
+     (str sb))))
