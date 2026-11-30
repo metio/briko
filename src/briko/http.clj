@@ -135,6 +135,7 @@
    info, header values and response bodies never appear in a refusal's
    message or data, so a token in any of them stays out of logs."
   (:require [babashka.fs :as fs]
+            [briko.compress :as compress]
             [briko.fs :as bfs]
             [briko.net :as net]
             [clojure.string :as str])
@@ -151,7 +152,6 @@
            (java.time Duration)
            (java.util.concurrent Semaphore TimeUnit)
            (java.util.concurrent.atomic AtomicLong)
-           (java.util.zip GZIPInputStream InflaterInputStream)
            (javax.net.ssl SSLContext TrustManagerFactory)))
 
 (set! *warn-on-reflection* true)
@@ -751,18 +751,12 @@
   ^IOException [f ^Throwable cause]
   (IOException. (str "the body failed: " f) (ex-info "the body failed" {::failure f} cause)))
 
-(defn- counted
-  "The stream in, refusing with ::too-large once more than max-bytes
-   bytes were read from it. A failure of in itself is rethrown tagged
-   with the failure it stands for, so that the decoder above it can tell
+(defn- tagged
+  "The stream in, a response body, whose own failures are rethrown tagged
+   with the failure they stand for, so that the decoder above it can tell
    a broken connection from a body that does not decode."
-  ^InputStream [^InputStream in max-bytes]
-  (let [total (AtomicLong. 0)
-        add! (fn [^long n]
-               (when (and (pos? n) (< (long max-bytes) (.addAndGet total n)))
-                 (throw (body-failure ::too-large nil)))
-               n)
-        guarded (fn [f]
+  ^InputStream [^InputStream in]
+  (let [guarded (fn [f]
                   (try (f)
                        (catch IOException e
                          (throw (if (some #(::failure (ex-data %)) (causes e))
@@ -770,38 +764,45 @@
                                   (body-failure (failure-of e) e))))))]
     (proxy [InputStream] []
       (read
-        ([] (let [b (long (guarded #(.read in)))] (when-not (neg? b) (add! 1)) b))
-        ([bs] (add! (long (guarded #(.read in ^bytes bs)))))
-        ([bs off len] (add! (long (guarded #(.read in ^bytes bs (int off) (int len)))))))
+        ([] (guarded #(.read in)))
+        ([bs] (guarded #(.read in ^bytes bs)))
+        ([bs off len] (guarded #(.read in ^bytes bs (int off) (int len)))))
+      (available [] (guarded #(.available in)))
       (close [] (.close in)))))
 
 (defn- decoding
-  "A stream of the bytes in decodes to, made by (decoder in) on the first
-   read, on the thread that reads the body, since a GZIPInputStream reads
-   its header when it is built. A failure that does not come from in is
-   refused with ::bad-encoding."
-  ^InputStream [^InputStream in decoder]
-  (let [state (volatile! nil)
-        dec (fn [] (or @state (vreset! state (decoder in))))
+  "A stream of the bytes the body in decodes to as format, one of
+   briko.compress/formats, by briko.compress/decoding-input over at most
+   max-bytes encoded bytes. The decoded bytes are bounded by the reader
+   of the body, so no decoded cap is set here. A refusal of
+   briko.compress becomes the failure it stands for: ::too-large past
+   max-bytes, ::bad-encoding for data that does not decode."
+  ^InputStream [^InputStream in format max-bytes]
+  (let [decoded (compress/decoding-input (compress/bounded-input (tagged in) max-bytes) format
+                                         {:max-bytes nil :max-ratio nil})
         guarded (fn [f]
                   (try (f)
-                       (catch IOException e
-                         (throw (if (some #(::failure (ex-data %)) (causes e))
-                                  e
-                                  (body-failure ::bad-encoding e))))))]
+                       (catch clojure.lang.ExceptionInfo e
+                         (throw (if (compress/refusal? e)
+                                  (body-failure (if (= ::compress/too-large (:type (ex-data e)))
+                                                  ::too-large
+                                                  ::bad-encoding)
+                                                e)
+                                  e)))))]
     (proxy [InputStream] []
       (read
-        ([] (guarded #(.read ^InputStream (dec))))
-        ([bs] (guarded #(.read ^InputStream (dec) ^bytes bs)))
-        ([bs off len] (guarded #(.read ^InputStream (dec) ^bytes bs (int off) (int len)))))
-      (close [] (.close in)))))
+        ([] (guarded #(.read decoded)))
+        ([bs] (guarded #(.read decoded ^bytes bs)))
+        ([bs off len] (guarded #(.read decoded ^bytes bs (int off) (int len)))))
+      (available [] (guarded #(.available decoded)))
+      (close [] (.close decoded)))))
 
-(def ^:private decoders
-  "Content-Encoding value -> function from the encoded stream to the
-   decoded one. `deflate` is the zlib format RFC 9110 names."
-  {"gzip" (fn [^InputStream in] (GZIPInputStream. in 8192))
-   "x-gzip" (fn [^InputStream in] (GZIPInputStream. in 8192))
-   "deflate" (fn [^InputStream in] (InflaterInputStream. in))})
+(def ^:private encodings
+  "Content-Encoding value -> the briko.compress format it names.
+   `deflate` is the zlib format RFC 9110 names."
+  {"gzip" :gzip
+   "x-gzip" :gzip
+   "deflate" :zlib})
 
 (defn- decoded
   "The response resp of a request to uri with its body decoded as its
@@ -814,15 +815,15 @@
   (let [encoding (some-> (first (get (:headers resp) "content-encoding")) str/trim str/lower-case)]
     (if (contains? #{nil "" "identity"} encoding)
       resp
-      (let [decoder (get decoders encoding)]
+      (let [format (get encodings encoding)]
         (check-declared! resp uri method max-bytes)
-        (when-not decoder
+        (when-not format
           (close-quietly (:body resp))
           (refuse! ::bad-encoding "the body has a Content-Encoding other than gzip and deflate"
                    {:url (redacted uri)}))
         (-> resp
             (update :headers dissoc "content-encoding" "content-length")
-            (assoc :body (decoding (counted (:body resp) max-bytes) decoder)))))))
+            (assoc :body (decoding (:body resp) format max-bytes)))))))
 
 (defn- accepting-encodings
   "The header pairs with Accept-Encoding: gzip, deflate, unless they name

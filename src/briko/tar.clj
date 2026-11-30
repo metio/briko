@@ -38,6 +38,7 @@
    `refusal-types`, and, where it concerns one, the :entry name. Refusals
    of briko.fs pass through `unpack!` unchanged."
   (:require [babashka.fs :as fs]
+            [briko.compress :as compress]
             [briko.fs :as bfs]
             [briko.utf8 :as utf8]
             [clojure.string :as str])
@@ -47,8 +48,7 @@
            (java.nio.channels FileChannel)
            (java.nio.charset StandardCharsets)
            (java.nio.file Files LinkOption OpenOption Path StandardOpenOption)
-           (java.nio.file.attribute FileAttribute PosixFilePermissions)
-           (java.util.zip GZIPInputStream)))
+           (java.nio.file.attribute FileAttribute PosixFilePermissions)))
 
 (set! *warn-on-reflection* true)
 
@@ -70,13 +70,19 @@
      counted at its full size: 64 MiB.
    - :max-entry-bytes, the largest size one member may declare: 16 MiB.
    - :max-path-bytes, the longest member name or link target in UTF-8
-     bytes: 4096, Linux's PATH_MAX."
+     bytes: 4096, Linux's PATH_MAX.
+   - :max-ratio, for a gzip-compressed archive, the most archive bytes
+     per compressed byte read, as briko.compress/decoding-input counts
+     them: nil, off, since the other caps bound what is read whatever the
+     ratio. The key is shared with briko.zip, so one limits map serves
+     both."
   {:strip 0
    :types entry-types
    :max-entries 20000
    :max-bytes (* 64 1024 1024)
    :max-entry-bytes (* 16 1024 1024)
-   :max-path-bytes 4096})
+   :max-path-bytes 4096
+   :max-ratio nil})
 
 (def refusal-types
   "Every :type a refusal of this namespace carries."
@@ -124,6 +130,8 @@
     (doseq [k [:max-entries :max-bytes :max-entry-bytes :max-path-bytes]]
       (when-not (pos-int? (get opts k))
         (refuse! ::invalid-options (str k " must be a positive integer") {:option k})))
+    (when-not (or (nil? (:max-ratio opts)) (pos-int? (:max-ratio opts)))
+      (refuse! ::invalid-options ":max-ratio must be nil or a positive integer" {:option :max-ratio}))
     opts))
 
 ;; Reading the stream
@@ -143,13 +151,33 @@
     (truncated! e)
     (refuse! ::corrupt (str "the archive cannot be read: " (or (ex-message e) (.getName (class e)))) {} e)))
 
+(defn- undecodable!
+  "Refuses for the briko.compress refusal e of the gzip layer: ::truncated,
+   ::corrupt or ::too-large (:limit :max-ratio) as briko.compress names
+   it. Any other exception is rethrown."
+  [e]
+  (let [{:keys [type limit]} (ex-data e)]
+    (case type
+      ::compress/truncated (truncated! e)
+      ::compress/corrupt (refuse! ::corrupt (str "the archive cannot be read: " (ex-message e)) {} e)
+      ::compress/too-large (refuse! ::too-large (str "the archive " (ex-message e)) {:limit limit} e)
+      (throw e))))
+
+(defn- reading
+  "(f), a read of the archive stream, with a failure of the stream or of
+   its gzip layer turned into a refusal."
+  [f]
+  (try
+    (f)
+    (catch IOException e (unreadable! e))
+    (catch clojure.lang.ExceptionInfo e
+      (if (compress/refusal? e) (undecodable! e) (throw e)))))
+
 (defn- read-into!
   "Reads up to len bytes from in into buf at off as InputStream.read does,
    turning a failure of the stream into a refusal."
   ^long [^InputStream in ^bytes buf off len]
-  (try
-    (.read in buf (int off) (int len))
-    (catch IOException e (unreadable! e))))
+  (long (reading #(.read in buf (int off) (int len)))))
 
 (defn- read-block!
   "Fills buf from in. Returns false when the stream ends before its first
@@ -199,7 +227,7 @@
       ([]
        (if (<= (long @remaining) 0)
          -1
-         (let [b (try (.read in) (catch IOException e (unreadable! e)))]
+         (let [b (long (reading #(.read in)))]
            (when (neg? b) (truncated!))
            (vswap! remaining dec)
            b)))
@@ -220,16 +248,16 @@
            r))))))
 
 (defn- open-input
-  "in, decompressed when it starts with the gzip magic bytes, as
-   [stream gzip?]."
-  [^InputStream in]
+  "in, decoded by briko.compress within max-ratio when it starts with the
+   gzip magic bytes, as [stream gzip?]."
+  [^InputStream in max-ratio]
   (try
     (let [in (BufferedInputStream. in 65536)]
       (.mark in 2)
       (let [magic [(.read in) (.read in)]]
         (.reset in)
         (if (= [0x1f 0x8b] magic)
-          [(BufferedInputStream. (GZIPInputStream. in 65536) 65536) true]
+          [(BufferedInputStream. (compress/decoding-input in :gzip {:max-bytes nil :max-ratio max-ratio}) 65536) true]
           [in false])))
     (catch IOException e (unreadable! e))))
 
@@ -500,7 +528,7 @@
 
 (defn- drain-trailer!
   "Reads a gzip stream past the end-of-archive marker to its end, so
-   GZIPInputStream verifies the checksum in its trailer."
+   the gzip decoder verifies the checksum in its trailer."
   [^InputStream in]
   (let [buf (byte-array 8192)]
     (loop [total 0]
@@ -539,8 +567,8 @@
    that could leave the root). A refusal can come after f has seen
    earlier members."
   [f init in opts]
-  (let [{:keys [max-entries max-bytes max-entry-bytes max-path-bytes] :as opts} (options opts)
-        [^InputStream in gzip?] (open-input (input-of in))
+  (let [{:keys [max-entries max-bytes max-entry-bytes max-path-bytes max-ratio] :as opts} (options opts)
+        [^InputStream in gzip?] (open-input (input-of in) max-ratio)
         buf (byte-array block)
         count! (fn [^long headers ^long bytes]
                  (when (> headers (long max-entries))
@@ -776,7 +804,7 @@
   [archive]
   (try
     (with-open [raw (Files/newInputStream (path-of archive "the archive") (make-array OpenOption 0))]
-      (let [[in] (open-input raw)
+      (let [[in] (open-input raw nil)
             buf (byte-array block)]
         (boolean (and (read-block! in buf) (not (zero-block? buf)) (checksum-ok? buf)))))
     #_{:splint/disable [lint/catch-throwable]}

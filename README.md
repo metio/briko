@@ -463,7 +463,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   (trust/allowed? store files)) ;; => true, until either file changes
 ```
 
-- `briko.tar` reads tar archives that may come from anywhere, plain or gzip-compressed (detected by magic): ustar, GNU long names and sparse files, and pax headers. `reduce-entries` and `entries` give the members as data over an InputStream or bytes, without touching a file system; `unpack!` writes them below an existing directory through `briko.fs`, so no member is written through a symbolic link or a file on its way. A name that is not valid UTF-8, is absolute or holds `..` or NUL, a symbolic link that could resolve outside the root (absolute, or with a `..` after another component or above the root), a hard link to anything but a file unpacked before it, devices, FIFOs and unknown entry types are refused, as is every type left out of `:types`. Caps hold by default and are checked from the headers before data is read: 20000 headers, 64 MiB in total, 16 MiB per entry and 4096-byte names (`defaults`). Every header checksum and a gzip stream's own checksum are verified, and an archive without its end-of-archive marker is refused as truncated. Permissions keep the rwx bits with the owner always able to read and write; owner, times, setuid, setgid and sticky bits are not restored.
+- `briko.tar` reads tar archives that may come from anywhere, plain or gzip-compressed (detected by magic): ustar, GNU long names and sparse files, and pax headers. `reduce-entries` and `entries` give the members as data over an InputStream or bytes, without touching a file system; `unpack!` writes them below an existing directory through `briko.fs`, so no member is written through a symbolic link or a file on its way. A name that is not valid UTF-8, is absolute or holds `..` or NUL, a symbolic link that could resolve outside the root (absolute, or with a `..` after another component or above the root), a hard link to anything but a file unpacked before it, devices, FIFOs and unknown entry types are refused, as is every type left out of `:types`. Caps hold by default and are checked from the headers before data is read: 20000 headers, 64 MiB in total, 16 MiB per entry and 4096-byte names (`defaults`); `:max-ratio` adds a cap on the ratio of a gzip archive's bytes to its compressed bytes, off by default. Every header checksum and a gzip stream's own checksum are verified, and an archive without its end-of-archive marker is refused as truncated. Permissions keep the rwx bits with the owner always able to read and write; owner, times, setuid, setgid and sticky bits are not restored.
 
 ```clojure
 (require '[briko.tar :as tar])
@@ -471,6 +471,25 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (tar/unpack! "node.tar.gz" scratch {:strip 1 :max-bytes (* 1024 1024 1024)}) ; => {:entries 5123 :bytes 98304512}
 (tar/unpack! "bundle.tgz" dir {:types #{:file :dir}})                         ; links refused
 (map :path (tar/entries archive-bytes))
+```
+
+- `briko.zip` reads zip archives that may come from anywhere and unpacks them with `briko.tar`'s caps and refusal style. Everything comes from the central directory, located from the end (ZIP64 and prepended data included); each local header must agree with it, and entries whose data overlaps another's are refused, so one compressed byte is never unpacked twice. The whole directory is checked before any entry is handed out: caps (20000 entries, 64 MiB in total, 16 MiB per entry, 4096-byte names and a ratio of 100 above 1 MiB per entry), names (valid UTF-8, no absolute path, `..`, NUL or backslash), two entries at one path and a file where a directory is needed. Symbolic links, devices, FIFOs, sockets, encryption and methods other than stored and deflate are refused. An entry's data is decoded within its declared size and checked against its CRC-32. `unpack!` writes through `briko.fs` as `briko.tar` does, every chunk of a file through the `FileOps` given as `:ops`; `:strip` drops leading components and `:skip-prefixes` leaves out entries such as `"__MACOSX/"`. Unix permissions come from the central directory, with the owner always able to read and write. The limit keys are those of `briko.tar`, which takes `:max-ratio` too, so one limits map serves both.
+
+```clojure
+(require '[briko.zip :as zip])
+
+(zip/unpack! "tool.zip" scratch {:strip 1 :skip-prefixes ["__MACOSX/"]}) ; => {:entries 12 :bytes 320030}
+(map :path (zip/entries archive-bytes {:max-entries 100}))
+```
+
+- `briko.compress` decodes gzip (one member or several), zlib (HTTP's `deflate`) and raw deflate within a cap on the decoded bytes (64 MiB) and on the ratio of decoded to compressed bytes (100, once more than 1 MiB was decoded); either cap may be turned off with nil by a caller that bounds the output itself. `decoding-input` decodes a stream as it is read, `decode-bytes` a byte array, and `decode-file!` a file into another written whole through `briko.fs/atomic-write!`, so a refused bomb leaves no partial file. `bounded-input` caps any stream by the bytes read through it. A failure of the source stream passes through unchanged, so a broken connection is not mistaken for data that does not decode; `briko.http`, `briko.tar` and `briko.zip` decode through it.
+
+```clojure
+(require '[briko.compress :as compress])
+
+(compress/decode-bytes gzipped :gzip {:max-bytes (* 32 1024 1024)})
+(compress/decode-file! "tool.gz" "bin/tool" :gzip)
+(compress/decoding-input (compress/bounded-input body 65536) :zlib {:max-ratio nil})
 ```
 
 - `briko.digest` computes SHA-256 and SHA-512 of bytes, text (UTF-8), streams and files, the last two in bounded memory, and prints digests as lowercase hex without a prefix; a format that writes `sha256-` or `sha256:` adds its own. `checksum-hex`, `checksum-hex-stream` and `checksum-hex-file` take `:md5`, `:sha1`, `:sha256` or `:sha512` for comparing a download with the checksum its publisher printed; MD5 and SHA-1 are offered only there. `sha256-framed`, `sha512-framed` and their hex forms digest a list of parts (strings, byte arrays, `{:file path}` streamed), each behind its length in bytes, so `["a" "bc"]` and `["ab" "c"]` never digest alike; `{:length-bytes 4}` gives the 4-byte frames kajero's Merkle tree uses, 8 bytes is the default. `hmac-sha256` and `hmac-sha256-hex` authenticate a message under a shared key (RFC 2104) and refuse an empty key; `hmac-sha256-matches?` checks a hex signature such as a webhook's, false for anything malformed; `constant-time=` compares two secrets as SHA-256 digests, so the time taken tells neither where they differ nor their lengths.

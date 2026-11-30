@@ -240,7 +240,19 @@
     (is (< (alength bomb) (* 200 1024)))
     (is (= ::tar/too-large (refusal #(tar/entries bomb))))
     (testing "the same archive within raised caps"
-      (is (= 20 (tar/reduce-entries (fn [n _] (inc n)) 0 bomb {:max-bytes (* 100 1024 1024)}))))))
+      (is (= 20 (tar/reduce-entries (fn [n _] (inc n)) 0 bomb {:max-bytes (* 100 1024 1024)}))))
+    (testing "the same archive within raised caps and a ratio cap"
+      (let [data (try (tar/reduce-entries (fn [n _] (inc n)) 0 bomb {:max-bytes (* 100 1024 1024) :max-ratio 100})
+                      nil
+                      (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+        (is (= {:type ::tar/too-large :limit :max-ratio} (select-keys data [:type :limit])))))))
+
+(deftest a-ratio-cap-is-nil-or-a-positive-integer
+  (let [bs (t/archive {:name "a" :data "a"})]
+    (is (= 1 (count (tar/entries (t/gzip bs) {:max-ratio 1}))) "a tiny archive is within the grace")
+    (is (= 1 (count (tar/entries bs {:max-ratio 2}))) "a plain archive has no ratio")
+    (doseq [v [0 -1 1.5 "100"]]
+      (is (= ::tar/invalid-options (refusal #(tar/entries bs {:max-ratio v}))) (pr-str v)))))
 
 (deftest truncated-archives-are-refused
   (let [bs (t/archive {:name "a" :data (str/join (repeat 2000 "x"))} {:name "b" :data "b"})]
