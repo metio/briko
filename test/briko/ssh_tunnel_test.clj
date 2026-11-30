@@ -170,7 +170,7 @@
 (deftest a-banner-reaches-the-message-printable
   (let [runner (fake/runner [[#(= "ssh" (first %)) {:exit 255 :err "\u001b]0;owned\u0007\u001b[31mdenied\u202e\n"}]])
         message (ex-message (thrown #(tunnel/open forge {:runner runner})))]
-    (is (str/ends-with? message "?]0;owned??[31mdenied?"))
+    (is (str/ends-with? message ": denied\\u202E") "escape sequences removed, hidden code points shown")
     (is (not (re-find #"[\p{Cc}\p{Cf}]" message))))
   (testing "a long line is cut"
     (let [runner (fake/runner [[#(= "ssh" (first %)) {:exit 255 :err (str/join (repeat 5000 "x"))}]])

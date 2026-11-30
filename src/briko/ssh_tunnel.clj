@@ -43,6 +43,7 @@
    :runner option, so a test hands it briko.process.fake and needs no
    ssh. Refusals throw an ex-info whose :type is in `refusal-types`."
   (:require [briko.process :as process]
+            [briko.text :as text]
             [clojure.string :as str])
   (:import (java.net InetAddress ServerSocket)))
 
@@ -195,14 +196,12 @@
     (.getLocalPort socket)))
 
 (defn- printable-line
-  "The last non-blank line of text with control and format characters
-   replaced by `?`, at most 300 characters, or \"\" when there is none.
-   ssh's stderr can carry a server's banner, which must not reach a
-   terminal raw through an exception message."
+  "The last non-blank line of text as `briko.text/excerpt` writes it, at
+   most 300 columns, or \"\" when there is none. ssh's stderr can carry a
+   server's banner, which must not reach a terminal raw through an
+   exception message."
   [text]
-  (let [line (or (last (remove str/blank? (str/split-lines (str text)))) "")
-        line (str/replace (str/trim line) #"[\p{Cc}\p{Cf}]" "?")]
-    (subs line 0 (min 300 (count line)))))
+  (text/excerpt text {:from :last-line :max-columns 300}))
 
 (defn- lost-bind?
   "Whether ssh's stderr says it could not bind the local port."

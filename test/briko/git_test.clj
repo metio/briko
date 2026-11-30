@@ -183,7 +183,7 @@
 (deftest the-excerpt-is-bounded-and-printable
   (let [excerpt #'git/excerpt
         long-err (str (str/join (repeat 5000 "x")) "fatal: the end")]
-    (is (= 2001 (count (excerpt long-err))))
+    (is (= 2000 (count (excerpt long-err))) "2000 columns, the ellipsis included")
     (is (str/starts-with? (excerpt long-err) "…"))
     (is (str/ends-with? (excerpt long-err) "fatal: the end"))
     (is (= "ab c d \\u202E" (excerpt "  a\u001b[2Jb\nc\td\r\u202e\n"))

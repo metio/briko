@@ -36,14 +36,13 @@
   (:refer-clojure :exclude [read-string])
   (:require [babashka.fs :as fs]
             [briko.json :as json]
+            [briko.utf8 :as utf8]
             [clojure.edn :as edn]
             [clojure.instant :as instant]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import (java.io IOException InputStream PushbackReader StringReader)
            (java.math BigDecimal BigInteger)
-           (java.nio ByteBuffer CharBuffer)
-           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
            (java.text SimpleDateFormat)
            (java.util Date Locale TimeZone UUID)))
 
@@ -127,27 +126,20 @@
   (refuse! ::too-large (format "the input is larger than %d bytes" max-bytes) {:limit max-bytes}))
 
 (defn- decode-utf-8
-  "The text bytes hold, refusing malformed or unmappable input."
+  "The text bs hold in UTF-8 (`briko.utf8/decode`), refusing malformed
+   input with ::invalid-utf8."
   ^String [^bytes bs]
-  (let [decoder (doto (.newDecoder StandardCharsets/UTF_8)
-                  (.onMalformedInput CodingErrorAction/REPORT)
-                  (.onUnmappableCharacter CodingErrorAction/REPORT))]
-    (try
-      (str (.decode decoder (ByteBuffer/wrap bs)))
-      (catch CharacterCodingException e
-        (refuse! ::invalid-utf8 "the input is not valid UTF-8" {} e)))))
+  (or (utf8/decode bs)
+      (refuse! ::invalid-utf8 "the input is not valid UTF-8" {})))
 
 (defn- utf-8-length
-  "The length of s in UTF-8, refusing a string holding an unpaired
-   surrogate, which has no UTF-8 encoding."
+  "The length of s in UTF-8 (`briko.utf8/encoded-length`), refusing a
+   string holding an unpaired surrogate, which has no UTF-8 encoding."
   ^long [^String s]
-  (let [encoder (doto (.newEncoder StandardCharsets/UTF_8)
-                  (.onMalformedInput CodingErrorAction/REPORT)
-                  (.onUnmappableCharacter CodingErrorAction/REPORT))]
-    (try
-      (.remaining ^ByteBuffer (.encode encoder (CharBuffer/wrap s)))
-      (catch CharacterCodingException e
-        (refuse! ::invalid-utf8 "the input holds an unpaired surrogate and is not valid UTF-8" {} e)))))
+  (let [n (utf8/encoded-length s)]
+    (when (neg? n)
+      (refuse! ::invalid-utf8 "the input holds an unpaired surrogate and is not valid UTF-8" {}))
+    n))
 
 ;; The scan
 ;;

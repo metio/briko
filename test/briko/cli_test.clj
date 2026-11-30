@@ -107,8 +107,30 @@
 (deftest an-unknown-option-is-named-in-printable-text
   (let [r (refusal [(str "--evil" (char 27) "[2J" (str/join (repeat 100 "a")))])]
     (is (= ::cli/unknown-option (:type r)))
-    (is (re-matches #"[\x21-\x7e]+" (:option r)))
-    (is (< (count (:option r)) 70))))
+    (is (not (str/includes? (:option r) (str (char 27)))))
+    (is (str/starts-with? (:option r) "--evilaaa"))
+    (is (str/ends-with? (:option r) "…"))
+    (is (<= (count (:option r)) 64)))
+  (testing "hidden code points are shown, not dropped"
+    (is (= "--conf\\u200Big" (:option (refusal [(str "--conf" (char 0x200b) "ig")]))))))
+
+(deftest an-unknown-option-or-command-offers-the-nearest-names
+  (let [r (refusal ["--configs=x"])]
+    (is (= ["--config"] (:suggestions r)))
+    (is (= "unknown option --configs; did you mean --config?" (:message r))))
+  (let [r (refusal ["--dry-rn"])]
+    (is (= ["--dry-run"] (:suggestions r))))
+  (let [r (refusal ["fetc"])]
+    (is (= ["fetch"] (:suggestions r)))
+    (is (= "unknown command fetc; did you mean fetch?" (:message r))))
+  (testing "nothing near offers nothing"
+    (let [r (refusal ["--zzzzzzzz"])]
+      (is (not (contains? r :suggestions)))
+      (is (= "unknown option --zzzzzzzz" (:message r)))))
+  (testing "a token too long to compare offers nothing and is still refused"
+    (let [r (refusal [(str "--" (str/join (repeat 5000 "c")))])]
+      (is (= ::cli/unknown-option (:type r)))
+      (is (not (contains? r :suggestions))))))
 
 (deftest a-missing-value-is-refused
   (let [r (refusal ["list" "--config"])]

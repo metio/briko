@@ -127,10 +127,10 @@
     (is (str/includes? (ex-message e) excerpt))
     (is (not (re-find #"[\u0000-\u001f\u202e]" (ex-message e))) "nothing raw reaches the message")))
 
-(deftest an-excerpt-is-cut-at-200-code-points
+(deftest an-excerpt-is-cut-at-200-columns
   (let [body (str/join (repeat 300 "😀"))
         excerpt (:excerpt (ex-data (caught #(get-json (answering {:status 400 :body body}) "/x"))))]
-    (is (= (str (str/join (repeat 200 "😀")) "…") excerpt))))
+    (is (= (str (str/join (repeat 99 "😀")) "…") excerpt) "each emoji takes two columns, the ellipsis one")))
 
 (deftest an-empty-error-body-has-no-excerpt
   (let [e (caught #(get-json (answering {:status 404}) "/x"))]

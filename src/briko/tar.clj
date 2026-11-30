@@ -13,8 +13,8 @@
    touch no file system. `unpack!` writes what the reader yields through
    briko.fs.
 
-   Every name is checked before it is used: no absolute path, no `..`, no
-   NUL, nothing longer than :max-path-bytes. A symbolic link may only point
+   Every name is checked before it is used: valid UTF-8, no absolute
+   path, no `..`, no NUL, nothing longer than :max-path-bytes. A symbolic link may only point
    inside the archive's root, by a target whose `..` components all come
    first and climb no higher than the root; a hard link only at a file
    unpacked before it. Device files, FIFOs and every entry type the reader
@@ -39,8 +39,10 @@
    of briko.fs pass through `unpack!` unchanged."
   (:require [babashka.fs :as fs]
             [briko.fs :as bfs]
+            [briko.utf8 :as utf8]
             [clojure.string :as str])
-  (:import (java.io BufferedInputStream ByteArrayInputStream EOFException InputStream IOException)
+  (:import (java.util Arrays)
+           (java.io BufferedInputStream ByteArrayInputStream EOFException InputStream IOException)
            (java.nio ByteBuffer)
            (java.nio.channels FileChannel)
            (java.nio.charset StandardCharsets)
@@ -233,14 +235,24 @@
 
 ;; Headers
 
+(defn- strict-text
+  "The text len bytes of buf at off hold in UTF-8 (`briko.utf8/decode`).
+   Refuses malformed UTF-8 with ::corrupt, naming what the bytes are:
+   decoding them with replacement characters would let two different
+   names in one archive arrive as the same name."
+  ^String [^bytes buf off len what]
+  (or (utf8/decode (Arrays/copyOfRange buf (int off) (int (+ (long off) (long len)))))
+      (refuse! ::corrupt (str "a " what " in the archive is not valid UTF-8") {})))
+
 (defn- field-text
-  "The NUL-terminated UTF-8 text in len bytes of buf at off."
+  "The NUL-terminated UTF-8 text in len bytes of buf at off, a name or
+   link target, refused as `strict-text` refuses it."
   ^String [^bytes buf off len]
   (let [off (long off)
         end (+ off (long len))
         stop (loop [i off]
                (if (and (< i end) (not (zero? (aget buf i)))) (recur (inc i)) i))]
-    (String. buf (int off) (int (- stop off)) StandardCharsets/UTF_8)))
+    (strict-text buf off (- stop off) "name")))
 
 (defn- number
   "A numeric header field: octal digits between optional spaces and
@@ -323,7 +335,8 @@
   "The key-value records of a pax extended header, given as bytes, as a
    map of strings. Each record is `<length> <key>=<value>\\n`, its length
    counting the bytes of the whole record; a record that does not fit
-   that shape is refused with ::corrupt."
+   that shape, and a path or linkpath value that is not valid UTF-8, is
+   refused with ::corrupt."
   [^bytes data]
   (let [total (alength data)]
     (loop [at 0
@@ -341,11 +354,22 @@
               end (when n (+ at (long n)))]
           (when-not (and end (< (long space) end) (<= end total) (= 10 (aget data (dec (long end)))))
             (refuse! ::corrupt "a pax extended header holds a malformed record" {}))
-          (let [record (String. data (int (inc (long space))) (int (- (long end) (long space) 2)) StandardCharsets/UTF_8)
-                eq (str/index-of record "=")]
-            (when-not (and eq (pos? (long eq)))
+          (let [start (inc (long space))
+                stop (dec (long end))
+                eq (loop [i start]
+                     (cond (>= i stop) nil
+                           (= 61 (aget data i)) i
+                           :else (recur (inc i))))]
+            (when-not (and eq (> (long eq) start))
               (refuse! ::corrupt "a pax extended header holds a record without a key" {}))
-            (recur (long end) (assoc records (subs record 0 eq) (subs record (inc (long eq)))))))))))
+            (let [k (String. data (int start) (int (- (long eq) start)) StandardCharsets/UTF_8)
+                  value-at (inc (long eq))
+                  ;; names must decode exactly; other values, such as the
+                  ;; binary extended attributes GNU tar records, need not
+                  v (if (contains? #{"path" "linkpath"} k)
+                      (strict-text data value-at (- stop value-at) k)
+                      (String. data (int value-at) (int (- stop value-at)) StandardCharsets/UTF_8))]
+              (recur (long end) (assoc records k v)))))))))
 
 (defn- sparse-chunks
   "The [offset length] chunks of n map slots of 24 bytes at start in buf;
@@ -372,16 +396,13 @@
 
 ;; Names and links
 
-(defn- utf-8-length
-  "The number of bytes s takes in UTF-8."
-  ^long [^String s]
-  (alength (.getBytes s StandardCharsets/UTF_8)))
-
 (defn- check-length!
   "Refuses with ::too-large when s, a name or link target described by
-   what, is longer than :max-path-bytes in UTF-8."
+   what, is longer than :max-path-bytes in UTF-8. A name holding a
+   surrogate standing alone has no UTF-8 length (`briko.utf8/encoded-length`
+   answers -1) and is refused as one beyond any limit."
   [^String s {:keys [max-path-bytes]} what]
-  (when (> (utf-8-length s) (long max-path-bytes))
+  (when (let [n (utf8/encoded-length s)] (or (neg? n) (> n (long max-path-bytes))))
     (refuse! ::too-large (str "a " what " is longer than " max-path-bytes " bytes")
              {:limit :max-path-bytes})))
 

@@ -10,6 +10,7 @@
   (:require [briko.json :as json]
             [briko.json-fixtures :as fixtures]
             [briko.text :as text]
+            [briko.utf8 :as utf8]
             [cheshire.core :as cheshire]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -108,7 +109,7 @@
            ;; A text the screen walks needs no scan and is valid UTF-8.
            (or (not (#'json/screened? s limit))
                (and (= [:ok nil] regex-scan)
-                    (not (neg? (#'json/utf-8-count s)))))))))
+                    (not (neg? (utf8/encoded-length s)))))))))
 
 (deftest the-loop-scan-and-the-screen-agree-with-the-regex-scan
   (let [result (tc/quick-check 600 scans-agree :seed 20261129)]
@@ -120,19 +121,6 @@
                                         [2 (gen/choose 0x80 0xffff)]
                                         [2 (gen/choose 0xd800 0xdfff)]])
                         0 30)))
-
-(def ^:private counts-like-the-encoder
-  (prop/for-all [s any-chars]
-    (let [encoded (outcome #(exact (fn [] (#'json/utf-8-length s))))
-          counted (outcome #(with-redefs-fn {#'json/babashka? false} (fn [] (#'json/utf-8-length s))))]
-      (= encoded counted))))
-
-(deftest the-utf-8-count-agrees-with-the-encoder
-  (let [result (tc/quick-check 500 counts-like-the-encoder :seed 7)]
-    (is (:pass? result) (pr-str (select-keys result [:shrunk :seed]))))
-  (is (= 4 (#'json/utf-8-count "\uD83D\uDE80")))
-  (is (= -1 (#'json/utf-8-count "a\uD83Db")) "a high surrogate without its low half")
-  (is (= -1 (#'json/utf-8-count "\uDE80\uD83D")) "the halves in the wrong order"))
 
 ;; Documents as they come from kubectl, npm and GitHub
 
@@ -247,9 +235,6 @@
   (testing "a loop scan that judges nothing disagrees with the regex scan"
     (with-redefs-fn {#'json/scan-numbers! (fn [_ _] nil)}
       #(is (disagrees? (tc/quick-check 300 scans-agree :seed 20261129)))))
-  (testing "a count that ignores surrogates disagrees with the encoder"
-    (with-redefs-fn {#'json/utf-8-count (fn [^String s] (alength (.getBytes s StandardCharsets/UTF_8)))}
-      #(is (disagrees? (tc/quick-check 300 counts-like-the-encoder :seed 7)))))
   (testing "a search that skips the surrogates misses lone ones"
     (with-redefs-fn {#'json/escape-hidden (fn [s] (reference-escape (str/replace s #"[\x{D800}-\x{DFFF}]" "")))}
       #(is (disagrees? (tc/quick-check 300 escapes-like-the-full-search :seed 3))))))

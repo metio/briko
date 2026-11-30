@@ -385,3 +385,35 @@
       (is (not (tar/readable? empty-tar)))
       (is (not (tar/readable? (str dir "/missing"))))
       (is (not (tar/readable? nil))))))
+
+(defn- raw-pax
+  "A pax extended header of one record whose value is the bytes v, its
+   length written in two digits."
+  [k ^bytes v]
+  (let [body (t/concat-bytes [(t/utf-8 (str " " k "=")) v (t/utf-8 "\n")])]
+    (t/member {:name "PaxHeaders/x" :flag \x
+               :data (t/concat-bytes [(t/utf-8 (str (+ 2 (alength body)))) body])})))
+
+(deftest a-name-that-is-not-utf-8-is-refused
+  (let [bad (byte-array (map unchecked-byte [0x61 0xff]))]
+    (testing "in the header's name, prefix and link fields"
+      (is (= ::tar/corrupt (refusal #(summary (t/archive {:name bad :data "x"})))))
+      (is (= ::tar/corrupt (refusal #(summary (t/archive {:name "n" :prefix bad :data "x"})))))
+      (is (= ::tar/corrupt (refusal #(summary (t/archive {:name "s" :flag \2 :link bad}))))))
+    (testing "in a GNU long name"
+      (is (= ::tar/corrupt
+             (refusal #(summary (t/archive (t/member {:name "././@LongLink" :flag \L :format :gnu
+                                                      :data (t/concat-bytes [bad (byte-array 1)])})
+                                           {:name "x" :data "y" :format :gnu}))))))
+    (testing "in a pax path or linkpath"
+      (is (= ::tar/corrupt (refusal #(summary (t/archive (raw-pax "path" bad) {:name "x" :data "y"})))))
+      (is (= ::tar/corrupt (refusal #(summary (t/archive (raw-pax "linkpath" bad) {:name "s" :flag \2 :link "t"}))))))
+    (testing "two names differing only in bytes that are not UTF-8 cannot arrive as one"
+      (is (= ::tar/corrupt
+             (refusal #(summary (t/archive {:name (byte-array (map unchecked-byte [0x61 0xfe])) :data "1"}
+                                           {:name bad :data "2"}))))))))
+
+(deftest a-pax-value-other-than-a-name-may-hold-any-bytes
+  (is (= [["x" :file "y"]]
+         (summary (t/archive (raw-pax "SCHILY.xattr.user.x" (byte-array (map unchecked-byte [0xff 0x00 0x80])))
+                             {:name "x" :data "y"})))))

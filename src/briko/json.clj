@@ -51,11 +51,11 @@
    require `cheshire.core` and `cheshire.factory` where it is built."
   (:require [babashka.fs :as fs]
             [briko.text :as text]
+            [briko.utf8 :as utf8]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import (java.io IOException InputStream StringReader)
-           (java.nio ByteBuffer CharBuffer)
-           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
+           (java.nio.charset StandardCharsets)
            (java.util.regex Matcher)))
 
 (set! *warn-on-reflection* true)
@@ -235,51 +235,20 @@
   (refuse! ::too-large (format "the input is larger than %d bytes" max-bytes) {:limit max-bytes}))
 
 (defn- decode-utf-8
-  "The text bytes hold, refusing malformed or unmappable input."
+  "The text bs hold in UTF-8 (`briko.utf8/decode`), refusing malformed
+   input with ::invalid-utf8."
   ^String [^bytes bs]
-  (let [decoder (doto (.newDecoder StandardCharsets/UTF_8)
-                  (.onMalformedInput CodingErrorAction/REPORT)
-                  (.onUnmappableCharacter CodingErrorAction/REPORT))]
-    (try
-      (str (.decode decoder (ByteBuffer/wrap bs)))
-      (catch CharacterCodingException e
-        (refuse! ::invalid-utf8 "the input is not valid UTF-8" {} e)))))
-
-(defn- utf-8-count
-  "The length of s in UTF-8 counted in a loop over its characters, or -1
-   when s holds a surrogate standing alone."
-  [^String s]
-  (let [n (.length s)]
-    (loop [i 0
-           total 0]
-      (if (< i n)
-        (let [c (int (.charAt s i))]
-          (cond
-            (< c 0x80) (recur (inc i) (inc total))
-            (< c 0x800) (recur (inc i) (+ total 2))
-            (or (< c 0xD800) (> c 0xDFFF)) (recur (inc i) (+ total 3))
-            (and (< c 0xDC00) (< (inc i) n) (<= 0xDC00 (int (.charAt s (inc i))) 0xDFFF))
-            (recur (+ i 2) (+ total 4))
-            :else -1))
-        total))))
+  (or (utf8/decode bs)
+      (refuse! ::invalid-utf8 "the input is not valid UTF-8" {})))
 
 (defn- utf-8-length
-  "The length of s in UTF-8, refusing a string holding an unpaired
-   surrogate, which has no UTF-8 encoding. babashka encodes natively;
-   the JVM counts in a compiled loop without encoding."
+  "The length of s in UTF-8 (`briko.utf8/encoded-length`), refusing a
+   string holding an unpaired surrogate, which has no UTF-8 encoding."
   ^long [^String s]
-  (if babashka?
-    (let [encoder (doto (.newEncoder StandardCharsets/UTF_8)
-                    (.onMalformedInput CodingErrorAction/REPORT)
-                    (.onUnmappableCharacter CodingErrorAction/REPORT))]
-      (try
-        (.remaining ^ByteBuffer (.encode encoder (CharBuffer/wrap s)))
-        (catch CharacterCodingException e
-          (refuse! ::invalid-utf8 "the input holds an unpaired surrogate and is not valid UTF-8" {} e))))
-    (let [n (long (utf-8-count s))]
-      (when (neg? n)
-        (refuse! ::invalid-utf8 "the input holds an unpaired surrogate and is not valid UTF-8"))
-      n)))
+  (let [n (utf8/encoded-length s)]
+    (when (neg? n)
+      (refuse! ::invalid-utf8 "the input holds an unpaired surrogate and is not valid UTF-8" {}))
+    n))
 
 ;; Numbers
 ;;
