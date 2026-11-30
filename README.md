@@ -386,7 +386,14 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (paths/load-edn-config path {:keep 3} {:empty :defaults :dangling :missing})
 ```
 
-- `briko.fs` writes files safely. `atomic-write!` stages the content in a uniquely named file beside the target, forces it to disk and renames it into place, so a reader sees the old content or the new and two writers never mix; it refuses rather than falls back when the file system cannot rename atomically. `:mode` gives the staged file exact permissions (`"rwxr-xr-x"`, or `:keep` for those of the file it replaces) before the rename, so the path never shows the umask's mode; `:symlink :follow` writes the file a symbolic link at the path ends at, within 40 links and optionally inside a `:root`, instead of replacing the link. `replace-symlink!` repoints a symbolic link in one rename, so readers never find the path missing, and refuses a directory and, unless asked, a regular file. `staged?` recognises the names both stage under. `write-private!` and `create-private-directory!` create a file `rw-------` or a directory `rwx------` in the same call that creates it, refuse whatever already exists at the path, a symbolic link included, and refuse a file system that cannot keep the permissions. `atomic-create!` creates a file exactly once: staged `rw-------` beside the path, forced to disk and hard-linked into place, so it appears whole or not at all and anything already at the path, a racing writer's file included, is refused with `:briko.fs/exists` rather than replaced; a file system without hard links is refused. `relative-parts` and `relative-path` check a name from untrusted input before it is joined to a root (no absolute path, no `..`, no NUL), and `resolve-within` and `create-parents-within!` refuse a write below a root that would pass through a symbolic link or a file on the way. Every writing step (write, force, link, rename) goes through the `FileOps` protocol given as `:ops`.
+  `find-up` answers the first truthy `(pred dir)` from a start directory upward. It never passes a ceiling (the home directory by default, matched also under another spelling such as `/home` for `/var/home`; `:ceiling :root` lifts it) and stops at the first directory, reached through any links, that the current user does not own or that its group or others may write, so a file planted in `/tmp`, in `/` or in a shared checkout above the start cannot speak for it. `files-named` is the predicate for marker files: it answers `{:dir :files :refused}`, listing files another user owns or others may write under `:refused` with the reason.
+
+```clojure
+(paths/find-up "." (paths/files-named [".tool.edn" ".tool.local.edn"]))
+;; => {:dir "/home/me/project" :files ["/home/me/project/.tool.edn"] :refused []}
+```
+
+- `briko.fs` writes files safely. `atomic-write!` stages the content in a uniquely named file beside the target, forces it to disk and renames it into place, so a reader sees the old content or the new and two writers never mix; it refuses rather than falls back when the file system cannot rename atomically. `:mode` gives the staged file exact permissions (`"rwxr-xr-x"`, or `:keep` for those of the file it replaces) before the rename, so the path never shows the umask's mode; `:symlink :follow` writes the file a symbolic link at the path ends at, within 40 links and optionally inside a `:root`, instead of replacing the link. `replace-symlink!` repoints a symbolic link in one rename, so readers never find the path missing, and refuses a directory and, unless asked, a regular file. `staged?` recognises the names both stage under. `write-private!` and `create-private-directory!` create a file `rw-------` or a directory `rwx------` in the same call that creates it, refuse whatever already exists at the path, a symbolic link included, and refuse a file system that cannot keep the permissions. `atomic-create!` creates a file exactly once: staged `rw-------` beside the path, forced to disk and hard-linked into place, so it appears whole or not at all and anything already at the path, a racing writer's file included, is refused with `:briko.fs/exists` rather than replaced; a file system without hard links is refused. `relative-parts` and `relative-path` check a name from untrusted input before it is joined to a root (no absolute path, no `..`, no NUL), and `resolve-within` and `create-parents-within!` refuse a write below a root that would pass through a symbolic link or a file on the way. `attributes` reads the type, owner and permissions of a path without following a link, and `ownership-problem` says why a path cannot be trusted to hold only what the current user put there (`:missing`, `:symlink`, `:wrong-type`, `:foreign-owner`, `:group-writable`, `:world-writable`), both through the `Inspect` protocol given as `:inspect`. `ensure-private-directory!` creates a directory `rwx------` or accepts an existing real directory of the current user that is exactly that, refusing a link, another user's directory and, unless `:existing :narrow` narrows it through an open descriptor, a wider mode. `delete-tree!` removes a tree without following any symbolic link in it, on its own stack. Every writing step (write, force, link, rename, delete) goes through the `FileOps` protocol given as `:ops`.
 
 ```clojure
 (require '[briko.fs :as bfs])
@@ -399,9 +406,12 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (bfs/replace-symlink! "store/app/current" "1.2.3")
 (bfs/atomic-create! (str table "/" pseudonym) row)   ; throws :briko.fs/exists the second time
 (bfs/create-parents-within! dest "lib/node/index.js") ; => absolute path, no symbolic link on the way
+(bfs/ensure-private-directory! (str (paths/state-home) "/tool") {:existing :narrow})
+(bfs/ownership-problem "/tmp")                         ; => :foreign-owner
+(bfs/delete-tree! unpacked)                            ; a link inside is removed, its target kept
 ```
 
-- `briko.fs.fake` scripts the steps of a `briko.fs` write for tests: each step runs for real after a script that may throw to fail it or change the file system to stage a race, and every step is recorded.
+- `briko.fs.fake` scripts the steps of a `briko.fs` write for tests: each step runs for real after a script that may throw to fail it or change the file system to stage a race, and every step is recorded. `inspect` answers `briko.fs/Inspect` from a map for the paths a test names, such as a directory another user owns (`owned-by-other`), and reads every other path for real.
 
 ```clojure
 (require '[briko.fs.fake :as fake])
@@ -410,6 +420,18 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (let [ops (fake/scripted (fn [step args n] nil))]
   (bfs/atomic-create! path "x" {:ops ops})
   (map first (fake/steps ops)))                            ; => (:write :force :link :force-directory)
+```
+
+- `briko.trust` is an allow list in the style of direnv, for a file that makes a program run code or change its environment, such as a project file a shell hook reads. A decision covers a subject file and the files it pulls in; it is keyed on the subject's real path and holds a SHA-256 `fingerprint` of every file's real path and content (or absence), each framed by its length. `status` answers `:allowed`, `:denied`, `:changed` (a file was edited, added or removed since the decision) or `:unknown`; `allowed?` is true for `:allowed` only. `allow!` and `deny!` decide about the content as it is now and `revoke!` forgets. Files are read within 1 MiB each and 256 per decision, and anything but a regular file is refused. `file-store` keeps one EDN entry per subject, written atomically and `rw-------` in a directory created `rwx------` (`default-dir` puts it under `XDG_STATE_HOME/<app>/trust`), and refuses with `:briko.trust/untrusted-store` a directory or entry another user owns, others may write or that is a link. A malformed entry reads as no decision. `briko.trust.fake/store` keeps decisions in memory for tests.
+
+```clojure
+(require '[briko.trust :as trust])
+
+(let [store (trust/file-store (trust/default-dir "tool"))
+      files [project-file local-file]]
+  (trust/status store files)   ;; => :unknown
+  (trust/allow! store files)
+  (trust/allowed? store files)) ;; => true, until either file changes
 ```
 
 - `briko.tar` reads tar archives that may come from anywhere, plain or gzip-compressed (detected by magic): ustar, GNU long names and sparse files, and pax headers. `reduce-entries` and `entries` give the members as data over an InputStream or bytes, without touching a file system; `unpack!` writes them below an existing directory through `briko.fs`, so no member is written through a symbolic link or a file on its way. A name that is not valid UTF-8, is absolute or holds `..` or NUL, a symbolic link that could resolve outside the root (absolute, or with a `..` after another component or above the root), a hard link to anything but a file unpacked before it, devices, FIFOs and unknown entry types are refused, as is every type left out of `:types`. Caps hold by default and are checked from the headers before data is read: 20000 headers, 64 MiB in total, 16 MiB per entry and 4096-byte names (`defaults`). Every header checksum and a gzip stream's own checksum are verified, and an archive without its end-of-archive marker is refused as truncated. Permissions keep the rwx bits with the owner always able to read and write; owner, times, setuid, setgid and sticky bits are not restored.

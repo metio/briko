@@ -32,12 +32,21 @@
      :getprop  a function from a system property name to its value or
                nil; System/getProperty by default
 
+   `find-up` finds the nearest directory at or above a start that holds
+   what a caller looks for, such as a project file, without climbing
+   past a ceiling (the home directory by default) or into a directory
+   another user owns or others may write; `files-named` is the predicate
+   for marker files.
+
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`. `load-edn-config` also passes on briko.edn's
    refusals, which carry the :file."
   (:require [babashka.fs :as fs]
             [briko.edn :as edn]
-            [clojure.string :as str]))
+            [briko.fs :as bfs]
+            [clojure.string :as str])
+  (:import (java.io IOException)
+           (java.nio.file Files LinkOption Path)))
 
 (set! *warn-on-reflection* true)
 
@@ -51,6 +60,8 @@
   #{::invalid-options ::invalid-input ::no-home ::missing})
 
 (defn- refuse!
+  "Throws an ex-info with message and data, its :type set to type and its
+   cause to cause, if given."
   ([type message data] (refuse! type message data nil))
   ([type message data cause]
    (throw (ex-info message (assoc data :type type) cause))))
@@ -61,6 +72,8 @@
   (contains? refusal-types (:type (ex-data e))))
 
 (defn- env-options
+  "opts merged over `defaults`, refused unless every key is in allowed
+   and :getenv and :getprop are functions."
   [opts allowed]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-options "the options must be a map" {}))
@@ -83,6 +96,8 @@
         (str p)))))
 
 (defn- home*
+  "The home directory by the :getenv and :getprop of opts, or a ::no-home
+   refusal."
   [{:keys [getenv getprop]}]
   (or (absolute (getenv "HOME"))
       (absolute (getprop "user.home"))
@@ -97,10 +112,13 @@
   ([opts] (home* (env-options opts env-keys))))
 
 (defn- under-home
+  "The path of segments below the home directory, as a string."
   [opts & segments]
   (str (apply fs/path (home* opts) segments)))
 
 (defn- base-dir
+  "The absolute value of variable, else default-segments below the home
+   directory."
   [opts variable & default-segments]
   (let [opts (env-options opts env-keys)]
     (or (absolute ((:getenv opts) variable))
@@ -137,6 +155,8 @@
      (absolute ((:getenv opts) "XDG_RUNTIME_DIR")))))
 
 (defn- dir-list
+  "The absolute entries of the colon-separated variable, each once, or
+   default when it holds none."
   [opts variable default]
   (let [opts (env-options opts env-keys)
         value ((:getenv opts) variable)
@@ -157,6 +177,7 @@
   ([opts] (dir-list opts "XDG_DATA_DIRS" ["/usr/local/share" "/usr/share"])))
 
 (defn- expand-home*
+  "`expand-home` over options already checked."
   [s opts]
   (cond
     (nil? s) nil
@@ -174,6 +195,7 @@
   ([s opts] (expand-home* s (env-options opts env-keys))))
 
 (defn- abbreviate-home*
+  "`abbreviate-home` over options already checked."
   [s opts]
   (cond
     (nil? s) nil
@@ -206,6 +228,8 @@
   (into env-keys #{:edn :home-paths :missing :empty :dangling}))
 
 (defn- expand-value
+  "v with `expand-home` applied to it when a string, else to each string
+   one level inside it."
   [opts v]
   (cond
     (string? v) (expand-home* v opts)
@@ -215,6 +239,7 @@
     :else v))
 
 (defn- expand-paths
+  "config with the values under each key vector of home-paths expanded."
   [config home-paths opts]
   (reduce (fn [m ks]
             (if (some? (get-in m ks))
@@ -224,6 +249,8 @@
           home-paths))
 
 (defn- check-config-options!
+  "Refuses the arguments and options of `load-edn-config` that are not of
+   their documented shape."
   [path defaults-map {:keys [edn home-paths missing dangling] empty-file :empty}]
   (when-not (or (string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
     (refuse! ::invalid-input "the configuration path must be a string, Path or File" {}))
@@ -300,3 +327,149 @@
                       (when-not (and (= :defaults empty-file) (= ::edn/no-form (:type (ex-data e))))
                         (throw e)))))]
        (expand-paths (merge defaults-map user) home-paths opts)))))
+
+;; Finding a directory upward
+
+(def ^:private find-up-keys
+  (into env-keys #{:ceiling :canonical? :owner-check? :inspect}))
+
+(defn- start-path
+  "start as an absolute, normalised Path: relative against the user.dir
+   property, and resolved to its real path with canonical?."
+  ^Path [start canonical? opts]
+  (when-not (or (and (string? start) (not (str/blank? start))) (instance? Path start)
+                (instance? java.io.File start))
+    (refuse! ::invalid-input "the start must be a non-blank string, a Path or a File" {}))
+  (let [p (fs/path start)
+        cwd (absolute ((:getprop opts) "user.dir"))
+        ^Path joined (cond
+                       (fs/absolute? p) p
+                       cwd (.resolve ^Path (fs/path cwd) ^Path p)
+                       :else (refuse! ::invalid-input
+                                      "the start is relative and the user.dir property is no absolute path"
+                                      {}))
+        p (.normalize joined)]
+    (if canonical?
+      (try (.toRealPath p (make-array LinkOption 0))
+           (catch IOException _ p))
+      p)))
+
+(defn- ceiling-path
+  "The ceiling of a walk as a Path, or nil for :root."
+  [ceiling canonical? opts]
+  (cond
+    (= :root ceiling) nil
+    (nil? ceiling) (start-path (home* opts) canonical? opts)
+    :else (start-path ceiling canonical? opts)))
+
+(defn- real-of
+  "The real path of p, or nil when it cannot be resolved."
+  ^Path [^Path p]
+  (try (.toRealPath p (make-array LinkOption 0))
+       (catch IOException _ nil)))
+
+(defn- trusted-directory?
+  "Whether real, the real path of a directory, is a real directory of the
+   current user that neither its group nor others may write."
+  [^Path real inspect]
+  (and real (nil? (bfs/ownership-problem real {:type :directory :inspect inspect}))))
+
+(defn find-up
+  "The first truthy value of (pred dir) for dir from start upward, each
+   directory as an absolute path string, or nil when no directory gives
+   one. start itself is tried first; a start, or any directory on the
+   way, that does not exist is passed over, since it holds nothing.
+
+   The walk stops, answering nil:
+     - after the ceiling, which is tried and never passed, whether it is
+       reached as spelled or as the same directory under another
+       spelling: the home directory by default, so a file planted high in the tree, such as
+       in /tmp or /, cannot capture work below it. A start that is not at
+       or below the ceiling is walked until the root of the file system
+       or a directory the next rule stops at;
+     - at a directory, reached through any links, that is not a real
+       directory owned by the current user, or that its group or others
+       may write, before pred sees it. /tmp, a shared checkout and
+       another user's home are never searched.
+
+   Options, besides :getenv and :getprop (home and user.dir):
+     :ceiling       a directory, or :root to walk to the root of the file
+                    system; the home directory by default. A caller that
+                    passes :root owns the decision that a file anywhere
+                    above start may speak for it
+     :canonical?    resolve start (and the ceiling) to their real paths
+                    first: false, which keeps the spelling start was given
+                    in, so a project reached through a link keeps the name
+                    the shell gives it
+     :owner-check?  apply the ownership rule above: true. Only for a
+                    caller that reads what it finds as plain data
+     :inspect       the briko.fs/Inspect the ownership check asks
+
+   Refuses with ::invalid-input a start that is no path, and ::no-home
+   when the default ceiling needs a home directory there is none of."
+  ([start pred] (find-up start pred nil))
+  ([start pred opts]
+   (let [opts (env-options opts find-up-keys)
+         {:keys [ceiling canonical? owner-check? inspect]
+          :or {owner-check? true}} opts
+         inspect (or inspect bfs/real-inspect)]
+     (when-not (ifn? pred)
+       (refuse! ::invalid-input "pred must be a function of a directory" {}))
+     (when-not (or (nil? ceiling) (= :root ceiling) (string? ceiling) (instance? Path ceiling)
+                   (instance? java.io.File ceiling))
+       (refuse! ::invalid-options ":ceiling must be a directory or :root" {:option :ceiling}))
+     (when-not (boolean? owner-check?)
+       (refuse! ::invalid-options ":owner-check? must be true or false" {:option :owner-check?}))
+     (when-not (satisfies? bfs/Inspect inspect)
+       (refuse! ::invalid-options ":inspect must implement briko.fs/Inspect" {:option :inspect}))
+     (let [start (start-path start (boolean canonical?) opts)
+           ceiling (ceiling-path ceiling (boolean canonical?) opts)
+           real-ceiling (some-> ceiling real-of)]
+       (loop [^Path dir start]
+         (when dir
+           (if-not (Files/exists dir (make-array LinkOption 0))
+             ;; a directory that does not exist holds nothing; its parent
+             ;; is checked like any other
+             (when-not (= dir ceiling)
+               (recur (.getParent dir)))
+             (let [real (real-of dir)]
+               (when (or (not owner-check?) (trusted-directory? real inspect))
+                 (or (pred (str dir))
+                     ;; the ceiling as spelled, or the same directory under
+                     ;; another spelling, such as /home and /var/home
+                     (when-not (or (= dir ceiling) (and real (= real real-ceiling)))
+                       (recur (.getParent dir)))))))))))))
+
+(defn files-named
+  "A predicate for `find-up`: for a directory holding at least one of
+   names (file names such as \".tool.edn\") as a regular file, reached
+   through any links, {:dir dir :files [path …] :refused [{:file :problem}
+   …]}, else nil. :files are the paths in the order of names whose file,
+   followed through links, is owned by the current user and writable by
+   neither its group nor others; :refused names every other one with its
+   `briko.fs/ownership-problem`. A directory whose files are all refused
+   still answers, so a caller can say why it ignored them instead of
+   silently searching further up.
+
+   Options :inspect (see `find-up`)."
+  ([names] (files-named names nil))
+  ([names opts]
+   (when-not (and (sequential? names) (seq names)
+                  (every? #(and (string? %) (not (str/blank? %)) (not (str/includes? % "/"))
+                                (not (#{"." ".."} %)))
+                          names))
+     (refuse! ::invalid-input "names must be a non-empty list of plain file names" {}))
+   (let [inspect (or (:inspect opts) bfs/real-inspect)]
+     (fn [dir]
+       (let [found (for [n names
+                         :let [f (fs/path dir n)]
+                         :when (fs/regular-file? f)]
+                     (let [problem (try
+                                     (bfs/ownership-problem (.toRealPath ^Path f (make-array LinkOption 0))
+                                                            {:type :file :inspect inspect})
+                                     (catch IOException _ :missing))]
+                       {:file (str f) :problem problem}))]
+         (when (seq found)
+           {:dir dir
+            :files (into [] (comp (remove :problem) (map :file)) found)
+            :refused (into [] (filter :problem) found)}))))))

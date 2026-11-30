@@ -8,6 +8,10 @@
    stage a race, such as a directory that appears just before a rename.
    Every step is recorded, so a test can assert which steps ran.
 
+   `inspect` answers briko.fs/Inspect from a map, for paths a test cannot
+   give another owner or mode for real, and asks the file system for the
+   rest.
+
    Pass the fake as the :ops option of a briko.fs write:
 
        (let [ops (fake/failing :move 1)]
@@ -20,7 +24,7 @@
 
 (def step-names
   "The name of each FileOps step as the script and `steps` see it."
-  #{:write :force :force-directory :link :move})
+  #{:write :force :force-directory :link :move :delete})
 
 (defn- describe
   "The arguments of a step as data a test can compare: paths as strings,
@@ -55,7 +59,11 @@
   (-move! [_ from to]
     (let [n (count (swap! recorded conj [:move from to]))]
       (script :move [from to] n))
-    (bfs/-move! bfs/real-ops from to)))
+    (bfs/-move! bfs/real-ops from to))
+  (-delete! [_ p]
+    (let [n (count (swap! recorded conj [:delete p]))]
+      (script :delete [p] n))
+    (bfs/-delete! bfs/real-ops p)))
 
 (defn scripted
   "FileOps that call (script step args n) before every step and then do
@@ -90,3 +98,35 @@
    bytes as their count."
   [^ScriptedOps ops]
   (mapv (fn [[step & args]] (into [step] (describe args))) @(:recorded ops)))
+
+(defrecord MapInspect [paths user]
+  bfs/Inspect
+  (-attributes [_ p]
+    (let [k (str p)]
+      (if (contains? paths k)
+        (let [attrs (get paths k)]
+          (when-not (= :absent attrs) attrs))
+        (bfs/-attributes bfs/real-inspect p))))
+  (-user [_]
+    (or user (bfs/-user bfs/real-inspect))))
+
+(defn inspect
+  "An Inspect that answers for the absolute paths (strings) in paths
+   from the map: their attributes {:type :uid :owner :permissions}, or
+   :absent for nothing there. Every other path is read from the file
+   system. With :user ({:uid :name}) in opts, that is the current user;
+   else the real one. Attributes a test gives are returned as given, so
+   one that leaves out :uid is compared by :owner."
+  ([paths] (inspect paths nil))
+  ([paths opts]
+   (when-not (and (map? paths) (every? string? (keys paths))
+                  (every? #(or (= :absent %) (map? %)) (vals paths)))
+     (throw (IllegalArgumentException. "paths maps path strings to attribute maps or :absent")))
+   (->MapInspect paths (:user opts))))
+
+(defn owned-by-other
+  "Attributes of a directory or file (type) that another user owns, mode
+   perms: for `inspect`."
+  ([type] (owned-by-other type "rwxr-xr-x"))
+  ([type perms]
+   {:type type :uid -1 :owner "briko-fake-other" :permissions perms}))
