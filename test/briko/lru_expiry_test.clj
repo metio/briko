@@ -2,7 +2,9 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.lru-expiry-test
-  (:require [briko.lru :as lru]
+  (:require [briko.clock :as clock]
+            [briko.clock.fake :as fake]
+            [briko.lru :as lru]
             [clojure.test :refer [deftest is testing]]))
 
 (defn- refusal
@@ -11,10 +13,10 @@
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
 
 (defn- clock
-  "A clock at `start` ms and a function advancing it."
+  "A fake clock at `start` ms and a function advancing it by ms."
   [start]
-  (let [t (atom start)]
-    [#(deref t) #(swap! t + %)]))
+  (let [c (fake/clock {:mono-ns (* 1000000 (long start))})]
+    [c #(fake/advance! c %)]))
 
 (deftest an-entry-older-than-the-ttl-is-a-miss
   (let [[now advance!] (clock 1000)
@@ -152,16 +154,23 @@
     (lru/put! c :c 3)
     (is (= {:b 2 :c 3} (lru/snapshot c)))))
 
-(deftest the-default-clock-is-monotonic-milliseconds
-  (let [a (lru/monotonic-ms)
-        b (lru/monotonic-ms)]
-    (is (<= a b))
-    (let [c (lru/cache 2 {:ttl-ms 60000})]
-      (lru/put! c :a 1)
-      (is (= [1] (lru/lookup c :a))))))
+(deftest the-default-clock-is-the-system-clock
+  (let [c (lru/cache 2 {:ttl-ms 60000})]
+    (is (identical? clock/system (:clock c)))
+    (lru/put! c :a 1)
+    (is (= [1] (lru/lookup c :a)))))
+
+(deftest a-wall-clock-step-does-not-expire-an-entry
+  (let [c (fake/clock {:wall-ms 1700000000000})
+        cache (lru/cache 2 {:ttl-ms 100 :clock c})]
+    (lru/put! cache :a 1)
+    (fake/set-wall! c 1800000000000)
+    (is (= [1] (lru/lookup cache :a)))
+    (fake/advance! c 100)
+    (is (nil? (lru/lookup cache :a)))))
 
 (deftest invalid-options-are-refused
-  (doseq [opts [{:ttl-ms 0} {:ttl-ms -5} {:ttl-ms 1.5} {:ttl-from :read} {:clock 5}
+  (doseq [opts [{:ttl-ms 0} {:ttl-ms -5} {:ttl-ms 1.5} {:ttl-from :read} {:clock 5} {:clock (constantly 1)}
                 {:on-evict "x"} {:other 1} [:ttl-ms 5]]]
     (is (= ::lru/invalid-arguments (refusal #(lru/cache 4 opts))) (pr-str opts)))
   (let [c (lru/cache 4)]
@@ -170,8 +179,22 @@
     (doseq [opts [{:keep? 5} {:ttl-ms -1} {:other 1}]]
       (is (= ::lru/invalid-arguments (refusal #(lru/through c :a (constantly 1) opts))) (pr-str opts)))
     (is (zero? (lru/size c)) "a refused store stores nothing"))
-  (testing "a clock that returns no integer"
-    (doseq [bad [nil 1.5 "1"]]
-      (let [c (lru/cache 4 {:clock (constantly bad)})]
-        (is (= ::lru/invalid-arguments (refusal #(lru/put! c :a 1))) (pr-str bad)))))
   (is (= #{::lru/invalid-arguments ::lru/recursive-load} lru/refusal-types)))
+
+(deftest time-is-read-in-whole-milliseconds-across-zero
+  (let [c (fake/clock {:mono-ns -1500000})
+        cache (lru/cache 2 {:ttl-ms 2 :clock c})]
+    (lru/put! cache :a 1)
+    (fake/advance-ns! c 1000000)
+    (is (= [1] (lru/lookup cache :a)) "-1.5 ms stored as -2, read at -1")
+    (fake/advance-ns! c 500000)
+    (is (nil? (lru/lookup cache :a)) "at 0 the two milliseconds have passed")))
+
+(deftest a-long-lifetime-is-counted-in-full
+  (let [c (fake/clock)
+        cache (lru/cache 2 {:ttl-ms 60000 :clock c})]
+    (lru/put! cache :a 1)
+    (fake/advance! c 59999)
+    (is (= [1] (lru/lookup cache :a)))
+    (fake/advance! c 1)
+    (is (nil? (lru/lookup cache :a)))))

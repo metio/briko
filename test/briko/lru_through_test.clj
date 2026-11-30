@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.lru-through-test
-  (:require [briko.lru :as lru]
+  (:require [briko.clock.fake :as fake]
+            [briko.lru :as lru]
             [clojure.test :refer [deftest is testing]])
   (:import (java.util.concurrent CountDownLatch TimeUnit)))
 
@@ -82,14 +83,14 @@
     (is (= :ok (lru/through c :k (constantly :never) opts)) "a kept value is served")))
 
 (deftest the-ttl-of-a-loaded-entry-may-depend-on-its-value
-  (let [now (atom 0)
-        c (lru/cache 4 {:clock #(deref now)})
+  (let [now (fake/clock)
+        c (lru/cache 4 {:clock now})
         ttl (fn [{:keys [complete?]}] (when-not complete? 60000))
         calls (atom 0)
         load (fn [v] (fn [] (swap! calls inc) v))]
     (lru/through c :partial (load {:complete? false}) {:ttl-ms ttl})
     (lru/through c :full (load {:complete? true}) {:ttl-ms ttl})
-    (swap! now + 60000)
+    (fake/advance! now 60000)
     (lru/through c :partial (load {:complete? false}) {:ttl-ms ttl})
     (lru/through c :full (load {:complete? true}) {:ttl-ms ttl})
     (is (= 3 @calls) "only the incomplete answer expired")

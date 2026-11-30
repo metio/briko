@@ -13,11 +13,10 @@
    store costs a logarithmic update, and needs no class babashka lacks
    (it has no java.util.LinkedHashMap).
 
-   Time comes from the cache's :clock, a function of no arguments that
-   returns milliseconds on a clock that never goes back, so tests advance
-   time without sleeping. It defaults to `monotonic-ms`. The function is
-   the seam until briko has a clock protocol shared by every brick; the
-   cache will then take an implementation of that protocol.
+   Time comes from the monotonic reading of the cache's :clock, a
+   `briko.clock/Clock`, so a step of the wall clock neither expires nor
+   revives an entry, and tests advance a `briko.clock.fake` clock instead
+   of sleeping.
 
    The cache drops an entry on its own in two cases: it expired, or a
    store went beyond the bound. Expired entries go first, so a full cache
@@ -26,7 +25,8 @@
    A caller removing or replacing an entry is no eviction.
 
    Every refusal is an ex-info whose data carries a stable :type, one of
-   `refusal-types`.")
+   `refusal-types`."
+  (:require [briko.clock :as clock]))
 
 (set! *warn-on-reflection* true)
 
@@ -38,12 +38,6 @@
   "Throws ::invalid-arguments with `message`."
   [message]
   (throw (ex-info message {:type ::invalid-arguments})))
-
-(defn monotonic-ms
-  "Milliseconds from System/nanoTime: a clock that never goes back,
-   meaningful only as a difference. The default :clock of a cache."
-  ^long []
-  (quot (System/nanoTime) 1000000))
 
 (defn- positive-int?
   "Whether `x` is an int above zero."
@@ -59,8 +53,8 @@
    - :ttl-from, :write (the default) or :access: with :access a lookup,
      a `through` hit and an `update!` restart the lifetime of an entry
      that has one, so it expires after it went unused that long;
-   - :clock, a function of no arguments returning milliseconds that never
-     go back (`monotonic-ms` by default);
+   - :clock, the `briko.clock/Clock` whose monotonic reading ages
+     entries, or nil for `briko.clock/system`;
    - :on-evict, a function of the key, the value and the cause
      (:expired or :capacity), called once for every entry the cache
      drops, on the thread whose call dropped it, after the cache was
@@ -80,25 +74,26 @@
        (invalid! ":ttl-ms must be a positive int"))
      (when-not (#{:write :access} ttl-from)
        (invalid! ":ttl-from must be :write or :access"))
-     (when-not (or (nil? clock) (ifn? clock))
-       (invalid! ":clock must be a function"))
+     (when-not (or (nil? clock) (clock/clock? clock))
+       (invalid! ":clock must be a briko.clock/Clock"))
      (when-not (or (nil? on-evict) (ifn? on-evict))
        (invalid! ":on-evict must be a function"))
      {:bound (long bound)
       :ttl-ms ttl-ms
       :sliding? (= :access ttl-from)
-      :clock (or clock monotonic-ms)
+      :clock (clock/of clock)
       :on-evict on-evict
       :state (atom {:tick 0 :entries {} :order (sorted-map) :expiry (sorted-map)})
       :loading (atom {})})))
 
 (defn- now
-  "The time on the clock of cache `c`, refused unless it is an integer."
+  "The monotonic reading of the clock of cache `c`, in milliseconds."
   ^long [{:keys [clock]}]
-  (let [t (clock)]
-    (when-not (int? t)
-      (invalid! "the :clock of a cache must return an integer"))
-    (long t)))
+  ;; Floored, so the reading never steps back where it crosses zero.
+  ;; Math/floorDiv is avoided: babashka picks its int overload.
+  (let [ns (clock/mono-ns clock)
+        q (quot ns 1000000)]
+    (if (and (neg? ns) (not (zero? (rem ns 1000000)))) (dec q) q)))
 
 ;; An entry is [value tick expires-at lifetime], the last two nil when
 ;; it never expires. :order maps each tick to its key and :expiry each

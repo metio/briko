@@ -4,7 +4,8 @@
 (ns briko.lru-property-test
   "briko.lru against a model that keeps every entry in a plain map and
    finds the least recently used and the expired ones by scanning it."
-  (:require [briko.lru :as lru]
+  (:require [briko.clock.fake :as fake]
+            [briko.lru :as lru]
             [clojure.test :refer [deftest is]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -85,10 +86,11 @@
                  :else (let [[m d] (store model k v nil now bound)] [m v (into expired d)])))))
 
 (defn- run
-  "Applies `o` to cache `c` at clock atom `now`."
-  [c now [kind k v x]]
+  "Applies `o` to cache `c`, advancing clock `clk` and its reading `now`
+   in ms together."
+  [c clk now [kind k v x]]
   (case kind
-    :advance (do (swap! now + k) nil)
+    :advance (do (swap! now + k) (fake/advance! clk k) nil)
     :put (lru/put! c k v (when x {:ttl-ms x}))
     :put-new (lru/put-new! c k v)
     :lookup (lru/lookup c k)
@@ -100,8 +102,9 @@
   "Whether a cache with `bound` and `opts` agrees with the model over `ops`."
   [bound {:keys [ttl-ms ttl-from]} ops]
   (let [now (atom 0)
+        clk (fake/clock)
         evicted (atom [])
-        c (lru/cache bound (cond-> {:clock #(deref now)
+        c (lru/cache bound (cond-> {:clock clk
                                     :on-evict (fn [k v cause] (swap! evicted conj [k v cause]))}
                              ttl-ms (assoc :ttl-ms ttl-ms)
                              ttl-from (assoc :ttl-from ttl-from)))]
@@ -110,7 +113,7 @@
       (if-not o
         true
         (let [_ (reset! evicted [])
-              answer (run c now o)
+              answer (run c clk now o)
               ;; :advance moves the clock first, so the model purges at the new time.
               at @now
               [model' expected dropped] (step model o at bound)
