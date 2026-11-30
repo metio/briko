@@ -34,7 +34,13 @@
      terminal: true, false, or nil when that cannot be told.")
   (window-size [terminal]
     "The size of the controlling terminal as [rows columns], or nil when
-     there is none or it cannot be read."))
+     there is none or it cannot be read.")
+  (console? [terminal]
+    "Whether the runtime reports a console for this process (for the JVM,
+     System/console is not nil). Its meaning varies by runtime: from Java
+     22 on, a JVM may report a console when the standard streams are
+     redirected, so it is consulted only where a stream's kind cannot be
+     told and the caller asked for it (see `attended?`)."))
 
 (def refusal-types
   "Every :type a refusal carries."
@@ -97,7 +103,9 @@
   (window-size [_]
     (let [{:keys [exit out]} (process/run ["stty" "size"] {:in :tty :timeout-ms 2000})]
       (when (zero? (long exit))
-        (parse-size out)))))
+        (parse-size out))))
+  (console? [_]
+    (some? (System/console))))
 
 (def system
   "The Terminal of this process. The environment is System/getenv. A stream
@@ -105,7 +113,8 @@
    device; without /proc that is unknown (nil). The size is what
    `stty size` prints with the controlling terminal as its stdin, run
    through briko.process within 2 seconds, or nil when there is no
-   controlling terminal or stty fails. It is a record, because babashka
+   controlling terminal or stty fails. It reports a console when
+   System/console is not nil. It is a record, because babashka
    stops counting a reify as satisfying a protocol once a record extends
    that protocol."
   (->SystemTerminal))
@@ -210,3 +219,35 @@
          (when-let [[_ columns] (window-size terminal)]
            (when (<= 1 (long columns) max-columns) columns))
          fallback))))
+
+(def ^:private unknown-policies
+  #{:unattended :console})
+
+(defn attended?
+  "Whether an operator is at a terminal to answer: stdin, where an answer
+   is read, and stderr, where a question and a picker are drawn, are both
+   terminals. Either stream known not to be one (a pipe, a file,
+   /dev/null) makes the answer false, whatever else holds.
+
+   Where a stream's kind cannot be told (no /proc, as on macOS), the
+   answer is false by default, because the unsafe mistake is to start a
+   confirmation, a picker or a shared session nobody watches. The option
+   :when-unknown :console lets the runtime's console decide instead (see
+   `console?`); a caller that takes it accepts that a JVM from Java 22 on
+   may report a console for redirected streams.
+
+   Options: :terminal, and :when-unknown, :unattended (the default) or
+   :console. Refuses anything else with ::invalid-options."
+  ([] (attended? nil))
+  ([opts]
+   (let [{:keys [terminal when-unknown]}
+         (options opts
+                  {:when-unknown :unattended}
+                  {:when-unknown [unknown-policies ":unattended or :console"]})
+         in (tty? terminal :stdin)
+         err (tty? terminal :stderr)]
+     (cond
+       (or (false? in) (false? err)) false
+       (and (true? in) (true? err)) true
+       (= :console when-unknown) (true? (console? terminal))
+       :else false))))
