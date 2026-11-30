@@ -2,8 +2,9 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.http.json
-  "GETs JSON from an HTTP API: `get-json` answers the parsed body of one
-   resource, `get-pages` every item of a paginated list. Both go through
+  "Calls JSON HTTP APIs: `get-json` answers the parsed body of one
+   resource, `get-pages` every item of a paginated list, and `post-json`
+   the parsed answer to a JSON body it posts. All go through
    `briko.http/request` and `briko.json`, so every bound of those holds,
    and both refuse an answer they cannot use with a stable :type.
 
@@ -37,8 +38,11 @@
    request is repeated after each pause of :retry-pauses-ms, or after the
    wait the server asked for when that is longer. A server asking for
    more than :max-wait-ms is refused at once, its wait in :wait-ms, so a
-   caller can come back later instead of holding a thread. Only GET is
-   sent, so a repeat cannot double an effect. Waiting goes through the
+   caller can come back later instead of holding a thread. A GET is
+   repeated, so a repeat cannot double an effect, unless it is a
+   `post-json` its caller declares idempotent with {:idempotent? true},
+   such as a read-only JSON-RPC method; any other POST is sent once and
+   a transient answer refused. Waiting goes through the
    `Clock` passed as :clock, `system-clock` when nil, so tests do not
    wait.
 
@@ -121,14 +125,20 @@
    - :items, a function from a parsed page to its list of items: identity.
    - :page-param, the name of the page number query parameter for a
      server that sends no Link header, or nil to read one page: nil.
-   - :max-pages, the most pages to read: 100."
+   - :max-pages, the most pages to read: 100.
+
+   `post-json` also takes:
+
+   - :idempotent?, whether the call may be repeated after a transient
+     answer without doubling its effect: false, so it is sent once."
   {:json {:keys :keyword}
    :retry-pauses-ms [2000 10000]
    :max-wait-ms 60000
    :clock nil
    :items identity
    :page-param nil
-   :max-pages 100})
+   :max-pages 100
+   :idempotent? false})
 
 (defn- non-negative-int?
   "Whether x is an int from 0."
@@ -144,7 +154,8 @@
    :clock [(fn [x] (or (nil? x) (satisfies? Clock x))) "nil or a briko.http.json/Clock"]
    :items [ifn? "a function"]
    :page-param [(fn [x] (or (nil? x) (and (string? x) (not (str/blank? x))))) "nil or a non-blank string"]
-   :max-pages [(fn [x] (and (int? x) (pos? (long x)))) "a positive int"]})
+   :max-pages [(fn [x] (and (int? x) (pos? (long x)))) "a positive int"]
+   :idempotent? [boolean? "a boolean"]})
 
 (def ^:private page-options
   "The options only `get-pages` takes."
@@ -153,15 +164,22 @@
 (defn- split-options
   "opts split into [the options of this namespace merged over `defaults`,
    the options for `briko.http/request`], refusing with ::invalid-options
-   an invalid option, an option of `get-pages` given to `get-json` (pages?
-   false), and :as, which this namespace sets."
-  [opts pages?]
+   an invalid option, an option of `get-pages` given to another function,
+   :idempotent? given to a GET, :as, which this namespace sets, and :body,
+   which `post-json` takes as an argument. call is :get-json, :get-pages
+   or :post-json."
+  [opts call]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-options "the options must be a map" {}))
-  (when (contains? opts :as)
-    (refuse! ::invalid-options ":as is set by briko.http.json" {:option :as}))
-  (when-let [k (and (not pages?) (first (sort (filter page-options (keys opts)))))]
+  (doseq [k [:as :body]]
+    (when (contains? opts k)
+      (refuse! ::invalid-options (str k " is set by briko.http.json") {:option k})))
+  (when-let [k (and (not= :get-pages call) (first (sort (filter page-options (keys opts)))))]
     (refuse! ::invalid-options (str k " applies only to get-pages") {:option k}))
+  (when (and (not= :post-json call) (contains? opts :idempotent?))
+    (refuse! ::invalid-options ":idempotent? applies only to post-json; a GET is always repeated" {:option :idempotent?}))
+  (when (and (= :post-json call) (contains? opts :retry-pauses-ms) (not (:idempotent? opts)))
+    (refuse! ::invalid-options ":retry-pauses-ms needs :idempotent? true; a POST is otherwise sent once" {:option :retry-pauses-ms}))
   (let [own (merge defaults (select-keys opts (keys defaults)))]
     (doseq [[k [valid? wanted]] option-checks]
       (when-not (valid? (get own k))
@@ -238,13 +256,14 @@
     :else ::client))
 
 (defn- refuse-status!
-  "Refuses the answer resp, a response of `briko.http/request` with a
-   byte body, by its status, with extra merged into the data."
-  [{:keys [status headers body url]} extra]
+  "Refuses the answer resp to a request with method (\"GET\" or
+   \"POST\"), a response of `briko.http/request` with a byte body, by its
+   status, with extra merged into the data."
+  [method {:keys [status headers body url]} extra]
   (let [text (excerpt (or body (byte-array 0)))
         safe-url (http/redacted-url url)]
     (refuse! (status-type status headers)
-             (str "GET " safe-url " answered " status (when (seq text) (str ": " text)))
+             (str method " " safe-url " answered " status (when (seq text) (str ": " text)))
              (cond-> (merge {:status status :url safe-url} extra)
                (seq text) (assoc :excerpt text)))))
 
@@ -265,15 +284,17 @@
                {:url (http/redacted-url url)} e))))
 
 (defn- fetch
-  "The 2xx answer of a GET of url with the request options http-opts,
-   repeating a transient answer as the namespace docstring describes
-   under own, the options of this namespace; any other answer is
-   refused."
-  [url own http-opts]
+  "The 2xx answer of a request of method (:get or :post) to url with the
+   request options http-opts, repeating a transient answer as the
+   namespace docstring describes under own, the options of this
+   namespace; any other answer is refused. A POST is repeated only when
+   own says it is idempotent."
+  [method url own http-opts]
   (let [clock (or (:clock own) system-clock)
-        max-wait (long (:max-wait-ms own))]
-    (loop [pauses (seq (:retry-pauses-ms own))]
-      (let [{:keys [status headers] :as resp} (http/request :get url http-opts)]
+        max-wait (long (:max-wait-ms own))
+        label (str/upper-case (name method))]
+    (loop [pauses (when (or (= :get method) (:idempotent? own)) (seq (:retry-pauses-ms own)))]
+      (let [{:keys [status headers] :as resp} (http/request method url http-opts)]
         (cond
           (<= 200 status 299) resp
 
@@ -281,16 +302,17 @@
           (let [wait (rate-wait-ms headers (-now-ms clock))
                 extra (when (pos? wait) {:wait-ms wait})]
             (if (or (nil? pauses) (< max-wait wait))
-              (refuse-status! resp extra)
+              (refuse-status! label resp extra)
               (do (sleep! clock (max (long (first pauses)) wait) url)
                   (recur (next pauses)))))
 
-          :else (refuse-status! resp nil))))))
+          :else (refuse-status! label resp nil))))))
 
 (defn- parse
-  "The JSON value of the 2xx answer resp under own, nil for an empty or
-   blank body, refusing a body briko.json does not read with ::decode."
-  [{:keys [body url]} own http-opts]
+  "The JSON value of the 2xx answer resp to a request with method label
+   under own, nil for an empty or blank body, refusing a body briko.json
+   does not read with ::decode."
+  [label {:keys [body url]} own http-opts]
   (let [^bytes body body]
     (when-not (str/blank? (String. body StandardCharsets/UTF_8))
       (try
@@ -298,7 +320,7 @@
                                       (:json own)))
         (catch clojure.lang.ExceptionInfo e
           (if (and (json/refusal? e) (not= ::json/invalid-options (:type (ex-data e))))
-            (refuse! ::decode (str "GET " (http/redacted-url url) " answered no JSON that can be read: " (ex-message e))
+            (refuse! ::decode (str label " " (http/redacted-url url) " answered no JSON that can be read: " (ex-message e))
                      {:url (http/redacted-url url) :reason (:type (ex-data e))} e)
             (throw e)))))))
 
@@ -310,8 +332,28 @@
    answer."
   ([url] (get-json url nil))
   ([url opts]
-   (let [[own http-opts] (split-options opts false)]
-     (parse (fetch url own http-opts) own http-opts))))
+   (let [[own http-opts] (split-options opts :get-json)]
+     (parse "GET" (fetch :get url own http-opts) own http-opts))))
+
+(defn post-json
+  "The parsed JSON answer to a POST of body, any value
+   `briko.json/write-string` writes, to url as `application/json`. opts
+   are those of `get-json` plus :idempotent? (see `defaults`); the
+   request carries `Content-Type: application/json` and `Accept:
+   application/json` unless :headers names them. Refuses as `get-json`
+   does. A transient answer is repeated only with {:idempotent? true},
+   and :retry-pauses-ms is refused without it, so a call that is not
+   safe to repeat is never sent twice."
+  ([url body] (post-json url body nil))
+  ([url body opts]
+   (let [[own http-opts] (split-options opts :post-json)
+         given (set (map (comp str/lower-case name) (keys (:headers http-opts))))
+         http-opts (-> http-opts
+                       (update :headers (fn [hs] (cond-> (or hs {})
+                                                   (not (given "content-type")) (assoc "Content-Type" "application/json")
+                                                   (not (given "accept")) (assoc "Accept" "application/json"))))
+                       (assoc :body (.getBytes ^String (json/write-string body) StandardCharsets/UTF_8)))]
+     (parse "POST" (fetch :post url own http-opts) own http-opts))))
 
 ;; Paging
 
@@ -363,7 +405,7 @@
    with ::decode, and the cases the namespace docstring names."
   ([url] (get-pages url nil))
   ([url opts]
-   (let [[own http-opts] (split-options opts true)
+   (let [[own http-opts] (split-options opts :get-pages)
          {:keys [items page-param max-pages]} own
          query (:query http-opts)
          page-opts (fn [page] (cond-> http-opts
@@ -373,8 +415,8 @@
             page 1
             size nil
             acc []]
-       (let [resp (fetch request-url own req-opts)
-             xs (items (parse resp own req-opts))
+       (let [resp (fetch :get request-url own req-opts)
+             xs (items (parse "GET" resp own req-opts))
              _ (when-not (or (nil? xs) (sequential? xs))
                  (refuse! ::decode (str "page " page " of " (http/redacted-url request-url) " holds no list of items")
                           {:url (http/redacted-url request-url) :page page}))
