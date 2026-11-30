@@ -103,6 +103,19 @@
    handshake through the tunnel is bounded by :timeout-ms only, because
    java.net.http applies its connect timeout to the hop to the tunnel.
 
+   :public-only? true is for a service that fetches URLs its callers
+   name, which must not let them reach its own network. Every hop must be
+   https. Before the first hop to an origin, its host is resolved once
+   through :resolver (a briko.net/Resolver, the system's by default)
+   within the connect timeout and the deadline, and the request is
+   refused with ::address-refused unless every address is public
+   (briko.net/public-address?). The connection then goes to the first of
+   those addresses through the :connect-to tunnel, so the HTTP client
+   never resolves the name itself and a resolver that answers otherwise
+   a moment later (DNS rebinding) cannot move the connection. A redirect
+   to another origin is checked the same way and gets a connection of
+   its own. :public-only? excludes :connect-to and :allow-insecure-http?.
+
    The client speaks HTTP/1.1, uses the system's trust store unless
    :ssl-context supplies another (`trust-context` builds one that trusts
    only the given certificates) and is closed before `request` returns.
@@ -183,7 +196,11 @@
    - :transport, the `Transport` that carries the request, or nil for
      `jdk-transport`: nil.
    - :decompress?, whether to ask for and decode gzip and deflate
-     bodies: false."
+     bodies: false.
+   - :public-only?, whether every host must resolve to public addresses
+     only, the connection pinned to a checked one: false.
+   - :resolver, with :public-only?, the briko.net/Resolver that resolves
+     each host, or nil for briko.net/system-resolver: nil."
   {:headers {}
    :query nil
    :body nil
@@ -202,14 +219,16 @@
    :max-lines nil
    :idle-timeout-ms nil
    :transport nil
-   :decompress? false})
+   :decompress? false
+   :public-only? false
+   :resolver nil})
 
 (def refusal-types
   "Every :type a refusal carries."
   #{::invalid-options ::invalid-url ::insecure-url ::invalid-header ::invalid-trust
     ::connect-failed ::connect-timeout ::tls-failed ::timeout ::too-large
     ::too-many-redirects ::redirect-refused ::file-failed ::failed ::interrupted
-    ::idle-timeout ::line-too-long ::on-line-failed ::bad-encoding})
+    ::idle-timeout ::line-too-long ::on-line-failed ::bad-encoding ::address-refused})
 
 (defn- refuse!
   "Throws an ex-info with message whose data is data with :type type,
@@ -442,7 +461,9 @@
    :max-lines [(fn [n] (or (nil? n) (pos-int-below? Long/MAX_VALUE n))) "nil or a positive int"]
    :idle-timeout-ms [(fn [n] (or (nil? n) (pos-int-below? Integer/MAX_VALUE n))) "nil or a positive int"]
    :transport [(fn [t] (or (nil? t) (satisfies? Transport t))) "nil or a briko.http/Transport"]
-   :decompress? [boolean? "a boolean"]})
+   :decompress? [boolean? "a boolean"]
+   :public-only? [boolean? "a boolean"]
+   :resolver [(fn [r] (or (nil? r) (satisfies? net/Resolver r))) "nil or a briko.net/Resolver"]})
 
 (def ^:private line-options
   #{:on-line :max-line-bytes :on-long-line :max-lines})
@@ -476,6 +497,13 @@
       (refuse! ::invalid-options "a HEAD request has no body to read as lines" {:option :as}))
     (when-let [k (and (not= :lines (:as opts)) (first (sort (filter line-options (keys raw)))))]
       (refuse! ::invalid-options (str k " applies only to :as :lines") {:option k}))
+    (when (:public-only? opts)
+      (when (:connect-to opts)
+        (refuse! ::invalid-options ":public-only? chooses the address itself and excludes :connect-to" {:option :connect-to}))
+      (when (:allow-insecure-http? opts)
+        (refuse! ::invalid-options ":public-only? requires https and excludes :allow-insecure-http?" {:option :allow-insecure-http?})))
+    (when (and (:resolver opts) (not (:public-only? opts)))
+      (refuse! ::invalid-options ":resolver applies only with :public-only? true" {:option :resolver}))
     opts))
 
 (defn trust-context
@@ -1353,6 +1381,28 @@
        :headers headers
        :body (when-not to-get? body)})))
 
+(defn- pinned
+  "The :connect-to that reaches the https uri at a public address of its
+   host, resolved once through the :resolver of opts within the connect
+   timeout and the time left before deadline. Refuses a host that is not
+   public with ::address-refused, one that does not resolve with
+   ::connect-failed and a resolver that does not answer in time with
+   ::connect-timeout."
+  [^URI uri {:keys [resolver connect-timeout-ms]} deadline]
+  (let [url (redacted uri)
+        remaining (remaining-ms deadline)
+        timeout (max 1 (min (long connect-timeout-ms) remaining))
+        addresses (try (net/resolve-public (.getHost uri) {:resolver resolver :timeout-ms (min timeout 600000)})
+                       (catch clojure.lang.ExceptionInfo e
+                         (case (:type (ex-data e))
+                           ::net/not-public (refuse! ::address-refused "the host resolves to an address that is not on the public internet" {:url url})
+                           ::net/unresolved (refuse! ::connect-failed "the host could not be resolved" {:url url})
+                           ::net/resolve-timeout (refuse! (if (< remaining (long connect-timeout-ms)) ::timeout ::connect-timeout)
+                                                          "resolving the host took too long" {:url url})
+                           (throw e))))
+        port (if (pos? (.getPort uri)) (.getPort uri) 443)]
+    {:host (net/address-text (first addresses)) :port port}))
+
 (defn request
   "Sends one HTTP request for method (:get :head :post :put :patch
    :delete :options) to url and returns {:status :headers :body :url}.
@@ -1360,29 +1410,40 @@
    rules every request follows and `refusal-types` for its refusals."
   ([method url] (request method url nil))
   ([method url opts]
-   (let [{:keys [timeout-ms max-redirects as connect-to transport] :as opts} (options method opts)
+   (let [{:keys [timeout-ms max-redirects as connect-to transport public-only?] :as opts} (options method opts)
          headers (cond-> (check-headers! (:headers opts))
                    (:decompress? opts) accepting-encodings)
          ^URI first-uri (parse-url (with-query url (:query opts)) ::invalid-url)
          _ (check-scheme! first-uri (:allow-insecure-http? opts))
          _ (when (and connect-to (not (https? first-uri)))
              (refuse! ::invalid-options ":connect-to needs an https URL" {:option :connect-to :url (redacted first-uri)}))
+         _ (when (and public-only? (not (https? first-uri)))
+             (refuse! ::insecure-url ":public-only? needs an https URL" {:url (redacted first-uri)}))
          _ (when (map? as) (check-file-directory! first-uri (:file as)))
          body (let [b (:body opts)]
                 (if (string? b) (.getBytes ^String b StandardCharsets/UTF_8) b))
          deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
          start-origin (origin first-uri)
-         connection (-open (or transport jdk-transport)
-                           {:url (str first-uri)
-                            :connect-timeout-ms (:connect-timeout-ms opts)
-                            :ssl-context (:ssl-context opts)
-                            :connect-to connect-to
-                            :deadline deadline})]
+         open! (fn [^URI uri]
+                 (-open (or transport jdk-transport)
+                        {:url (str uri)
+                         :connect-timeout-ms (:connect-timeout-ms opts)
+                         :ssl-context (:ssl-context opts)
+                         :connect-to (if public-only? (pinned uri opts deadline) connect-to)
+                         :deadline deadline}))
+         ;; With :public-only? a connection is pinned to one origin's
+         ;; checked address, so a hop to another origin opens its own.
+         connection (volatile! [start-origin (open! first-uri)])]
      (try
        (loop [hop {:uri first-uri :method method :headers headers :body body}
               followed 0]
          (let [^URI uri (:uri hop)
-               resp (send! connection hop deadline opts)
+               _ (when (and public-only? (not= (origin uri) (first @connection)))
+                   (let [[_ c] @connection]
+                     (vreset! connection nil)
+                     (-close c)
+                     (vreset! connection [(origin uri) (open! uri)])))
+               resp (send! (second @connection) hop deadline opts)
                status (long (:status resp))
                read? (and (not= :head (:method hop)) (or (not (map? as)) (<= 200 status 299)))]
            (if (and (redirect-statuses status) (pos? (long max-redirects)))
@@ -1417,7 +1478,7 @@
                  (do (close-quietly (:body resp))
                      (assoc answer :body nil)))))))
        (finally
-         (-close connection))))))
+         (when-let [[_ c] @connection] (-close c)))))))
 
 (defn ok?
   "Whether response has a 2xx status."
