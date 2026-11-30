@@ -841,11 +841,13 @@
       (finally
         (when-let [h (deref started 0 nil)] ((:stop h)))))))
 
-(deftest a-run-is-not-stopped-on-exit-unless-it-asks
+(deftest a-run-is-stopped-on-exit-unless-it-opts-out
   (let [before (registered-count)
-        during (promise)]
+        during (promise)
+        opted-out (promise)]
     (is (zero? (:exit (process/run ["true"] {:on-start (fn [_] (deliver during (registered-count)))}))))
-    (is (= before @during))
-    (is (zero? (:exit (process/run ["true"] {:stop-on-exit? true}))))
+    (is (= (inc before) @during) "registered by default")
+    (is (zero? (:exit (process/run ["true"] {:stop-on-exit? false :on-start (fn [_] (deliver opted-out (registered-count)))}))))
+    (is (= before @opted-out) "not registered when it opts out")
     (is (= before (registered-count)) "a run that returned is unregistered")
     (is (= ::process/invalid-options (refusal #(process/run ["true"] {:stop-on-exit? "yes"}))))))

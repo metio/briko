@@ -129,9 +129,20 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
     (finally (process/close tunnel))))
 ```
 
-  `run` takes `:stop-on-exit? true` to have the same hook stop a run in flight. Both `run` and `start` take the `briko.process/Runner` that runs the program as `:runner`; nil means `briko.process/local-runner`, which runs it on this host. The argv and options are checked before the runner is called, so every runner refuses the same calls, and a wrapper that logs or refuses calls before handing them to `local-runner` is one `reify`.
+  The same hook stops a run in flight, unless it was called with `:stop-on-exit? false`.
 
-- `briko.process.fake` is a scripted `briko.process/Runner` for tests. Rules pair a matcher (an exact argv vector or a predicate of the argv) with a response (a partial result map, or a function of the argv and the options); the first match answers, and a call no rule matches is refused with `:briko.process.fake/unscripted`. `timed-out` and `not-launched` script exits 124 and 127, `:ports` the loopback ports a started program accepts for `wait-ready`. Results are built by the same functions as real ones, so they carry the same keys, limits and decoding, and stdout to `{:file path}` is written. `calls` returns every call with its argv and the options the runner received.
+  Streams need not pass through this process. `:in :inherit` reads this process's stdin, `:out` and `:err` take `:inherit` (this process's stream, such as the operator's terminal) or `:discard` (the null device), and the deadline, the tree kill and the shutdown hook still apply. Discarded output also lets a program leave a daemon behind, such as a clipboard server, without that daemon holding the run open; the result then has `:out nil`. `:on-out-line` and `:on-err-line` hand each line of a captured stream (or of stdout to a file) to a function as it arrives, without its line end and with a last line without a newline handed over at the end; a line longer than `:max-line-bytes` (64 KiB) is cut at a whole UTF-8 character. A callback that throws gets no further line and has the program stopped; `run` then refuses with `:briko.process/on-line-failed` and `start`'s `output` carries `:on-line-failed? true`. `:env` gives the program exactly the environment it names and nothing of this process's, and is refused together with `:extra-env` or `:unset-env`.
+
+```clojure
+(process/run ["kubectl" "edit" "deployment/web"] {:in :inherit :out :inherit :err :inherit :timeout-ms :none})
+(process/run ["xclip" "-selection" "clipboard"] {:in secret :out :discard :err :discard :timeout-ms 5000})
+(process/run ["make" "test"] {:on-out-line #(log/info %) :on-err-line #(log/warn %) :err-keep :tail})
+(process/run ["helper"] {:env {"PATH" "/usr/bin:/bin" "HOME" home}})
+```
+
+  Both `run` and `start` take the `briko.process/Runner` that runs the program as `:runner`; nil means `briko.process/local-runner`, which runs it on this host. The argv and options are checked before the runner is called, so every runner refuses the same calls, and a wrapper that logs or refuses calls before handing them to `local-runner` is one `reify`.
+
+- `briko.process.fake` is a scripted `briko.process/Runner` for tests. Rules pair a matcher (an exact argv vector or a predicate of the argv) with a response (a partial result map, or a function of the argv and the options); the first match answers, and a call no rule matches is refused with `:briko.process.fake/unscripted`. `timed-out` and `not-launched` script exits 124 and 127, `:ports` the loopback ports a started program accepts for `wait-ready`. Results are built by the same functions as real ones, so they carry the same keys, limits and decoding, and stdout to `{:file path}` is written. `calls` returns every call with its argv and the options the runner received, so a test asserts that a program ran with the terminal or with exactly some environment from them. The scripted `:out` and `:err` are handed to the line callbacks as a real program's would be, and a callback that throws refuses the run or stops the started program the same way.
 
 ```clojure
 (require '[briko.process.fake :as fake])
