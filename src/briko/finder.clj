@@ -35,6 +35,8 @@
                     which {} stands for the row's first column
      :terminal      the briko.terminal/Terminal deciding whether an
                     operator is attended
+     :when-unknown  :unattended (the default) or :console, passed to
+                    briko.terminal/attended?
 
    Nothing is shown and ::unattended is thrown unless
    briko.terminal/attended? holds. Every refusal is an ex-info whose data
@@ -251,7 +253,7 @@
 ;; Picking
 
 (def ^:private allowed
-  #{:finder :label :prompt :query :auto-select? :preview :terminal})
+  #{:finder :label :prompt :query :auto-select? :preview :terminal :when-unknown})
 
 (defn- options
   "opts checked, refused with ::invalid-options when a key is unknown or a
@@ -266,14 +268,22 @@
       (refuse! ::invalid-options (str k " must be a string") {:option k})))
   (when-not (or (nil? (:label opts)) (ifn? (:label opts)))
     (refuse! ::invalid-options ":label must be a function" {:option :label}))
+  (when-not (contains? #{nil :unattended :console} (:when-unknown opts))
+    (refuse! ::invalid-options ":when-unknown must be :unattended or :console" {:option :when-unknown}))
   (when-not (or (nil? (:finder opts)) (satisfies? Finder (:finder opts)))
     (refuse! ::invalid-options ":finder must satisfy briko.finder/Finder" {:option :finder}))
   opts)
 
 (defn- column
-  "One column of a row: printable, without tabs, within max-row-columns."
+  "One column of a row: printable, without tabs, within max-row-columns.
+   A code point takes at most two columns, so a text of at most half as
+   many characters fits without being measured, which keeps a list of
+   short names fast."
   [s]
-  (text/cut (text/printable s) max-row-columns))
+  (let [^String s (text/printable s)]
+    (if (<= (* 2 (.length s)) (long max-row-columns))
+      s
+      (text/cut s max-row-columns))))
 
 (defn row
   "The row label-fn makes of candidate: a string, or a vector of column
@@ -293,7 +303,7 @@
       (refuse! ::too-many (str "at most " max-candidates " candidates") {:count (count candidates) :limit max-candidates}))
     (if (empty? candidates)
       []
-      (let [_ (when-not (terminal/attended? (select-keys opts [:terminal]))
+      (let [_ (when-not (terminal/attended? (select-keys opts [:terminal :when-unknown]))
                 (refuse! ::unattended "nobody is at a terminal to choose" {}))
             rows (mapv #(row (or label str) %) candidates)
             positions (choose (or finder (default-finder)) rows
