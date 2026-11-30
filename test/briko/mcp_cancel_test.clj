@@ -148,6 +148,13 @@
       (is (true? (session/close! reg c)))
       (is (false? (session/close! reg c))))))
 
+(deftest sessions-stay-bounded-when-opened-from-many-threads
+  (let [reg (session/registry {:max-sessions 8})
+        opened (doall (pmap (fn [_] (session/open! reg)) (range 200)))]
+    (is (= 200 (count (set opened))) "every open got an id of its own")
+    (is (= 8 (count (session/ids reg))))
+    (is (every? #(= {} (session/state reg %)) (session/ids reg)))))
+
 (deftest sessions-refuse-ids-they-cannot-carry
   (doseq [bad ["" "a b" "ä" 42 nil]]
     (is (= ::session/invalid-arguments (refusal #(session/open! (session/registry {:new-id (constantly bad)}))))
