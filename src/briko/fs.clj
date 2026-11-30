@@ -33,9 +33,19 @@
    the way from the root to the file may be a symbolic link, so a write
    cannot be led outside the root.
 
-   Each writing step (write, force, link, rename) goes through the
-   FileOps protocol, given as the :ops option, so a test can fail any
-   one of them with `briko.fs.fake`.
+   Each writing step (write, force, link, rename, delete) goes through
+   the FileOps protocol, given as the :ops option, so a test can fail
+   any one of them with `briko.fs.fake`.
+
+   `attributes` and `ownership-problem` read what is at a path without
+   following a link: its type, its owner and its permissions, through
+   the Inspect protocol given as the :inspect option, so a test can
+   show a file owned by somebody else with `briko.fs.fake/inspect`.
+   `ensure-private-directory!` creates a directory rwx------ or checks
+   that an existing one is a real directory of this user, narrowing its
+   permissions through an open descriptor when asked to, never through a
+   link. `delete-tree!` removes a tree without following any symbolic
+   link in it.
 
    `write-private!` and `create-private-directory!` create a file
    rw------- or a directory rwx------ with the permissions given in the
@@ -80,7 +90,10 @@
      where the file system has no hard links.")
   (-move! [ops from to]
     "Renames the Path from over the Path to in one atomic step, throwing
-     AtomicMoveNotSupportedException where the file system cannot."))
+     AtomicMoveNotSupportedException where the file system cannot.")
+  (-delete! [ops p]
+    "Deletes the file, symbolic link or empty directory at the Path p, not
+     following a link, and does nothing when nothing is there."))
 
 (defn- write-all!
   "Writes the whole byte array bs to channel."
@@ -101,7 +114,8 @@
       (.force channel true)))
   (-link! [_ link existing] (Files/createLink ^Path link ^Path existing))
   (-move! [_ from to]
-    (Files/move ^Path from ^Path to (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))))
+    (Files/move ^Path from ^Path to (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE])))
+  (-delete! [_ p] (Files/deleteIfExists ^Path p)))
 
 (def real-ops
   "The FileOps that act on the file system itself."
@@ -151,7 +165,7 @@
 (def refusal-types
   "Every :type a refusal carries."
   #{::invalid-options ::invalid-input ::no-directory ::exists ::is-directory ::not-posix ::not-atomic
-    ::too-many-links ::outside-root ::escapes ::through-symlink ::failed})
+    ::too-many-links ::outside-root ::escapes ::through-symlink ::failed ::not-private})
 
 (defn- refuse!
   "Throws an ex-info with message and data, its :type set to type and its
@@ -837,3 +851,247 @@
    following a symbolic link, or nil on a file system without them."
   [path]
   (some-> (permissions-of (path-of path)) PosixFilePermissions/toString))
+
+;; Inspection
+
+(defprotocol Inspect
+  "Reads what is at a path, never following a symbolic link, and who
+   the current user is. `real-inspect` asks the file system;
+   `briko.fs.fake/inspect` answers from a map, so a test can show a file
+   another user owns."
+  (-attributes [inspect p]
+    "The attributes of what is at the Path p, not following a link, as
+     {:type :uid :owner :permissions}, or nil when nothing is there.
+     :type is :directory, :file, :symlink or :other; :uid the owner's
+     numeric id or nil where the file system has none; :owner the
+     owner's name; :permissions a string such as \"rwxr-xr-x\", or nil
+     on a file system without POSIX permissions.")
+  (-user [inspect]
+    "The current user as {:uid :name}, :uid nil where it cannot be
+     read."))
+
+(defn- read-uid
+  "The numeric owner of p by the unix attribute view, or nil where the
+   file system or runtime has none."
+  [^Path p ^"[Ljava.nio.file.LinkOption;" options]
+  (try
+    (let [uid (Files/getAttribute p "unix:uid" options)]
+      (when (number? uid) (long uid)))
+    (catch UnsupportedOperationException _ nil)
+    (catch IllegalArgumentException _ nil)))
+
+(defn- real-attributes
+  "What `-attributes` answers for the real file system."
+  [^Path p]
+  (when-let [type (cond
+                    (Files/isSymbolicLink p) :symlink
+                    (Files/isDirectory p no-follow) :directory
+                    (Files/isRegularFile p no-follow) :file
+                    (Files/exists p no-follow) :other
+                    :else nil)]
+    (try
+      {:type type
+       :uid (read-uid p no-follow)
+       :owner (str (Files/getOwner p no-follow))
+       :permissions (some-> (permissions-of p) PosixFilePermissions/toString)}
+      (catch java.nio.file.NoSuchFileException _ nil))))
+
+(defn- real-user
+  "The current user: the uid that owns /proc/self, which the kernel
+   gives the reading process, and the user.name property."
+  []
+  {:uid (let [self (fs/path "/proc/self")]
+          (when (Files/exists self follow)
+            (read-uid self follow)))
+   :name (System/getProperty "user.name")})
+
+;; A record rather than a reify, for the reason RealOps is one.
+(defrecord RealInspect []
+  Inspect
+  (-attributes [_ p] (real-attributes p))
+  (-user [_] (real-user)))
+
+(def real-inspect
+  "The Inspect that asks the file system."
+  (->RealInspect))
+
+(defn- inspect-of
+  "The :inspect option of opts, `real-inspect` by default, after
+   refusing unknown options and an :inspect that is no Inspect."
+  [opts allowed]
+  (when-not (or (nil? opts) (map? opts))
+    (refuse! ::invalid-options "the options must be a map" {}))
+  (when-let [unknown (seq (remove allowed (keys opts)))]
+    (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
+  (let [inspect (get opts :inspect real-inspect)]
+    (when-not (satisfies? Inspect inspect)
+      (refuse! ::invalid-options ":inspect must implement briko.fs/Inspect" {:option :inspect}))
+    inspect))
+
+(defn attributes
+  "The attributes of what is at path, not following a symbolic link, as
+   {:type :uid :owner :permissions} (see `Inspect`), or nil when nothing
+   is there. Option :inspect, the Inspect to ask: `real-inspect`."
+  ([path] (attributes path nil))
+  ([path opts]
+   (-attributes (inspect-of opts #{:inspect}) (path-of path))))
+
+(defn current-user
+  "The current user as {:uid :name}. Option :inspect (see `attributes`)."
+  ([] (current-user nil))
+  ([opts] (-user (inspect-of opts #{:inspect}))))
+
+(def ownership-problems
+  "Every problem `ownership-problem` names."
+  #{:missing :symlink :wrong-type :foreign-owner :group-writable :world-writable})
+
+(defn- owned?
+  "Whether attrs name user as their owner: by uid where both are known,
+   else by name."
+  [attrs user]
+  (if (and (:uid attrs) (:uid user))
+    (= (:uid attrs) (:uid user))
+    (and (some? (:name user)) (= (:owner attrs) (:name user)))))
+
+(defn- attributes-problem
+  "The ownership problem of attrs for the expected type and user, or nil."
+  [attrs type user]
+  (let [perms (:permissions attrs)]
+    (cond
+      (nil? attrs) :missing
+      (= :symlink (:type attrs)) :symlink
+      (and type (not= type (:type attrs))) :wrong-type
+      (not (owned? attrs user)) :foreign-owner
+      (and perms (= \w (nth perms 4))) :group-writable
+      (and perms (= \w (nth perms 7))) :world-writable)))
+
+(defn ownership-problem
+  "Why what is at path cannot be trusted to hold only what the current
+   user put there, or nil when it can: it exists, is no symbolic link, is
+   of :type when given (:directory or :file), is owned by the current
+   user, and neither its group nor others may write it. The answer is one
+   of `ownership-problems`. Nothing is followed, so a link is
+   :symlink whatever it points at.
+
+   Options :type and :inspect (see `attributes`). A file system without
+   POSIX permissions passes the write checks: nothing there says who may
+   write, so the owner check is all that holds."
+  ([path] (ownership-problem path nil))
+  ([path opts]
+   (let [inspect (inspect-of opts #{:inspect :type})
+         type (:type opts)]
+     (when-not (contains? #{nil :directory :file} type)
+       (refuse! ::invalid-options ":type must be :directory or :file" {:option :type}))
+     (attributes-problem (-attributes inspect (path-of path)) type (-user inspect)))))
+
+(defn- narrow-directory!
+  "Gives the directory p exactly rwx------ through an open descriptor,
+   so a link swapped in after the check cannot pass the mode on. Opening
+   with NOFOLLOW_LINKS fails on a link."
+  [^Path p]
+  (let [perms (PosixFilePermissions/fromString private-dir)
+        options (doto (HashSet.) (.add StandardOpenOption/READ) (.add LinkOption/NOFOLLOW_LINKS))]
+    (try
+      (with-open [_ (FileChannel/open p ^Set options (make-array FileAttribute 0))]
+        (let [entry (or (descriptor-path p)
+                        (refuse! ::not-posix (str p " cannot be narrowed to rwx------: the open directory cannot be"
+                                                  " reached through /proc/self/fd")
+                                 {:file (str p)}))]
+          (Files/setAttribute entry "posix:permissions" perms follow)))
+      (catch UnsupportedOperationException e (unsupported-attrs! p e))
+      (catch IOException e
+        (refuse! ::failed (str p " cannot be narrowed to rwx------: " (io-message e)) {:file (str p)} e)))))
+
+(defn ensure-private-directory!
+  "Makes sure dir is a directory only the current user can enter, and
+   returns its path as a string. A missing dir is created rwx------ with
+   its missing parents, as `create-private-directory!` does. An existing
+   one must be a real directory, no symbolic link, owned by the current
+   user; its permissions must be exactly rwx------, or with
+   `:existing :narrow` they are narrowed to that through an open
+   descriptor of the directory, never by name, so a link swapped in
+   cannot pass the mode on.
+
+   Options:
+     :existing  :refuse (default) refuses an existing directory that
+                grants more than rwx------; :narrow narrows it
+     :inspect   the Inspect that reads ownership (see `attributes`)
+
+   Refuses with ::not-private, its :problem naming why (one of
+   `ownership-problems`, or :too-open), and with ::not-posix and
+   ::failed as `create-private-directory!` does."
+  ([dir] (ensure-private-directory! dir nil))
+  ([dir opts]
+   (let [inspect (inspect-of opts #{:inspect :existing})
+         existing (get opts :existing :refuse)
+         p (path-of dir)
+         check (fn []
+                 (let [attrs (-attributes inspect p)
+                       problem (attributes-problem attrs :directory (-user inspect))]
+                   (when (and problem (not (#{:group-writable :world-writable} problem)))
+                     (refuse! ::not-private (str p " is not a directory of this user: " (name problem))
+                              {:file (str p) :problem problem}))
+                   attrs))]
+     (when-not (#{:refuse :narrow} existing)
+       (refuse! ::invalid-options ":existing must be :refuse or :narrow" {:option :existing}))
+     (when-not (-attributes inspect p)
+       (try
+         (create-private-directory! p)
+         (catch clojure.lang.ExceptionInfo e
+           ;; created by another process in between; checked below like any other
+           (when-not (= ::exists (:type (ex-data e)))
+             (throw e)))))
+     (let [attrs (check)]
+       (when-not (= private-dir (:permissions attrs))
+         (when (= :refuse existing)
+           (refuse! ::not-private (str p " grants " (or (:permissions attrs) "unknown permissions")
+                                       ", more than rwx------")
+                    {:file (str p) :problem :too-open}))
+         (when-not (:permissions attrs)
+           (unsupported-attrs! p (UnsupportedOperationException. "no POSIX permissions")))
+         (narrow-directory! p)
+         (let [narrowed (check)]
+           (when-not (= private-dir (:permissions narrowed))
+             (refuse! ::not-posix (str p " cannot be narrowed to rwx------: the file system keeps "
+                                       (:permissions narrowed))
+                      {:file (str p)})))))
+     (str p))))
+
+;; Removing a tree
+
+(defn delete-tree!
+  "Removes what is at path and, for a directory, everything below it,
+   and returns true, or false when nothing was there. A symbolic link
+   anywhere in the tree, path itself included, is removed as a link: its
+   target, and whatever lies below a linked directory, stays untouched.
+   The walk keeps its own stack, so a deep tree cannot exhaust the
+   thread's.
+
+   Every removal goes through the :ops FileOps (see `defaults`), so a
+   test can fail one. Refuses with ::failed, naming the :file, when a
+   directory cannot be listed or an entry cannot be removed; what was
+   removed before stays removed. Whoever can write inside the tree while
+   it is removed can swap a checked directory for a link before it is
+   listed, so the tree must not be writable by anybody the walk guards
+   against."
+  ([path] (delete-tree! path nil))
+  ([path opts]
+   (let [{:keys [ops]} (options opts #{:ops} #{})
+         root (path-of path)]
+     (if-not (Files/exists root no-follow)
+       false
+       (loop [stack (list [root false])]
+         (if-let [[^Path p listed?] (first stack)]
+           (if (and (not listed?) (Files/isDirectory p no-follow))
+             (let [children (try
+                              (with-open [entries (Files/newDirectoryStream p)]
+                                (vec entries))
+                              (catch IOException e
+                                (refuse! ::failed (str p " cannot be listed: " (io-message e)) {:file (str p)} e)))]
+               (recur (into (conj (rest stack) [p true]) (map (fn [c] [c false])) children)))
+             (do (try
+                   (-delete! ops p)
+                   (catch IOException e
+                     (refuse! ::failed (str p " cannot be removed: " (io-message e)) {:file (str p)} e)))
+                 (recur (rest stack))))
+           true))))))
