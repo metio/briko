@@ -3,6 +3,7 @@
 
 (ns briko.tar-test
   (:require [babashka.fs :as fs]
+            [babashka.process :as process]
             [briko.fs :as bfs]
             [briko.tar :as tar]
             [briko.tar-fixture :as t]
@@ -413,7 +414,43 @@
              (refusal #(summary (t/archive {:name (byte-array (map unchecked-byte [0x61 0xfe])) :data "1"}
                                            {:name bad :data "2"}))))))))
 
+(deftest a-field-a-record-replaces-may-hold-any-bytes
+  ;; GNU tar cuts a long non-ASCII name into the 100-byte field wherever
+  ;; the bytes end, here inside the two bytes of a u-umlaut
+  (let [cut (byte-array (map unchecked-byte [0x61 0xc3]))
+        name "a/\u00fcbersicht"]
+    (testing "a pax path"
+      (is (= [[name :file "y"]]
+             (summary (t/archive (t/pax {"path" name}) {:name cut :data "y"})))))
+    (testing "a pax linkpath"
+      (is (= [["s" :symlink "t\u00fc"]]
+             (summary (t/archive (t/pax {"linkpath" "t\u00fc"}) {:name "s" :flag \2 :link cut})))))
+    (testing "a GNU long name"
+      (is (= [[name :file "y"]]
+             (summary (t/archive (t/member {:name "././@LongLink" :flag \L :format :gnu
+                                            :data (t/concat-bytes [(t/utf-8 name) (byte-array 1)])})
+                                 {:name cut :data "y" :format :gnu})))))
+    (testing "a link field nothing reads"
+      (is (= [["f" :file "y"]] (summary (t/archive {:name "f" :link cut :data "y"})))))))
+
 (deftest a-pax-value-other-than-a-name-may-hold-any-bytes
   (is (= [["x" :file "y"]]
          (summary (t/archive (raw-pax "SCHILY.xattr.user.x" (byte-array (map unchecked-byte [0xff 0x00 0x80])))
                              {:name "x" :data "y"})))))
+
+(deftest a-long-non-ascii-name-from-gnu-tar-unpacks
+  (if-not (fs/which "tar")
+    (println "SKIPPED a-long-non-ascii-name-from-gnu-tar-unpacks: no tar on PATH")
+    (let [dir (str (fs/create-temp-dir {:prefix "briko-tar-gnu-"}))]
+      (try
+        (let [name (str "release/" (str/join "/" (repeat 8 "übersicht-über-alles")) "/datei.txt")
+              file (str dir "/pax.tar")]
+          (fs/create-dirs (fs/parent (fs/path dir "src" name)))
+          (spit (str (fs/path dir "src" name)) "inhalt\n")
+          (let [{:keys [exit err]} (process/shell {:out :string :err :string :continue true}
+                                            "tar" "--create" "--format=pax" "--file" file
+                                                           "--directory" (str dir "/src") "release")]
+            (is (zero? exit) err))
+          (is (= [[name :file "inhalt\n"]]
+                 (filterv #(= :file (second %)) (summary (fs/read-all-bytes file))))))
+        (finally (fs/delete-tree dir))))))

@@ -244,15 +244,21 @@
   (or (utf8/decode (Arrays/copyOfRange buf (int off) (int (+ (long off) (long len)))))
       (refuse! ::corrupt (str "a " what " in the archive is not valid UTF-8") {})))
 
-(defn- field-text
-  "The NUL-terminated UTF-8 text in len bytes of buf at off, a name or
-   link target, refused as `strict-text` refuses it."
-  ^String [^bytes buf off len]
+(defn- field-bytes
+  "The NUL-terminated bytes in len bytes of buf at off."
+  ^bytes [^bytes buf off len]
   (let [off (long off)
         end (+ off (long len))
         stop (loop [i off]
                (if (and (< i end) (not (zero? (aget buf i)))) (recur (inc i)) i))]
-    (strict-text buf off (- stop off) "name")))
+    (Arrays/copyOfRange buf (int off) (int stop))))
+
+(defn- field-text
+  "The NUL-terminated UTF-8 text in len bytes of buf at off, a name or
+   link target, refused as `strict-text` refuses it."
+  ^String [^bytes buf off len]
+  (let [bs (field-bytes buf off len)]
+    (strict-text bs 0 (alength bs) "name")))
 
 (defn- number
   "A numeric header field: octal digits between optional spaces and
@@ -307,15 +313,20 @@
   (and (= "ustar" (String. buf 257 5 StandardCharsets/US_ASCII)) (zero? (aget buf 262))))
 
 (defn- header
-  "The fields of the header block buf."
+  "The fields of the header block buf. :name and :link are the UTF-8 text
+   of their fields, or nil when the bytes are not valid UTF-8: a pax or
+   GNU long name record before the header may replace them, and GNU tar
+   cuts a long non-ASCII name into the field wherever 100 bytes end, in
+   the middle of a character. `member` refuses a nil it has to use."
   [^bytes buf]
-  (let [name (field-text buf 0 100)
-        prefix (when (posix? buf) (field-text buf 345 155))]
-    {:name (if (seq prefix) (str prefix "/" name) name)
+  (let [text (fn [off len] (utf8/decode (field-bytes buf off len)))
+        name (text 0 100)
+        prefix (if (posix? buf) (text 345 155) "")]
+    {:name (when (and name prefix) (if (seq prefix) (str prefix "/" name) name))
      :mode (number buf 100 8 "mode")
      :size (number buf 124 12 "size")
      :flag (char (aget buf 156))
-     :link (field-text buf 157 100)}))
+     :link (text 157 100)}))
 
 (defn- kind
   "The member type of a type flag, or nil for one that is no member of
@@ -455,9 +466,12 @@
    leaves without a name. Refuses a type outside :types and every name or
    link that could leave the root."
   [{:keys [flag mode] :as h} overrides {:keys [strip types] :as opts}]
-  (let [name (get overrides "path" (:name h))
-        link (get overrides "linkpath" (:link h))
-        type (kind flag)]
+  (let [name (or (get overrides "path") (:name h)
+                 (refuse! ::corrupt "a name in the archive is not valid UTF-8" {}))
+        type (kind flag)
+        link (or (get overrides "linkpath") (:link h)
+                 (when (#{:symlink :hardlink} type)
+                   (refuse! ::corrupt "a link target in the archive is not valid UTF-8" {})))]
     (check-length! name opts "member name")
     (when-not (contains? types type)
       (refuse! ::unsupported-type (str "the entry " (pr-str name) " is "
