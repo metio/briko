@@ -224,4 +224,6 @@
       (is (= "beta two" (finder/pick-one ["alpha" "beta" "beta two"] (with f))))
       (let [f (finder/program (str fzf) :fzf {:extra-args ["--filter=0"]})]
         (is (nil? (finder/pick-one ["alpha" "beta"] (with f))) "the hidden position column is not searched")))
-    (println "SKIPPED a-real-fzf-filters-on-the-label-and-never-on-the-position - needs fzf on the PATH")))
+    (do (println "SKIPPED a-real-fzf-filters-on-the-label-and-never-on-the-position - needs fzf on the PATH")
+        ;; kaocha fails a test without assertions
+        (is (nil? (fs/which "fzf"))))))
