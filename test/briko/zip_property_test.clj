@@ -104,3 +104,38 @@
               (let [copy (aclone ^bytes bs)]
                 (aset-byte copy at (unchecked-byte v))
                 (not= :thrown (first (outcome #(zip/entries copy)))))))))
+
+(def ^:private gen-link-entry
+  (let [component (gen/elements ["a" "b" "c"])
+        target-part (gen/elements [".." "." "a" "b" "c" ""])
+        path (gen/fmap #(str/join "/" %) (gen/vector component 1 3))]
+    (gen/one-of
+     [(gen/hash-map :name path :data (gen/fmap #(str/join "/" %) (gen/vector target-part 1 5)) :mode (gen/return 0120777))
+      (gen/hash-map :name path :data (gen/return "x"))
+      (gen/hash-map :name (gen/fmap #(str % "/") path) :mode (gen/return 040755))])))
+
+(deftest links-never-resolve-outside-dest
+  (let [base (str (fs/create-temp-dir {:prefix "briko-zip-links-"}))]
+    (try
+      (holds? 300
+              (prop/for-all [entries (gen/vector gen-link-entry 1 8)
+                             strip (gen/elements [0 0 1])]
+                (let [dir (str (fs/create-temp-dir {:dir base}))
+                      outside (str dir "/outside")
+                      out (str dir "/out/root")]
+                  (fs/create-dirs outside)
+                  (spit (str outside "/secret") "s")
+                  (fs/create-dirs out)
+                  (let [[kind] (outcome #(zip/unpack! (z/archive entries) out {:strip strip}))
+                        everything (fs/glob out "**" {:hidden true})]
+                    (and (not= :thrown kind)
+                         (= ["secret"] (map (comp str fs/file-name) (fs/list-dir outside)))
+                         (every? (fn [p] (or (not (fs/exists? p)) (inside? out (fs/real-path p)))) everything))))))
+      (finally (fs/delete-tree base)))))
+
+(deftest a-link-is-admitted-exactly-when-briko-fs-admits-its-target
+  (holds? 300
+          (prop/for-all [path (gen/fmap #(str/join "/" %) (gen/vector (gen/elements ["a" "b"]) 1 4))
+                         target (gen/fmap #(str/join "/" %) (gen/vector (gen/elements [".." "." "a" "b" ""]) 1 5))]
+            (let [[kind] (outcome #(zip/entries (z/archive [{:name path :data target :mode 0120777}])))]
+              (= (if (bfs/link-within? path target) :ok :refused) kind)))))

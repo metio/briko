@@ -134,3 +134,57 @@
     (spit (str dir "/a") "x")
     (is (= ::bfs/no-directory (refusal #(bfs/create-parents-within! dir "a/b/f"))))
     (is (= "x" (slurp (str dir "/a"))))))
+
+(deftest link-within-admits-targets-that-stay-below-the-root
+  (doseq [[at target ok?] [["l" "x" true]
+                           ["l" "." true]
+                           ["l" "./x/./y" true]
+                           ["a/l" ".." true]
+                           ["a/l" "../b" true]
+                           ["a/b/l" "../../x/y" true]
+                           ["a/b/l" "x/" true]
+                           ["./a//l" ".." true]
+                           ["l" ".." false]
+                           ["a/l" "../.." false]
+                           ["a/b/l" "../../../x" false]
+                           ["l" "/etc/passwd" false]
+                           ["a/l" "/" false]
+                           ["l" "" false]
+                           ["a/l" "b/../../x" false]
+                           ["a/l" "s/.." false]
+                           ["a/l" "../b/../c" false]
+                           ["l" "a\u0000b" false]]]
+    (testing (str at " -> " target)
+      (is (= ok? (bfs/link-within? at target)))))
+  (testing "anything but two strings"
+    (is (false? (bfs/link-within? nil "x")))
+    (is (false? (bfs/link-within? "l" nil)))
+    (is (false? (bfs/link-within? "l" (fs/path "x"))))))
+
+(defn- lexical-depths
+  "The depth below the root of every point the target passes through when
+   resolved lexically from the directory of the link at path, the link's
+   own directory first."
+  [path target]
+  (let [dir-depth (dec (count (remove #(or (= "" %) (= "." %)) (str/split path #"/"))))]
+    (reductions (fn [depth part]
+                  (case part
+                    ("" ".") depth
+                    ".." (dec depth)
+                    (inc depth)))
+                dir-depth (str/split target #"/"))))
+
+(deftest a-link-within-never-climbs-above-the-root
+  (holds? 500
+          (prop/for-all [path (gen/fmap #(str/join "/" %) (gen/vector (gen/elements ["a" "b" "." ""]) 1 5))
+                         target (gen/fmap #(str/join "/" %) (gen/vector (gen/elements [".." "." "a" "b" ""]) 1 6))]
+            (or (not (bfs/link-within? path target))
+                (every? #(>= (long %) 0) (lexical-depths path target))))))
+
+(deftest a-link-within-holds-no-dotdot-after-a-name
+  (holds? 300
+          (prop/for-all [lead (gen/vector (gen/return "..") 0 3)
+                         names (gen/vector (gen/elements ["a" "b"]) 1 3)
+                         tail (gen/vector (gen/elements [".." "a"]) 0 3)]
+            (let [target (str/join "/" (concat lead names [".."] tail))]
+              (not (bfs/link-within? "d1/d2/d3/d4/l" target))))))

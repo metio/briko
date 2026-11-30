@@ -125,18 +125,35 @@
     (is (= [["d" :dir 0755 ""] ["d" :dir 0755 ""] ["d/f" :file nil "f"]]
            (summary (z/archive [{:name "d/" :mode 040755} {:name "d/" :mode 040755} {:name "d/f" :data "f"}]))))))
 
-(deftest links-devices-and-fifos-are-refused
-  (doseq [[mode type] [[0120777 :symlink] [0020644 :char-device] [0060644 :block-device] [0010644 :fifo]
-                       [0140755 :socket]]]
+(deftest devices-fifos-and-sockets-are-refused
+  (doseq [[mode type] [[0020644 :char-device] [0060644 :block-device] [0010644 :fifo] [0140755 :socket]]]
     (testing type
       (is (= {:type ::zip/unsupported-type :entry-type type :entry "x"}
              (select-keys (refusal-data #(zip/entries (z/archive [{:name "x" :data "/etc/passwd" :mode mode}])))
                           [:type :entry-type :entry]))))))
 
-(deftest a-trailing-slash-on-a-file-is-corrupt
-  (is (= ::zip/corrupt (refusal #(zip/entries (z/archive [{:name "a/" :mode 0100644}])))))
-  (is (= ::zip/corrupt (refusal #(zip/entries (z/archive [{:name "a/" :data "x" :mode 040755}]))))
-      "a directory holding data"))
+(deftest a-zero-length-entry-ending-in-a-slash-is-a-directory-whatever-its-mode
+  (testing "the top directory goxz writes, with the mode of a regular file"
+    (is (= [["tool_v1_darwin_arm64" :dir 0755 ""] ["tool_v1_darwin_arm64/tool" :file 0755 "bin"]]
+           (summary (z/archive [{:name "tool_v1_darwin_arm64/" :mode 0100755 :method :stored}
+                                {:name "tool_v1_darwin_arm64/tool" :data "bin" :mode 0100755}])))))
+  (doseq [mode [0100644 0120777 0020644 0010644]]
+    (testing (format "mode %o" mode)
+      (is (= [["a" :dir (bit-and mode 07777) ""]] (summary (z/archive [{:name "a/" :mode mode}]))))))
+  (testing "unpacked with :strip 1, its files land at the top"
+    (z/in-temp-dir
+     (fn [dir]
+       (is (= {:entries 1 :bytes 3}
+              (zip/unpack! (z/archive [{:name "t/" :mode 0100755} {:name "t/tool" :data "bin" :mode 0100755}]) dir {:strip 1})))
+       (is (= {"tool" "bin"} (z/tree dir)))
+       (is (= "rwxr-xr-x" (bfs/permissions (str dir "/tool"))))))))
+
+(deftest an-entry-ending-in-a-slash-that-holds-data-is-corrupt
+  (doseq [mode [0100644 040755 0120777 nil]]
+    (testing (pr-str mode)
+      (is (= {:type ::zip/corrupt :entry "a/"}
+             (select-keys (refusal-data #(zip/entries (z/archive [(cond-> {:name "a/" :data "x"} mode (assoc :mode mode))])))
+                          [:type :entry]))))))
 
 (deftest the-ms-dos-directory-attribute-makes-a-directory
   (is (= [["d" :dir nil ""]] (summary (z/archive [{:name "d" :attributes 0x10}])))))
@@ -175,6 +192,32 @@
        (is (= [] (fake/steps ops)) "nothing was written")
        (is (= {} (z/tree dir)))
        (is (= 1 (count (zip/entries bs {:max-ratio nil}))) "with the ratio off it unpacks")))))
+
+(deftest with-the-ratio-off-the-absolute-caps-stop-a-bomb-before-anything-is-written
+  (z/in-temp-dir
+   (fn [dir]
+     (let [zeros (byte-array (* 4 1024 1024))
+           caps {:max-ratio nil :max-entry-bytes (* 2 1024 1024) :max-bytes (* 6 1024 1024)}]
+       (testing "one entry declaring more than :max-entry-bytes"
+         (let [ops (fake/scripted (constantly nil))]
+           (is (= {:type ::zip/too-large :limit :max-entry-bytes}
+                  (select-keys (refusal-data #(zip/unpack! (z/archive [{:name "bomb" :data zeros}]) dir (assoc caps :ops ops)))
+                               [:type :limit])))
+           (is (= [] (fake/steps ops)))))
+       (testing "many entries declaring more than :max-bytes together"
+         (let [ops (fake/scripted (constantly nil))
+               piece (byte-array (* 2 1024 1024))]
+           (is (= {:type ::zip/too-large :limit :max-bytes}
+                  (select-keys (refusal-data #(zip/unpack! (z/archive (for [i (range 4)] {:name (str "p" i) :data piece}))
+                                                           dir (assoc caps :ops ops)))
+                               [:type :limit])))
+           (is (= [] (fake/steps ops)))))
+       (testing "entries sharing one compressed stream"
+         (let [one (z/archive [{:name "a" :data (byte-array 1000)}])
+               lie (z/archive [{:name "a" :data (byte-array 1000)} {:name "b" :data (byte-array 1000) :offset 0}])]
+           (is (= 1 (count (zip/entries one caps))))
+           (is (= ::zip/corrupt (refusal #(zip/entries lie caps))))))
+       (is (= {} (z/tree dir)))))))
 
 (deftest an-entry-decoding-past-its-declared-size-is-refused-at-that-size
   (z/in-temp-dir
@@ -292,11 +335,21 @@
        (fs/write-bytes (str dir "/a.tar.gz") (t/gzip (t/archive {:name "a" :data "alpha"})))
        (is (= {:entries 1 :bytes 5} (tar/unpack! (str dir "/a.tar.gz") (str dir "/t") limits)))
        (is (= {:entries 1 :bytes 5} (zip/unpack! (z/archive [{:name "a" :data "alpha"}]) (str dir "/z") limits)))
-       (is (= (select-keys tar/defaults [:strip :max-entries :max-bytes :max-entry-bytes :max-path-bytes])
-              (select-keys zip/defaults [:strip :max-entries :max-bytes :max-entry-bytes :max-path-bytes])))))))
+       (is (= (select-keys tar/defaults [:strip :types :max-entries :max-bytes :max-entry-bytes :max-path-bytes])
+              (select-keys zip/defaults [:strip :types :max-entries :max-bytes :max-entry-bytes :max-path-bytes])))
+       (testing "a map without links refuses them in both"
+         (let [no-links (assoc limits :types #{:file :dir})]
+           (fs/write-bytes (str dir "/l.tar") (t/archive {:name "l" :flag \2 :link "a"}))
+           (is (= ::tar/unsupported-type
+                  (try (tar/entries (fs/read-all-bytes (str dir "/l.tar")) no-links) nil
+                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+           (is (= ::zip/unsupported-type
+                  (refusal #(zip/entries (z/archive [{:name "l" :data "a" :mode 0120777}]) no-links))))))))))
 
 (deftest options-and-inputs-are-checked
-  (doseq [[label opts] [["an unknown option" {:types #{:file}}]
+  (doseq [[label opts] [["an unknown option" {:follow-links true}]
+                        ["types that are no set" {:types [:file]}]
+                        ["a type no archive carries" {:types #{:file :device}}]
                         ["options that are no map" [:strip 1]]
                         ["a negative strip" {:strip -1}]
                         ["a cap of zero" {:max-bytes 0}]
@@ -314,3 +367,117 @@
   (is (zip/refusal? (ex-info "x" {:type ::zip/corrupt})))
   (is (not (zip/refusal? (ex-info "x" {:type ::tar/corrupt}))))
   (is (str/includes? (str zip/entry-types) ":file")))
+
+;; Symbolic links
+
+(defn- link
+  "A symbolic link entry at name pointing at target."
+  [name target]
+  {:name name :data target :mode 0120777})
+
+(deftest symbolic-links-inside-the-root-are-read-with-their-target
+  (is (= [{:path "r/bin/tool" :type :file :size 1} {:path "r/link" :type :symlink :link "bin/tool" :size 0}]
+         (mapv #(select-keys % [:path :type :link :size])
+               (zip/entries (z/archive [{:name "r/bin/tool" :data "t"} (link "r/link" "bin/tool")])))))
+  (is (= [""] (mapv #(String. ^bytes (:data %) "UTF-8") (zip/entries (z/archive [(link "l" "x")])))))
+  (testing "a stored target reads like a deflated one"
+    (is (= ["x"] (mapv :link (zip/entries (z/archive [(assoc (link "l" "x") :method :stored)])))))))
+
+(deftest symbolic-links-must-point-inside-the-root
+  (doseq [[at target ok?] [["l" "x" true]
+                           ["l" "." true]
+                           ["a/l" ".." true]
+                           ["a/b/l" "../../x/y" true]
+                           ["a/l" "./b/./c" true]
+                           ["l" ".." false]
+                           ["a/l" "../.." false]
+                           ["l" "/etc/passwd" false]
+                           ["l" "/System/DriverKit/usr/lib/libc.dylib" false]
+                           ["l" "" false]
+                           ["a/l" "b/../../x" false]
+                           ["a/l" "s/.." false]
+                           ["l" "a\u0000b" false]]]
+    (testing (str at " -> " (pr-str target))
+      (is (= (if ok? :no-refusal ::zip/escapes) (refusal #(zip/entries (z/archive [(link at target)])))))))
+  (testing "zip and tar answer every target alike"
+    (doseq [at ["l" "a/l" "a/b/l"]
+            target [".." "../x" "../../x" "x/.." "/x" "." "x/y"]]
+      (is (= (= :no-refusal (refusal #(zip/entries (z/archive [(link at target)]))))
+             (try (tar/entries (t/archive (t/pax {"linkpath" target}) {:name at :flag \2})) true
+                  (catch clojure.lang.ExceptionInfo _ false)))
+          (str at " -> " target)))))
+
+(deftest a-link-is-checked-at-the-path-strip-leaves
+  (is (= ::zip/escapes (refusal #(zip/entries (z/archive [(link "r/l" "../x")]) {:strip 1}))))
+  (is (= [["l" "x"]] (mapv (juxt :path :link) (zip/entries (z/archive [(link "r/l" "x")]) {:strip 1})))))
+
+(deftest an-escaping-link-anywhere-refuses-the-archive-before-anything-is-written
+  (z/in-temp-dir
+   (fn [dir]
+     (let [seen (atom [])]
+       (is (= ::zip/escapes
+              (refusal #(zip/reduce-entries (fn [_ e] (swap! seen conj (:path e)))
+                                            nil (z/archive [{:name "a" :data "a"} (link "z" "../../etc")]) nil))))
+       (is (= [] @seen)))
+     (is (= ::zip/escapes (refusal #(zip/unpack! (z/archive [{:name "a" :data "a"} (link "z" "/etc")]) dir))))
+     (is (= {} (z/tree dir))))))
+
+(deftest a-chain-of-links-is-checked-one-link-at-a-time
+  (testing "a chain inside the root unpacks and resolves"
+    (z/in-temp-dir
+     (fn [dir]
+       (is (= {:entries 4 :bytes 4}
+              (zip/unpack! (z/archive [{:name "d/f" :data "data"} (link "c" "d/f") (link "b" "c") (link "a/x" "../b")]) dir)))
+       (is (= "data" (slurp (str dir "/a/x"))))
+       (is (= "../b" (str (fs/read-link (str dir "/a/x"))))))))
+  (testing "a chain whose last link escapes is refused at that link"
+    (is (= {:type ::zip/escapes :entry "b"}
+           (select-keys (refusal-data #(zip/entries (z/archive [(link "a" "b") (link "b" "../outside")])))
+                        [:type :entry])))))
+
+(deftest no-entry-unpacks-through-a-link-of-the-archive
+  (doseq [[label entries] [["a file below a link" [(link "l" "d") {:name "d/" :mode 040755} {:name "l/planted" :data "x"}]]
+                           ["a file below a link listed after it" [{:name "l/planted" :data "x"} (link "l" ".")]]
+                           ["a directory below a link" [(link "l" ".") {:name "l/sub/" :mode 040755}]]
+                           ["a directory at a link's path" [(link "l" "d") {:name "l/" :mode 040755}]]
+                           ["a link at a directory's path" [{:name "l/" :mode 040755} (link "l" "d")]]
+                           ["a file at a link's path" [(link "l" "d") {:name "l" :data "x"}]]
+                           ["two links at one path" [(link "l" "a") (link "l" "b")]]]]
+    (testing label
+      (z/in-temp-dir
+       (fn [dir]
+         (is (= ::zip/duplicate (refusal #(zip/unpack! (z/archive entries) dir))))
+         (is (= {} (z/tree dir)) "the directory is checked before anything is written"))))))
+
+(deftest a-link-in-dest-is-replaced-without-being-followed
+  (z/in-temp-dir
+   (fn [dir]
+     (let [out (str dir "/out")
+           victim (str dir "/victim")]
+       (spit victim "keep")
+       (fs/create-dirs out)
+       (fs/create-sym-link (str out "/l") victim)
+       (zip/unpack! (z/archive [(link "l" "x")]) out)
+       (is (= "x" (str (fs/read-link (str out "/l")))))
+       (is (= "keep" (slurp victim)))))))
+
+(deftest link-targets-are-bounded-and-verified
+  (is (= {:type ::zip/too-large :limit :max-path-bytes :entry "l"}
+         (select-keys (refusal-data #(zip/entries (z/archive [(link "l" (apply str (repeat 65 "a")))]) {:max-path-bytes 64}))
+                      [:type :limit :entry])))
+  (is (= ::zip/corrupt (refusal #(zip/entries (z/archive [(link "l" (byte-array [(unchecked-byte 0xc3) 0x28]))])))))
+  (is (= ::zip/corrupt (refusal #(zip/entries (z/archive [(assoc (link "l" "x") :crc 7)]))))))
+
+(deftest links-left-out-of-the-types-are-refused
+  (is (= {:type ::zip/unsupported-type :entry-type :symlink :entry "l"}
+         (select-keys (refusal-data #(zip/entries (z/archive [(link "l" "x")]) {:types #{:file :dir}}))
+                      [:type :entry-type :entry])))
+  (is (= ::zip/unsupported-type (refusal #(zip/entries (z/archive [{:name "d/" :mode 040755}]) {:types #{:file}})))))
+
+(deftest a-link-unpacks-through-the-ops
+  (z/in-temp-dir
+   (fn [dir]
+     (let [ops (fake/failing :move 1)]
+       (is (= ::bfs/failed (refusal #(zip/unpack! (z/archive [(link "l" "x")]) dir {:ops ops}))))
+       (is (= [:move] (mapv first (fake/steps ops))))
+       (is (= {} (z/tree dir)))))))

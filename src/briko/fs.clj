@@ -679,6 +679,32 @@
       (refuse! ::invalid-input (str (pr-str name) " names the root itself") {:name name}))
     (str/join "/" parts)))
 
+(defn link-within?
+  "Whether a symbolic link at path, a relative path below some root such
+   as \"a/b/l\", whose target is the string target, resolves inside that
+   root. Reads no file system, so the answer holds for every root.
+
+   The target must be relative, non-empty and free of NUL, and every
+   `..` component must come before every other one and climb no higher
+   than the link's directory is deep: \"../x\" from \"a/l\" stays inside,
+   \"../..\" from \"a/l\" and \"b/../x\" anywhere do not. With every `..`
+   first, the climb passes only through the directories above the link,
+   so when those are real directories, as an unpacker that creates
+   parents with `create-parents-within!` makes sure, the lexical answer
+   is the physical one. A target that then descends through another link
+   stays inside for the same reason: that link passed this check from its
+   own directory. Anything but two strings is answered false."
+  [path target]
+  (let [parts (fn [s] (remove #(or (= "" %) (= "." %)) (str/split s #"/")))]
+    (boolean
+     (when (and (string? path) (string? target) (not= "" target)
+                (not (str/starts-with? target "/")) (not (str/includes? target "\u0000")))
+       (let [target-parts (parts target)
+             ups (count (take-while #{".."} target-parts))
+             depth (dec (count (parts path)))]
+         (and (not-any? #{".."} (drop ups target-parts))
+              (<= ups depth)))))))
+
 (defn- real-root
   "The real path of the existing directory root, or a ::no-directory
    refusal."
