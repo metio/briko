@@ -101,9 +101,9 @@
   (is (= #{:title} (template/placeholders "{{title}} {x}" {:delimiters :double})))
   (is (= #{} (template/placeholders "plain")))
   (is (= "show {path}" (template/check "show {path}" [:path :field])))
-  (let [r (refusal #(template/check "show {path} {feild} {pth}" #{:path :field}))]
+  (let [r (refusal #(template/check "show {path} {folder} {pth}" #{:path :field}))]
     (is (= ::template/unknown-key (:type r)))
-    (is (= [:feild :pth] (:keys r))))
+    (is (= [:folder :pth] (:keys r))))
   (is (= "{x}" (template/check "{x}" [] {:unknown :keep}))))
 
 ;; Properties
