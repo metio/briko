@@ -5,7 +5,8 @@
   "Requests for https://forge.briko.test, a name no resolver answers,
    reach the loopback test server only through :connect-to, so every
    answer below came through the tunnel."
-  (:require [briko.http :as http]
+  (:require [briko.clock :as clock]
+            [briko.http :as http]
             [briko.http-fixture :as f :refer [with-server]]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]])
@@ -180,7 +181,7 @@
         accepted (atom 0)
         _ (future (while (try (.accept upstream) (catch Exception _ nil))
                     (swap! accepted inc)))
-        deadline (+ (System/nanoTime) 10000000000)
+        deadline (clock/deadline clock/system 10000)
         tunnel (#'briko.http/start-tunnel! (URI. "https://forge.briko.test/x")
                                            {:host "127.0.0.1" :port (.getLocalPort upstream)}
                                            deadline {:connect-timeout-ms 5000})]
@@ -226,7 +227,7 @@
   (let [listening (atom [])]
     (dotimes [_ 200]
       (let [tunnel (#'briko.http/start-tunnel! (URI. "https://forge.briko.test/") {:host "127.0.0.1" :port 1}
-                                               (+ (System/nanoTime) 5000000000) {:connect-timeout-ms 1000})
+                                               (clock/deadline clock/system 5000) {:connect-timeout-ms 1000})
             port (:port tunnel)]
         (try
           (Thread/sleep 2)
