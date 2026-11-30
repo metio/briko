@@ -133,6 +133,12 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 
   The same hook stops a run in flight, unless it was called with `:stop-on-exit? false`.
 
+  Every stop (a deadline, an interruption, `:stop`, a throwing line callback, `close` and the JVM's exit) sends SIGKILL at once by default. With `:stop-grace-ms`, on `run` and `start`, it sends SIGTERM first, to the program, every descendant seen and every holder of its output, and SIGKILL only to whatever is still alive once all of them have exited or the grace has passed, so a program that removes its temporary files from a shutdown hook or a shell trap can do so. The run then answers the program's own exit (143 after SIGTERM, or what its handler chose; 124 still for a deadline), and the JVM's exit sends every SIGTERM before it waits, so it waits for the longest grace rather than their sum. `briko.process.fake` scripts how a program answers SIGTERM with `:on-term` (`:exit`, an exit code, or `:ignore`).
+
+```clojure
+(process/run ["tik" "probe"] {:timeout-ms 600000 :stop-grace-ms 5000 :on-out-line log!})
+```
+
   Streams need not pass through this process. `:in :inherit` reads this process's stdin, `:out` and `:err` take `:inherit` (this process's stream, such as the operator's terminal) or `:discard` (the null device), and the deadline, the tree kill and the shutdown hook still apply. Discarded output also lets a program leave a daemon behind, such as a clipboard server, without that daemon holding the run open; the result then has `:out nil`. `:on-out-line` and `:on-err-line` hand each line of a captured stream (or of stdout to a file) to a function as it arrives, without its line end and with a last line without a newline handed over at the end; a line longer than `:max-line-bytes` (64 KiB) is cut at a whole UTF-8 character. A callback that throws gets no further line and has the program stopped; `run` then refuses with `:briko.process/on-line-failed` and `start`'s `output` carries `:on-line-failed? true`. `:env` gives the program exactly the environment it names and nothing of this process's, and is refused together with `:extra-env` or `:unset-env`.
 
 ```clojure

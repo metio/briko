@@ -34,6 +34,15 @@
        exit 127 with :err as the reason. `not-launched` builds it.
      - :ports, for `start`, the loopback ports the program accepts
        connections on while it runs, for `wait-ready` with :port: none.
+     - :on-term, how the program answers SIGTERM when it is stopped with
+       a :stop-grace-ms above 0: :exit, ending as a program without a
+       handler does, with 143; an int from 0 to 255, the exit its handler
+       chooses; or :ignore, so SIGKILL ends it after the grace, with
+       137: :exit. Without a grace a stopped program answers 137, as it
+       does on the real runner. A stop is :stop from :on-start, a line
+       callback that throws, and `close` of a running program; a run
+       that overran its deadline answers 124 whatever :on-term says. The
+       fake does not wait out the grace.
 
    A call no rule matches is recorded and then refused with ::unscripted,
    whose message and data name the argv, unless the runner was built with
@@ -117,7 +126,20 @@
    :timed-out? [boolean? "a boolean" #{:run}]
    :launched? [boolean? "a boolean" #{:run :start}]
    :ports [(fn [x] (and (set? x) (every? (fn [p] (and (int? p) (<= 1 (long p) 65535))) x)))
-           "a set of ints from 1 to 65535" #{:start}]})
+           "a set of ints from 1 to 65535" #{:start}]
+   :on-term [(fn [x] (or (#{:exit :ignore} x) (and (int? x) (<= 0 (long x) 255))))
+             ":exit, :ignore or an int from 0 to 255" #{:run :start}]})
+
+(defn- stopped-exit
+  "The exit of the program of response when it is stopped under opts:
+   137 without a grace or when it ignores SIGTERM, else the exit its
+   :on-term names, 143 by default."
+  [response {:keys [stop-grace-ms]}]
+  (let [on-term (:on-term response :exit)]
+    (cond
+      (or (not (pos? (long (or stop-grace-ms 0)))) (= :ignore on-term)) 137
+      (= :exit on-term) 143
+      :else (long on-term))))
 
 (defn- check-response!
   "Returns response, a response map for the operation op (:run, :start,
@@ -271,7 +293,7 @@
               line-failed? (some? @line-error)
               ;; A program stopped from :on-start ends before any deadline.
               timed-out? (and (boolean (:timed-out? response)) (not stopped?) (not line-failed?))
-              exit (cond (or stopped? line-failed?) 137 timed-out? 124 :else (:exit response 0))
+              exit (cond (or stopped? line-failed?) (stopped-exit response opts) timed-out? 124 :else (:exit response 0))
               result (po/result exit timed-out? opts ((:finish out-sink)) ((:finish err-sink)))]
           (when line-failed?
             (throw (ex-info "an output line callback threw; the program was stopped"
@@ -285,11 +307,12 @@
    watches lines with (watch stream pattern matched), accepts connections
    on ports while it runs, and has exit, nil while it runs. Ending it,
    by close or because it had exited already, calls (finish!) once; close
-   ends a running one with 137, and so does killed? answering true when
-   it is made."
-  [{:keys [pid output watch ports exit finish! killed?]}]
+   ends a running one with stop-exit, and so does killed? answering true
+   when it is made."
+  [{:keys [pid output watch ports exit finish! killed? stop-exit]}]
   (let [lock (Object.)
-        exit (volatile! (if (and (nil? exit) killed? (killed?)) 137 exit))]
+        stop-exit (or stop-exit 137)
+        exit (volatile! (if (and (nil? exit) killed? (killed?)) stop-exit exit))]
     (when @exit (finish!))
     (reify process/Program
       (-pid [_] pid)
@@ -301,7 +324,7 @@
       (-close [_]
         (locking lock
           (when (nil? @exit)
-            (vreset! exit 137)
+            (vreset! exit stop-exit)
             (finish!))
           @exit)))))
 
@@ -337,6 +360,7 @@
               (when exited? (end-of-output! err-lines)))
             (program {:pid pid
                       :exit (:exit response)
+                      :stop-exit (stopped-exit response opts)
                       :killed? (fn [] (some? @line-error))
                       :ports (:ports response #{})
                       :output (fn [] (cond-> (flagged (po/output-of opts ((:peek out-sink)) ((:peek err-sink))) response opts)
