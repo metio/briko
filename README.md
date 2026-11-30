@@ -240,7 +240,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (require '[briko.template :as template])
 
 (template/render-argv ["notify-send" "{title}"] {:title "x {stage} $(id)"})  ;; => ["notify-send" "x {stage} $(id)"]
-(template/check "pass show {path} {feild}" #{:path :field})                  ;; throws :briko.template/unknown-key
+(template/check "pass show {path} {folder}" #{:path :field})                  ;; throws :briko.template/unknown-key
 ```
 
 - `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output. A `:command` runs through the `briko.process` runner given as `:runner`, so tests script it with `briko.process.fake`.
