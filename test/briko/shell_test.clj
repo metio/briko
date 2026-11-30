@@ -124,8 +124,7 @@
 (deftest fish-quoting-round-trips-through-fish
   (if-let [path (program "fish")]
     (holds? 60 (round-trips path shell/quote-fish))
-    (do (println "SKIPPED fish-quoting-round-trips-through-fish: fish is not installed")
-        (is true))))
+    (println "SKIPPED fish-quoting-round-trips-through-fish: fish is not installed")))
 
 (deftest an-export-line-sets-the-value-it-names
   (let [sh (program "sh")]
