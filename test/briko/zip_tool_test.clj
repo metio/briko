@@ -98,15 +98,64 @@
          (println "SKIPPED unzip-reads-the-fixture-archives: unzip is missing")
          (sh! dir "unzip" "-tq" archive))))))
 
-(deftest a-link-unzip-would-create-is-refused
+(deftest a-link-outside-the-root-that-unzip-would-create-is-refused
   (z/in-temp-dir
    (fn [dir]
      (let [archive (str dir "/link.zip")]
        (if-not (tool? "zip")
-         (do (println "SKIPPED a-link-unzip-would-create-is-refused: zip is missing")
+         (do (println "SKIPPED a-link-outside-the-root-that-unzip-would-create-is-refused: zip is missing")
              (fs/write-bytes archive (z/archive [{:name "link" :data "/etc/passwd" :mode 0120777}])))
          (do (fs/create-sym-link (str dir "/link") "/etc/passwd")
              (sh! dir "zip" "-q" "-y" archive "link")))
-       (is (= {:type ::zip/unsupported-type :entry-type :symlink}
+       (is (= {:type ::zip/escapes :entry "link"}
               (select-keys (try (zip/entries archive) nil (catch clojure.lang.ExceptionInfo e (ex-data e)))
-                           [:type :entry-type])))))))
+                           [:type :entry])))))))
+
+(deftest links-inside-the-root-unpack-like-unzip
+  (z/in-temp-dir
+   (fn [dir]
+     (let [src (str dir "/src")
+           archive (str dir "/links.zip")
+           ours (str dir "/ours")
+           theirs (str dir "/theirs")
+           links (fn [root] (into (sorted-map)
+                                  (keep (fn [p] (when (fs/sym-link? p)
+                                                  [(str (fs/relativize root p)) (str (fs/read-link p))])))
+                                  (fs/glob root "**" {:hidden true})))]
+       (fs/create-dirs ours)
+       (fs/create-dirs theirs)
+       (if-not (and (tool? "zip") (tool? "unzip"))
+         (do (println "SKIPPED links-inside-the-root-unpack-like-unzip: zip or unzip is missing")
+             (zip/unpack! (z/archive [{:name "r/lib/libx.so.1.2" :data "lib"}
+                                      {:name "r/lib/libx.so.1" :data "libx.so.1.2" :mode 0120777}]) ours)
+             (is (= {"r/lib/libx.so.1" "libx.so.1.2"} (links ours))))
+         (do (fs/create-dirs (str src "/r/lib"))
+             (fs/create-dirs (str src "/r/bin"))
+             (spit (str src "/r/lib/libx.so.1.2") "lib")
+             (fs/create-sym-link (str src "/r/lib/libx.so.1") "libx.so.1.2")
+             (spit (str src "/r/bin/tool") "#!/bin/sh\n")
+             (fs/create-sym-link (str src "/r/bin/tool-alias") "tool")
+             (fs/create-sym-link (str src "/r/lib/up") "../bin/tool")
+             (sh! src "zip" "-q" "-r" "-y" archive "r")
+             (zip/unpack! archive ours)
+             (sh! dir "unzip" "-q" archive "-d" theirs)
+             (is (= {"r/bin/tool-alias" "tool" "r/lib/libx.so.1" "libx.so.1.2" "r/lib/up" "../bin/tool"} (links ours)))
+             (is (= (links theirs) (links ours)))
+             (is (= "lib" (slurp (str ours "/r/lib/libx.so.1"))))))))))
+
+(deftest a-goxz-top-directory-unpacks-like-unzip
+  (z/in-temp-dir
+   (fn [dir]
+     (let [archive (str dir "/goxz.zip")
+           ours (str dir "/ours")
+           theirs (str dir "/theirs")]
+       (fs/create-dirs ours)
+       (fs/create-dirs theirs)
+       (fs/write-bytes archive (z/archive [{:name "t_v1_darwin_arm64/" :mode 0100755 :method :stored}
+                                           {:name "t_v1_darwin_arm64/t" :data "bin" :mode 0100755}]))
+       (zip/unpack! archive ours)
+       (is (fs/directory? (str ours "/t_v1_darwin_arm64") {:nofollow-links true}))
+       (if-not (tool? "unzip")
+         (println "SKIPPED a-goxz-top-directory-unpacks-like-unzip: unzip is missing")
+         (do (sh! dir "unzip" "-q" archive "-d" theirs)
+             (is (= (z/tree theirs) (z/tree ours)))))))))

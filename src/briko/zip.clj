@@ -17,9 +17,20 @@
    caps, every name, and the paths entries unpack to. Every name must be
    valid UTF-8 with no absolute path, `..`, NUL or backslash, and no
    longer than :max-path-bytes. Two entries unpacking to one path are
-   refused, as is a file at a path another entry needs as a directory; a
-   directory listed twice is allowed. Symbolic links (a Unix mode of type
-   link in the central directory), devices, FIFOs and sockets are refused.
+   refused, as is a file or a link at a path another entry needs as a
+   directory; a directory listed twice is allowed. A zero-length entry
+   whose name ends in / is a directory whatever its Unix mode says, as
+   unzip reads it; one holding data is refused.
+
+   A symbolic link (a Unix mode of type link; its data is the target) is
+   unpacked when :types allows it, as briko.tar allows it by default, and
+   only when its target resolves inside the root by
+   briko.fs/link-within?, the check briko.tar applies: a relative target
+   whose `..` components all come first and climb no higher than the
+   link's directory. Every target is read and checked with the directory,
+   before any entry is handed out, and no entry may unpack through a
+   link, so a link can neither leave the root nor lead a later entry out
+   of it. Devices, FIFOs and sockets are refused.
 
    Caps hold by default (`defaults`, shared in shape with briko.tar so one
    limits map serves both): entries, total bytes, bytes per entry, path
@@ -46,7 +57,7 @@
             [briko.text :as text]
             [briko.utf8 :as utf8]
             [clojure.string :as str])
-  (:import (java.io IOException InputStream)
+  (:import (java.io ByteArrayInputStream IOException InputStream)
            (java.nio ByteBuffer)
            (java.nio.channels FileChannel)
            (java.nio.file Files LinkOption OpenOption Path StandardOpenOption)
@@ -57,8 +68,8 @@
 (set! *warn-on-reflection* true)
 
 (def entry-types
-  "The entry types an archive may carry."
-  #{:file :dir})
+  "The entry types an archive may carry, as :types names them."
+  #{:file :dir :symlink})
 
 (def defaults
   "The options a read uses where the caller gives none.
@@ -69,15 +80,22 @@
      the sum of the sizes entries declare (64 MiB), the largest size one
      entry may declare (16 MiB) and the longest name in UTF-8 bytes
      (4096).
+   - :types, the entry types allowed, as in briko.tar/defaults and with
+     its value, so one limits map unpacks links in both or in neither:
+     every type of briko.tar/entry-types. An entry of a type left out is
+     refused; :hardlink is accepted and never met, since zip has no hard
+     links.
    - :max-ratio, the most bytes an entry may declare per byte of its
      compressed data, applied to entries declaring more than
-     briko.compress/ratio-grace-bytes: 100. nil turns it off.
+     briko.compress/ratio-grace-bytes: 100. nil turns it off. The
+     absolute caps bound what an archive can write whatever its ratio;
+     this one refuses an implausible archive before any of it is read.
    - :skip-prefixes, entries left out: one whose normalised name followed
      by / starts with one of these strings, such as \"__MACOSX/\" for the
      resource forks macOS adds. Its name is still checked. Default none.
    - :ops, for `unpack!`, the briko.fs/FileOps that write each file:
      briko.fs/real-ops."
-  (merge (select-keys tar/defaults [:strip :max-entries :max-bytes :max-entry-bytes :max-path-bytes])
+  (merge (select-keys tar/defaults [:strip :types :max-entries :max-bytes :max-entry-bytes :max-path-bytes])
          {:max-ratio 100
           :skip-prefixes []
           :ops bfs/real-ops}))
@@ -115,9 +133,11 @@
     (refuse! ::invalid-options "the options must be a map" {}))
   (when-let [unknown (seq (remove (set (keys defaults)) (keys opts)))]
     (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
-  (let [{:keys [strip max-ratio skip-prefixes ops] :as opts} (merge defaults opts)]
+  (let [{:keys [strip types max-ratio skip-prefixes ops] :as opts} (merge defaults opts)]
     (when-not (nat-int? strip)
       (refuse! ::invalid-options ":strip must be a natural number" {:option :strip}))
+    (when-not (and (set? types) (every? tar/entry-types types))
+      (refuse! ::invalid-options (str ":types must be a set of " (sort tar/entry-types)) {:option :types}))
     (doseq [k [:max-entries :max-bytes :max-entry-bytes :max-path-bytes]]
       (when-not (pos-int? (get opts k))
         (refuse! ::invalid-options (str k " must be a positive integer") {:option k})))
@@ -321,25 +341,29 @@
    0010000 :fifo 0140000 :socket})
 
 (defn- entry-type
-  "The type of a central directory record: :dir or :file from the Unix
-   mode's type bits, the MS-DOS directory attribute or a trailing /,
-   refused with ::unsupported-type for any other Unix type and ::corrupt
-   when the trailing / and the Unix type disagree."
-  [name unix? ^long attributes]
+  "The type of a central directory record declaring usize bytes, refused
+   with ::unsupported-type unless types holds it. A name ending in / is a
+   directory when it declares no bytes, whatever the Unix mode says:
+   archivers such as goxz record their top directory with the mode of a
+   regular file, and unzip reads it as a directory. One declaring bytes
+   is refused with ::corrupt. Otherwise the Unix mode's type bits decide,
+   then the MS-DOS directory attribute, and a file is the default."
+  [name unix? ^long attributes ^long usize types]
   (let [fmt (bit-and (bit-shift-right attributes 16) 0170000)
         unix-type (when (and unix? (pos? fmt)) (get unix-types fmt :unknown))
-        slash? (str/ends-with? name "/")]
-    (when (and unix-type (not (#{:dir :file} unix-type)))
+        type (cond
+               (str/ends-with? name "/")
+               (if (zero? usize)
+                 :dir
+                 (refuse! ::corrupt (str "the entry " (shown name) " ends with / but holds data") {:entry name}))
+               unix-type unix-type
+               (and (not unix?) (bit-test attributes 4)) :dir
+               :else :file)]
+    (when-not (contains? types type)
       (refuse! ::unsupported-type (str "the entry " (shown name) " is a "
-                                       (clojure.core/name unix-type) ", which is not unpacked")
-               {:entry name :entry-type unix-type}))
-    (when (and slash? (= :file unix-type))
-      (refuse! ::corrupt (str "the entry " (shown name) " ends with / but is a file") {:entry name}))
-    (cond
-      slash? :dir
-      unix-type unix-type
-      (and (not unix?) (bit-test attributes 4)) :dir
-      :else :file)))
+                                       (clojure.core/name type) ", which is not unpacked")
+               {:entry name :entry-type type}))
+    type))
 
 (defn- record
   "The central directory record at the position at of src, as {:name
@@ -347,7 +371,7 @@
    being where the next record starts. Reads the fixed part, then the
    name and extra field, never the comment. Refuses what this namespace
    does not read and every record that runs past limit."
-  [src at limit shift {:keys [max-path-bytes]}]
+  [src at limit shift {:keys [max-path-bytes types]}]
   (let [at (long at)
         limit (long limit)
         _ (when (> (+ at 46) limit)
@@ -385,9 +409,12 @@
       (refuse! ::unsupported "the archive is split over several disks" {}))
     (when (str/includes? name "\\")
       (refuse! ::escapes (str "the entry " (shown name) " holds a backslash") {:entry name}))
-    (let [type (entry-type name unix? attributes)]
+    (let [type (entry-type name unix? attributes (:usize sizes) types)]
       (when (and (= :dir type) (pos? (long (:usize sizes))))
         (refuse! ::corrupt (str "the directory entry " (shown name) " holds data") {:entry name}))
+      (when (and (= :symlink type) (> (long (:usize sizes)) (long max-path-bytes)))
+        (refuse! ::too-large (str "the link target of " (shown name) " is longer than " max-path-bytes " bytes")
+                 {:limit :max-path-bytes :entry name}))
       (when (and (zero? method) (not= (:usize sizes) (:csize sizes)))
         (refuse! ::corrupt (str "the stored entry " (shown name) " declares two sizes") {:entry name}))
       (assoc sizes
@@ -433,17 +460,18 @@
 
 (defn- check-paths!
   "Refuses with ::duplicate two entries unpacking to one path, unless both
-   are directories, and a file at a path another entry needs as a
-   directory."
+   are directories, and a file or a symbolic link at a path another entry
+   needs as a directory, so no entry unpacks through a link the archive
+   holds, whichever comes first."
   [entries]
   (let [{:keys [files]}
         (reduce (fn [acc {:keys [name path type]}]
                   (when (or (contains? (:files acc) path)
-                            (and (= :file type) (contains? (:dirs acc) path)))
+                            (and (not= :dir type) (contains? (:dirs acc) path)))
                     (refuse! ::duplicate (str "the entry " (shown name) " unpacks to " (shown path)
                                               ", which another entry unpacks to")
                              {:entry name}))
-                  (update acc (if (= :file type) :files :dirs) assoc path name))
+                  (update acc (if (= :dir type) :dirs :files) assoc path name))
                 {:files {} :dirs {}} entries)
         parents (set (mapcat (fn [{:keys [path]}]
                                (let [parts (str/split path #"/")]
@@ -586,6 +614,24 @@
         ([buf off len] (checked buf off (guarded #(.read in ^bytes buf (int off) (int len))))))
       (available [] (.available in)))))
 
+(defn- link-target
+  "The target of the symbolic link entry, read from its data and
+   verified, refused with ::corrupt when it is not UTF-8 and with
+   ::escapes unless briko.fs/link-within? admits it at the entry's path.
+   `record` bounded its size by :max-path-bytes."
+  [src {:keys [name path] :as entry}]
+  (let [target (or (utf8/decode (.readAllBytes (entry-input src entry)))
+                   (refuse! ::corrupt (str "the link target of " (shown name) " is not valid UTF-8") {:entry name}))]
+    (when-not (bfs/link-within? path target)
+      (refuse! ::escapes (str "the symbolic link " (shown name) " points outside the root") {:entry name}))
+    target))
+
+(defn- with-link-targets
+  "The entries, each symbolic link with its checked target as :link, so
+   every link is known safe before the first entry is handed out."
+  [src entries]
+  (mapv #(if (= :symlink (:type %)) (assoc % :link (link-target src %)) %) entries))
+
 (defn- with-source
   "(f src) over the archive opened as a source, closed afterwards."
   [archive f]
@@ -600,14 +646,17 @@
    in central directory order, starting from init.
 
    An entry is a map: :name as the archive records it, :path the relative
-   path it unpacks to after :strip, :type (:file or :dir), :mode the Unix
-   permission bits the archive records, setuid, setgid and sticky
-   included, or nil when it records none, :size in bytes, and :in, an
-   InputStream over its decoded data, valid only during the call. Reading
-   :in to its end verifies the size and CRC-32; f need not read it.
+   path it unpacks to after :strip, :type (:file, :dir or :symlink),
+   :mode the Unix permission bits the archive records, setuid, setgid and
+   sticky included, or nil when it records none, :size in bytes, and :in,
+   an InputStream over its decoded data, valid only during the call.
+   Reading :in to its end verifies the size and CRC-32; f need not read
+   it. A symbolic link carries its target as :link, its :size is 0 and
+   its :in is empty, as briko.tar gives a link.
 
    The whole central directory is checked before f is called: caps,
-   names, entry types, paths and the placement of every entry's data.
+   names, entry types, paths, the placement of every entry's data and the
+   target of every symbolic link, read from its data.
    Entries :strip leaves without a name and entries :skip-prefixes names
    are left out. A reduced value ends the reduction early.
 
@@ -617,20 +666,24 @@
    ::truncated (the archive or an entry's data ends early), ::too-large
    (a cap is passed; :limit names it), ::unsupported (encryption, a
    compression method other than stored and deflate, several disks),
-   ::unsupported-type (a symbolic link, device, FIFO or socket),
-   ::escapes (a name that is absolute or holds `..`, NUL or a
-   backslash), ::duplicate (two entries at one path, a file where a
+   ::unsupported-type (a device, FIFO or socket, or a type :types leaves
+   out), ::escapes (a name that is absolute or holds `..`, NUL or a
+   backslash, a link whose target could resolve outside the root),
+   ::duplicate (two entries at one path, a file or link where a
    directory is needed) and ::failed (the archive cannot be read).
-   Options :strip, :max-entries, :max-bytes, :max-entry-bytes,
+   Options :strip, :types, :max-entries, :max-bytes, :max-entry-bytes,
    :max-path-bytes, :max-ratio and :skip-prefixes (see `defaults`)."
   [f init archive opts]
   (let [opts (options opts)]
     (with-source archive
       (fn [src]
-        (reduce (fn [acc {:keys [name path type mode usize] :as e}]
-                  (f acc {:name name :path path :type type :mode mode :size usize
-                          :in (entry-input src e)}))
-                init (read-directory src opts))))))
+        (reduce (fn [acc {:keys [name path type mode usize link] :as e}]
+                  (f acc (if (= :symlink type)
+                           {:name name :path path :type type :mode mode :size 0 :link link
+                            :in (ByteArrayInputStream. (byte-array 0))}
+                           {:name name :path path :type type :mode mode :size usize
+                            :in (entry-input src e)})))
+                init (with-link-targets src (read-directory src opts)))))))
 
 (defn entries
   "The entries of the zip archive, a byte array or the path of a file, as
@@ -679,7 +732,8 @@
    created by briko.fs/create-parents-within!, so none is reached through
    a symbolic link or a file; a file is written whole with
    briko.fs/atomic-write!, every chunk of its bytes through the FileOps
-   :ops, and replaces what is at its path without following a link.
+   :ops, and replaces what is at its path without following a link; a
+   symbolic link is placed with briko.fs/replace-symlink!, through :ops.
    Permissions are the entry's Unix rwx bits with the owner always able to
    read and write (and enter a directory), as briko.tar/permissions gives
    them, or the umask's when the archive records none. Owner, times,
@@ -701,10 +755,12 @@
                     (Files/isDirectory (fs/path dest) follow))
        (refuse! ::invalid-input (str "the destination " dest " is no directory") {}))
      (reduce-entries
-      (fn [acc {:keys [name path type mode size in]}]
+      (fn [acc {:keys [name path type mode size in link]}]
         (try
           (case type
             :dir (unpack-dir! dest path mode)
+            :symlink (bfs/replace-symlink! (bfs/create-parents-within! dest path) link
+                                           {:replace-file? true :fsync? false :ops ops})
             :file (bfs/atomic-write! (bfs/create-parents-within! dest path)
                                      (fn [channel] (write-stream! ops in channel))
                                      (cond-> {:fsync? false :ops ops}

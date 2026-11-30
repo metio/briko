@@ -471,20 +471,12 @@
     (when (seq kept) (str/join "/" kept))))
 
 (defn- check-symlink!
-  "Refuses a symbolic link at path whose target could resolve outside the
-   root: an absolute or empty target, NUL, or a `..` that follows another
-   component or climbs above the root from the link's directory. With
-   every `..` first, the climb passes only through directories the
-   unpacking created, never through a link, so the lexical check is the
-   physical one."
-  [^String path ^String target name]
-  (when (or (= "" target) (str/starts-with? target "/") (str/includes? target "\u0000"))
-    (refuse! ::escapes (str "the symbolic link " (pr-str name) " points outside the root") {:entry name}))
-  (let [parts (remove #(or (= "" %) (= "." %)) (str/split target #"/"))
-        ups (count (take-while #{".."} parts))
-        depth (dec (count (str/split path #"/")))]
-    (when (or (some #{".."} (drop ups parts)) (> ups depth))
-      (refuse! ::escapes (str "the symbolic link " (pr-str name) " points outside the root") {:entry name}))))
+  "Refuses with ::escapes a symbolic link at path whose target could
+   resolve outside the root, as briko.fs/link-within? decides it, the one
+   check briko.zip shares."
+  [path target name]
+  (when-not (bfs/link-within? path target)
+    (refuse! ::escapes (str "the symbolic link " (pr-str name) " points outside the root") {:entry name})))
 
 ;; Entries
 
