@@ -17,8 +17,8 @@
        'command not found', with the reason in :err and :launched? false;
      - a program still running at the deadline, or whose output is still
        open then, answers exit 124, the convention of coreutils `timeout`,
-       with :timed-out? true. Its whole process tree is killed with
-       SIGKILL first.
+       with :timed-out? true. Its whole process tree is stopped first,
+       as the paragraph on stopping below describes.
 
    The deadline covers the program and its output: a run is finished once
    the program has exited and every process holding its stdout or stderr
@@ -45,23 +45,38 @@
 
    An :on-start function is called once the program has started, on the
    thread that called `run`, with a handle {:pid :stop}: the program's
-   pid and a function that kills the program, its tree and every holder
+   pid and a function that stops the program, its tree and every holder
    of its output exactly as a timeout does, from any thread, such as a
    JVM shutdown hook. A stopped run returns with the program's exit
-   (137 after SIGKILL) and :stopped? true. :stop is idempotent and does
+   (137 after SIGKILL, 143 when SIGTERM ended it, or what its own
+   handler chose) and :stopped? true. :stop is idempotent and does
    nothing once the run has timed out, been interrupted or returned. A
    callback that throws has the program stopped the same way, and `run`
    refuses with ::on-start-failed, the callback's exception as cause.
 
-   On a timeout the program is killed with SIGKILL, then every descendant
-   seen while it ran, then, where /proc exists, every process still
-   holding one of its output pipes, also one started and detached between
-   two samples. Descendants are sampled while the program runs, first
-   after 10 ms and then at doubling intervals up to every 500 ms. A
-   descendant that was detached between two samples, or before the first,
-   and does not hold the output is out of reach, because Java cannot put
-   the program in a process group of its own; it neither delays the run
-   nor is killed by it.
+   Stopping. A timeout, an interruption, :stop, a line callback that
+   throws, `close` and the JVM's exit all stop a program the same way.
+   With :stop-grace-ms 0, the default, the program is killed with
+   SIGKILL, then every descendant seen while it ran, then, where /proc
+   exists, every process still holding one of its output pipes, also one
+   started and detached between two samples. With a grace, the same
+   processes are first sent SIGTERM, the program first, and SIGKILL
+   follows for whatever is still alive once the program, every
+   descendant and every holder of the output have exited or the grace
+   has passed, whichever comes first. A program that cleans up when it
+   is asked to, such as one removing its temporary files from a JVM
+   shutdown hook or a shell trap, can do so; one that ignores SIGTERM
+   costs the whole grace. A deadline therefore ends a run after at most
+   :timeout-ms plus :stop-grace-ms, and the JVM's exit waits for the
+   longest grace of the programs it stops, whose SIGTERMs all go out
+   before the first wait. Descendants are sampled while the program
+   runs, first after 10 ms and then at doubling intervals up to every
+   500 ms, and during the grace, so a child the program starts to clean
+   up is waited for and killed with it. A descendant that was detached
+   between two samples, or before the first, and does not hold the
+   output is out of reach, because Java cannot put the program in a
+   process group of its own; it neither delays the run nor is killed by
+   it.
 
    Captured output is kept up to a byte limit per stream, its first bytes
    by default or its last ones with :out-keep or :err-keep :tail. Past the
@@ -118,6 +133,10 @@
 
 (set! *warn-on-reflection* true)
 
+(def max-stop-grace-ms
+  "The longest :stop-grace-ms: ten minutes."
+  600000)
+
 (def defaults
   "The options a run uses where the caller gives none.
 
@@ -173,6 +192,12 @@
      JVM shuts down, also on SIGTERM or SIGHUP, while the run lasts:
      true. One shutdown hook serves every run and started program; with
      false the program may outlive this JVM.
+   - :stop-grace-ms, how long a program being stopped may take to exit
+     after SIGTERM before SIGKILL ends what is left, an int from 0 to
+     `max-stop-grace-ms`: 0, SIGKILL at once. It applies to every way a
+     run is stopped: its deadline, an interruption, :stop, a line
+     callback that throws and the JVM's exit. The namespace docstring
+     describes how a program is stopped.
    - :runner, the `Runner` that runs the program, or nil for
      `local-runner`, which runs it on this host: nil."
   {:timeout-ms 60000
@@ -193,6 +218,7 @@
    :max-line-bytes 65536
    :on-start nil
    :stop-on-exit? true
+   :stop-grace-ms 0
    :runner nil})
 
 (def refusal-types
@@ -302,6 +328,7 @@
    :inherit-err? [boolean? "a boolean"]
    :on-start [(fn [f] (or (nil? f) (fn? f))) "nil or a function of one argument"]
    :stop-on-exit? [boolean? "a boolean"]
+   :stop-grace-ms [(partial int-at-most? max-stop-grace-ms) "an int from 0 to max-stop-grace-ms milliseconds"]
    :runner [(fn [r] (or (nil? r) (protocol/implements? Runner r))) "nil or a briko.process/Runner"]})
 
 (def ^:private contradictions
@@ -626,27 +653,86 @@
 
 (defn- kill-all!
   "Kills the program's tree and every process holding one of its output
-   pipes below pipe-dir: what a timeout, an interruption and a stop do."
+   pipes below pipe-dir with SIGKILL: how every stop ends."
   [proc seen pipe-dir]
   (kill-tree! proc seen)
   (kill-holders! pipe-dir))
+
+(defn- terminate-all!
+  "Asks the program, every descendant seen or alive now and every process
+   holding one of its output pipes below pipe-dir to exit, with SIGTERM.
+   The program goes first, so a shell that traps the signal runs its trap
+   while its children are being asked too."
+  [^Process proc seen pipe-dir]
+  (sample! proc seen)
+  (.destroy proc)
+  (run! (fn [^java.lang.ProcessHandle h] (.destroy h)) @seen)
+  (doseq [pid (output-holders pipe-dir)]
+    (let [^java.util.Optional h (java.lang.ProcessHandle/of (long pid))]
+      (when (.isPresent h)
+        (.destroy ^java.lang.ProcessHandle (.get h))))))
+
+(defn- all-gone?
+  "Whether the program and every descendant seen have exited and no
+   process holds one of its output pipes below pipe-dir any more."
+  [^Process proc seen pipe-dir]
+  (and (not (.isAlive proc))
+       (not-any? (fn [^java.lang.ProcessHandle h] (.isAlive h)) @seen)
+       (empty? (output-holders pipe-dir))))
+
+(def ^:private stop-poll-ms
+  "How often a graceful stop looks whether everything it asked has exited."
+  20)
+
+(defn- stop-tree!
+  "Ends the program's tree and every holder of its output: with a grace
+   of 0 by SIGKILL at once, otherwise by SIGTERM to all of them and
+   SIGKILL to whatever is left once all are gone or grace-ms passed.
+   Children the program starts while it cleans up are sampled into its
+   tree, so they are waited for and killed with it. An interruption
+   while it waits ends the grace at once, and the thread's interrupt
+   flag is set again after the kill."
+  [^Process proc seen pipe-dir grace-ms]
+  (let [interrupted? (volatile! false)]
+    (when (pos? (long grace-ms))
+      (terminate-all! proc seen pipe-dir)
+      (let [grace (deadline-of grace-ms)]
+        (try
+          (loop []
+            (sample! proc seen)
+            (when-not (or (all-gone? proc seen pipe-dir) (zero? (remaining-ms grace)))
+              (let [step (max 1 (min (long stop-poll-ms) (remaining-ms grace)))]
+                (if (.isAlive proc)
+                  (.waitFor proc step TimeUnit/MILLISECONDS)
+                  (Thread/sleep step)))
+              (recur)))
+          (catch InterruptedException _
+            (vreset! interrupted? true)))))
+    (kill-all! proc seen pipe-dir)
+    (when @interrupted?
+      (.interrupt (Thread/currentThread)))))
 
 (defn- controller
   "The state of one launched run and the only way to end it early. Every
    transition runs under one lock: :running becomes :done when the run
    finished, or :stopped, :timed-out, :interrupted or :on-start-failed,
-   each of which kills the tree and the holders while the lock is held, so
-   the run cannot return and remove its pipes in the middle of a kill.
-   `halt!` answers whether this call ended the run."
-  [proc seen pipe-dir]
+   each of which stops the tree and the holders while the lock is held,
+   within the grace, so the run cannot return and remove its pipes in the
+   middle of a stop, and a second caller, such as the shutdown hook,
+   waits until the stop is complete. `halt!` answers whether this call
+   ended the run; `terminate!` only sends SIGTERM to a running one."
+  [proc seen pipe-dir grace-ms]
   (let [lock (Object.)
         state (volatile! :running)]
     {:state (fn [] @state)
+     :terminate! (fn []
+                   (when (and (pos? (long grace-ms)) (= :running @state))
+                     (terminate-all! proc seen pipe-dir)))
      :halt! (fn [to]
               (locking lock
                 (when (= :running @state)
                   (vreset! state to)
-                  (kill-all! proc seen pipe-dir)
+                  (stop-tree! proc seen pipe-dir grace-ms)
                   true)))
      :done! (fn []
               (locking lock
@@ -773,11 +859,15 @@
   (atom {}))
 
 (defn- stop-all!
-  "Stops every registered program: kills them all first, so none waits
-   for another's grace, then closes each started one; a run collects its
-   own result. What the shutdown hook runs."
+  "Stops every registered program: sends SIGTERM to every one that has a
+   grace first, so their graces run at the same time, then stops each,
+   then closes each started one; a run collects its own result. What the
+   shutdown hook runs."
   []
   (let [entries (vals @registry)]
+    (doseq [{:keys [terminate!]} entries]
+      #_{:splint/disable [lint/catch-throwable]}
+      (try (terminate!) (catch Throwable _ nil)))
     (doseq [{:keys [kill!]} entries]
       #_{:splint/disable [lint/catch-throwable]}
       (try (kill!) (catch Throwable _ nil)))
@@ -794,15 +884,16 @@
   ;; One cleanup for every registered program, registered with briko.exit
   ;; on the first run or start that asks for it. SIGTERM and SIGHUP run
   ;; shutdown hooks and halt the JVM without unwinding any thread, so no
-  ;; finally of the caller runs. stop-all! is bounded by the kills and
-  ;; one grace per program.
+  ;; finally of the caller runs. stop-all! is bounded by the
+  ;; longest :stop-grace-ms, the kills and one collection grace per
+  ;; program.
   (delay (exit/register! stop-all! {:name exit-cleanup-name})))
 
 (defn- run-with-pipes
   "Runs argv with opts, its piped output on named pipes created below
    pipe-dir, until it finished, deadline passed or it was stopped, and
    returns its result."
-  [argv {:keys [in max-err-bytes err-keep on-out-line on-err-line on-start stop-on-exit?] :as opts} deadline ^String pipe-dir]
+  [argv {:keys [in max-err-bytes err-keep on-out-line on-err-line on-start stop-on-exit? stop-grace-ms] :as opts} deadline ^String pipe-dir]
   (let [paths (pipe-paths opts pipe-dir)
         failure (create-pipes! paths (or deadline (deadline-of setup-ms)))
         out-sink (when-not failure (po/stdout-sink opts))
@@ -817,17 +908,19 @@
                        (po/capture-sink err-keep max-err-bytes)
                        (po/discard-sink))
             seen (atom #{})
-            {:keys [state halt! done!]} (controller proc seen pipe-dir)
+            {:keys [state halt! done! terminate!]} (controller proc seen pipe-dir stop-grace-ms)
             line-error (atom nil)
+            ;; The stop runs on a thread of its own, so the reader that
+            ;; called the callback keeps draining the pipe during the grace.
             failed! (fn [t]
                       (when (compare-and-set! line-error nil t)
-                        (halt! :on-line-failed)))
+                        (daemon! (fn [] (halt! :on-line-failed)))))
             out-lines (line-sink out-sink on-out-line opts failed!)
             err-lines (line-sink err-sink on-err-line opts failed!)
             id (Object.)
             _ (when stop-on-exit?
                 @shutdown-hook
-                (swap! registry assoc id {:kill! (fn [] (halt! :stopped))}))
+                (swap! registry assoc id {:kill! (fn [] (halt! :stopped)) :terminate! terminate!}))
             _ (feed! (.getOutputStream proc) in)
             out-thread (reader-thread readers :out out-lines)
             err-thread (reader-thread readers :err err-lines)
@@ -912,7 +1005,7 @@
    {:exit :out :err :timed-out? :launched? :out-truncated? :err-truncated?},
    with :out nil and :out-bytes and :out-error added when stdout goes to a
    file. A program that cannot be launched answers exit 127, one that
-   overruns :timeout-ms answers exit 124 after its process tree was killed.
+   overruns :timeout-ms answers exit 124 after its process tree was stopped.
    A run whose :out-error is set left an incomplete file, whatever its
    exit. With :on-start the result also carries :stopped?, and a callback
    that throws makes `run` refuse with ::on-start-failed after the
@@ -942,6 +1035,8 @@
    - :stop-on-exit?, whether the program is stopped when the JVM shuts
      down, also on SIGTERM or SIGHUP: true. With false the caller alone
      decides when it ends, and it may outlive the JVM.
+   - :stop-grace-ms, as for `run`: how long `close`, a throwing line
+     callback and the JVM's exit wait after SIGTERM before SIGKILL: 0.
    - :runner, the `Runner` that starts the program, or nil for
      `local-runner`: nil."
   {:extra-env {}
@@ -958,6 +1053,7 @@
    :on-err-line nil
    :max-line-bytes 65536
    :stop-on-exit? true
+   :stop-grace-ms 0
    :runner nil})
 
 (def ^:private start-contradictions
@@ -1057,7 +1153,7 @@
    delivered to kill-box, for an output line callback that throws; such
    a throw, held in line-error, shows in `output` as :on-line-failed?."
   [{:keys [^Process proc out-sink err-sink out-log err-log ^Thread out-thread ^Thread err-thread]}
-   {:keys [stop-on-exit?] :as opts} pipe-dir line-error kill-box]
+   {:keys [stop-on-exit? stop-grace-ms] :as opts} pipe-dir line-error kill-box]
   (let [lock (Object.)
         state (volatile! :running)
         exit (volatile! nil)
@@ -1065,16 +1161,19 @@
         id (Object.)
         finish-sinks! (fn [] ((:finish out-sink)) ((:finish err-sink)))
         unregister! (fn [] (swap! registry dissoc id))
+        terminate! (fn []
+                     (when (and (pos? (long stop-grace-ms)) (= :running @state))
+                       (terminate-all! proc seen pipe-dir)))
         kill! (fn []
                 (locking lock
                   (when (= :running @state)
                     (vreset! state :killed)
-                    (kill-all! proc seen pipe-dir))))
+                    (stop-tree! proc seen pipe-dir stop-grace-ms))))
         close! (fn []
                  (locking lock
                    (when (= :running @state)
                      (vreset! state :killed)
-                     (kill-all! proc seen pipe-dir))
+                     (stop-tree! proc seen pipe-dir stop-grace-ms))
                    (when (= :killed @state)
                      ;; The pipes close once the killed processes are
                      ;; gone; a pipe a process out of reach still holds
@@ -1120,7 +1219,7 @@
     ;; once is unregistered after it was registered, never before.
     (when stop-on-exit?
       @shutdown-hook
-      (swap! registry assoc id {:program program :kill! kill!}))
+      (swap! registry assoc id {:program program :kill! kill! :terminate! terminate!}))
     (deliver kill-box kill!)
     (daemon! monitor)
     program))
@@ -1138,7 +1237,8 @@
             kill-box (promise)
             line-failed! (fn [t]
                            (when (compare-and-set! line-error nil t)
-                             (when (realized? kill-box) (@kill-box))))
+                             (when (realized? kill-box)
+                               (daemon! @kill-box))))
             parts (try
                     (start-with-pipes argv opts pipe-dir line-failed!)
                     (finally
@@ -1209,10 +1309,12 @@
   (-output (::program h)))
 
 (defn close
-  "Ends the started program: kills it, every descendant seen while it
-   ran and every process holding its output, waits a short grace for its
-   last output, and returns its exit: 137 after SIGKILL, its own exit when
-   it had exited before, 127 when it never started. Idempotent: a later
+  "Ends the started program: stops it, every descendant seen while it
+   ran and every process holding its output, within its :stop-grace-ms
+   as the namespace docstring describes, waits a short grace for its
+   last output, and returns its exit: 137 after SIGKILL, 143 or what its
+   handler chose when SIGTERM ended it, its own exit when it had exited
+   before, 127 when it never started. Idempotent: a later
    call returns the same exit and kills nothing."
   [h]
   (check-handle! h)
