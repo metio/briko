@@ -63,8 +63,11 @@
 
 (deftest long-labels-are-cut
   (let [f (fake/finder [:none])]
-    (finder/pick-one [(str/join (repeat 2000 "a"))] (with f))
-    (is (= finder/max-row-columns (count (first (:rows (first (fake/calls f)))))))))
+    (finder/pick-one [(str/join (repeat 2000 "a")) (str/join (repeat 250 "a")) (str/join (repeat 400 "東"))] (with f))
+    (let [[long-row fits wide] (:rows (first (fake/calls f)))]
+      (is (= finder/max-row-columns (count long-row)))
+      (is (= 250 (count fits)) "a short row is kept whole")
+      (is (= 250 (count wide)) "a wide character takes two columns"))))
 
 (deftest the-options-reach-the-finder
   (let [f (fake/finder [:none])]
@@ -84,6 +87,13 @@
     (let [f (fake/finder [[0]])]
       (is (= ::finder/unattended (refusal #(finder/pick-one ["a"] {:finder f :terminal (terminal-fake/terminal script)}))))
       (is (empty? (fake/calls f))))))
+
+(deftest the-console-may-decide-where-the-streams-cannot-be-told
+  (let [t (terminal-fake/terminal {:tty {:stdin nil :stderr nil} :console true})]
+    (is (= ::finder/unattended (refusal #(finder/pick-one ["a"] {:finder (fake/finder [[0]]) :terminal t}))))
+    (is (= "a" (finder/pick-one ["a"] {:finder (fake/finder [[0]]) :terminal t :when-unknown :console})))
+    (is (= ::finder/invalid-options
+           (refusal #(finder/pick-one ["a"] {:finder (fake/finder [[0]]) :terminal t :when-unknown :yes}))))))
 
 (deftest a-reply-naming-rows-it-was-not-given-is-refused
   (doseq [bad [[3] [-1] [0 0] ["0"] [0.5] '(0) nil [0 1]]]
