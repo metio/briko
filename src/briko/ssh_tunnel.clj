@@ -22,7 +22,8 @@
    forwarding; and without connection sharing, so the forward lives in
    this ssh process and ends with it. No ssh option is taken from the
    tunnel map: a destination or target host starting with `-`, or holding
-   whitespace or control characters, is refused before ssh sees it, and
+   whitespace or control characters, is refused before ssh sees it (by
+   the checks of briko.ssh), and
    the destination follows `--`. Forwards that the user's SSH
    configuration declares for the host still apply; that configuration
    is trusted.
@@ -44,6 +45,7 @@
    ssh. Refusals throw an ex-info whose :type is in `refusal-types`."
   (:require [briko.net :as net]
             [briko.process :as process]
+            [briko.ssh :as ssh]
             [briko.text :as text]
             [clojure.string :as str]))
 
@@ -95,28 +97,10 @@
 
 ;; Arguments
 
-(def ^:private host-name
-  "A host as ssh reads it on the command line: a name or IPv4 address
-   that does not start with `-`."
-  #"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
-
-(def ^:private user-name
-  "A login name that does not start with `-`, holding no whitespace,
-   control character or `@`."
-  #"[^\s\p{Cc}@-][^\s\p{Cc}@]*")
-
 (defn- port?
   "Whether x is an int from 1 to 65535."
   [x]
   (and (int? x) (<= 1 (long x) 65535)))
-
-(defn- destination?
-  "Whether x is an SSH destination `host` or `user@host`."
-  [x]
-  (and (string? x)
-       (let [[user host] (if (str/includes? x "@") (str/split x #"@" 2) [nil x])]
-         (and (or (nil? user) (boolean (re-matches user-name user)))
-              (boolean (re-matches host-name host))))))
 
 (defn- target?
   "Whether x is a forward target `host:port` or `[ipv6]:port`."
@@ -125,11 +109,11 @@
    (when (string? x)
      (when-let [[_ host port] (or (re-matches #"(\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})" x)
                                   (re-matches #"([^:\[\]]+):([0-9]{1,5})" x))]
-       (and (or (str/starts-with? host "[") (re-matches host-name host))
+       (and (or (str/starts-with? host "[") (ssh/host? host))
             (port? (parse-long port)))))))
 
 (def ^:private tunnel-checks
-  {:ssh [destination? "an SSH destination, host or user@host, not starting with -"]
+  {:ssh [ssh/destination? "an SSH destination, host or user@host, not starting with -"]
    :target [target? "host:port or [ipv6]:port with a port from 1 to 65535, the host not starting with -"]
    :ssh-port [(fn [x] (or (nil? x) (port? x))) "nil or an int from 1 to 65535"]})
 

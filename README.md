@@ -186,6 +186,34 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   (fn [port] (http/request :get "https://git.example.org/api/v4/projects" (tunnel/connect-to port))))
 ```
 
+- `briko.ssh` builds the argv of an ssh command that runs one command on a remote host, unattended: `exec-argv` takes a destination (`host` or `user@host`, refused when it starts with `-` or holds whitespace or control characters, and placed after `--`), the remote command as an argv and options as data (port, `-F` config, connect timeout, keepalives, connection sharing, `-q`, the remote login shell). ssh joins the remote command into one string the remote shell splits again, so each word is quoted through `briko.shell`; a value with spaces, quotes or `$(...)` reaches the remote program as one word. The defaults add `-T -a -x`, `BatchMode`, a 5 s connect timeout, keepalives and no connection sharing. `destination?` and `host?` are the checks `briko.ssh-tunnel` uses too.
+
+```clojure
+(require '[briko.ssh :as ssh])
+
+(ssh/exec-argv "admin@node-1" ["vtysh" "-c" "show evpn mac vni 4208"])
+;; => ["ssh" "-T" "-a" "-x" "-o" "BatchMode=yes" ... "--" "admin@node-1" "vtysh -c 'show evpn mac vni 4208'"]
+```
+
+- `briko.shell` quotes text for a shell to read back literally. `quote-sh` always single-quotes a word for sh, bash, dash and zsh; `quote-sh-if-needed` leaves a word bare when it holds only characters no shell treats specially, so recorded commands stay readable; `quote-fish` quotes for fish. `command-line` joins an argv into one line of such words, and `export-sh` and `export-fish` write a line that exports a variable, refusing a name that is not `[A-Za-z_][A-Za-z0-9_]*`. A word holding NUL or a surrogate standing alone has no form a shell reads back and is refused. Nothing here writes double quotes, where `$VAR` would still expand. Running a program never needs this: `briko.process` passes an argv without a shell.
+
+```clojure
+(require '[briko.shell :as shell])
+
+(shell/quote-sh "it's")                          ;; => "'it'\\''s'"
+(shell/command-line ["kubectl" "logs" "-l" "app=web x"])  ;; => "kubectl logs -l 'app=web x'"
+(shell/export-fish "PATH" "/opt/a b/bin")         ;; => "set --global --export PATH '/opt/a b/bin'"
+```
+
+- `briko.template` fills `{key}` placeholders (or `{{key}}` with `:delimiters :double`) in a string or in each element of an argv, in one pass: the text a value brings in is never read again, so a value holding `{other}` arrives verbatim and a title a third party writes cannot pull another value in. A placeholder naming a key the values (or `:keys`) do not hold is refused, unless `:unknown :keep`; a known key without a value is refused; text between braces that is not a key, such as JSON, stays. `render-argv` keeps one argument per element. `placeholders` and `check` read a template when a configuration is loaded, before any value exists. Templates and results are bounded by `:max-chars` (128 Ki characters).
+
+```clojure
+(require '[briko.template :as template])
+
+(template/render-argv ["notify-send" "{title}"] {:title "x {stage} $(id)"})  ;; => ["notify-send" "x {stage} $(id)"]
+(template/check "pass show {path} {feild}" #{:path :field})                  ;; throws :briko.template/unknown-key
+```
+
 - `briko.secret` resolves secrets named in configuration at the moment of use: `{:env "NAME"}`, `{:file "/path"}`, `{:credential "NAME"}` (systemd credentials) and `{:command ["pass" "show" "x"]}`. An unset variable, a missing file, an empty or blank value and a command that fails or overruns its deadline are refused; no refusal carries the secret or the command's output. A `:command` runs through the `briko.process` runner given as `:runner`, so tests script it with `briko.process.fake`.
 
 ```clojure
