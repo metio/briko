@@ -18,7 +18,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [briko.process :as process]
+  (:require [briko.protocol :as protocol]
+            [briko.process :as process]
             [clojure.string :as str])
   (:import (java.io File IOException)
            (java.nio.file Files)))
@@ -114,9 +115,7 @@
    `stty size` prints with the controlling terminal as its stdin, run
    through briko.process within 2 seconds, or nil when there is no
    controlling terminal or stty fails. It reports a console when
-   System/console is not nil. It is a record, because babashka
-   stops counting a reify as satisfying a protocol once a record extends
-   that protocol."
+   System/console is not nil."
   (->SystemTerminal))
 
 ;; Options
@@ -135,7 +134,7 @@
      (when-let [unknown (seq (remove (set (keys allowed)) (keys opts)))]
        (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
      (let [opts (merge allowed opts)]
-       (when-not (satisfies? Terminal (:terminal opts))
+       (when-not (protocol/implements? Terminal (:terminal opts))
          (refuse! ::invalid-options ":terminal must satisfy briko.terminal/Terminal" {:option :terminal}))
        (doseq [[k [valid? wanted]] checks]
          (when-not (valid? (get opts k))

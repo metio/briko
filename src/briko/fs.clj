@@ -63,7 +63,8 @@
    Content is a string, written as UTF-8, or a byte array. Every refusal
    is an ex-info whose data carries a stable :type, one of
    `refusal-types`, and the :file it concerns."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [briko.exit :as exit]
             [clojure.string :as str])
   (:import (java.io IOException)
@@ -103,9 +104,6 @@
     (while (.hasRemaining buffer)
       (.write channel buffer))))
 
-;; A record rather than a reify: babashka v1.13.229 answers false to
-;; satisfies? for a reify made before another type extended the protocol,
-;; as briko.fs.fake does.
 (defrecord RealOps []
   FileOps
   (-write! [_ channel bs] (write-all! channel bs))
@@ -192,7 +190,7 @@
     (doseq [k flags]
       (when-not (boolean? (get opts k))
         (refuse! ::invalid-options (str k " must be true or false") {:option k})))
-    (when-not (satisfies? FileOps (:ops opts))
+    (when-not (protocol/implements? FileOps (:ops opts))
       (refuse! ::invalid-options ":ops must implement briko.fs/FileOps" {:option :ops}))
     opts))
 
@@ -906,7 +904,6 @@
             (read-uid self follow)))
    :name (System/getProperty "user.name")})
 
-;; A record rather than a reify, for the reason RealOps is one.
 (defrecord RealInspect []
   Inspect
   (-attributes [_ p] (real-attributes p))
@@ -925,7 +922,7 @@
   (when-let [unknown (seq (remove allowed (keys opts)))]
     (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
   (let [inspect (get opts :inspect real-inspect)]
-    (when-not (satisfies? Inspect inspect)
+    (when-not (protocol/implements? Inspect inspect)
       (refuse! ::invalid-options ":inspect must implement briko.fs/Inspect" {:option :inspect}))
     inspect))
 

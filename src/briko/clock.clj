@@ -30,7 +30,8 @@
    half the counter's range of the reading it started from.
 
    Every refusal is an ex-info whose data carries a :type from
-   `refusal-types`.")
+   `refusal-types`."
+  (:require [briko.protocol :as protocol]))
 
 (set! *warn-on-reflection* true)
 
@@ -72,15 +73,13 @@
 
 (def system
   "The `Clock` of this machine: System/currentTimeMillis,
-   System/nanoTime and Thread/sleep. It is a record, because babashka
-   answers false to `satisfies?` for a reify created before another type
-   extends the protocol."
+   System/nanoTime and Thread/sleep."
   (->SystemClock))
 
 (defn clock?
   "Whether x implements `Clock`."
   [x]
-  (satisfies? Clock x))
+  (protocol/implements? Clock x))
 
 (defn- check-clock!
   "Refuses clock unless it implements `Clock`."

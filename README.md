@@ -68,6 +68,8 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
   [(clock/remaining-ms d) (clock/expired? d)])  ;; => [1 false]
 ```
 
+- `briko.protocol/implements?` tells whether a value implements a protocol, with one answer on the JVM and under babashka. Every brick checks a seam a caller hands in (a `:clock`, `:runner`, `:transport`, `:ops` and the like) with it, so a `reify`, a `defrecord` and a type extended with `extend-protocol` are all accepted on both runtimes. Under babashka `satisfies?` answers false for a reify made before another type implemented the protocol; `implements?` then recognizes the reify by its methods, and refuses one that leaves a method out.
+
 - `briko.backoff` waits between restarts of something that keeps ending, such as a watcher or a reconnecting client: from `:first-ms` (1 s), multiplied by `:factor` (2) after each restart up to `:max-ms` (60 s), and back to `:first-ms` after a run of at least `:stable-ms`. `next-delay` is the pure step and `delays` the sequence; `supervise!` runs a function again and again with those waits on a `briko.clock/Clock`, catching what it throws (except an `InterruptedException` or an `Error`), until `:stop?` accepts a run or the thread is interrupted, and reports each run to `:on-exit`.
 
 ```clojure

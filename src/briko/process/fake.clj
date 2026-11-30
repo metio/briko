@@ -66,7 +66,8 @@
 
    The state of a fake, its log and its pid counter, belongs to the runner
    value, so two tests with two fakes share nothing."
-  (:require [briko.process :as process]
+  (:require [briko.protocol :as protocol]
+            [briko.process :as process]
             [briko.process.output :as po])
   (:import (java.nio.charset StandardCharsets)))
 
@@ -393,6 +394,6 @@
    matched is in the log too. A call briko.process refused never reached
    the runner and is not."
   [fake]
-  (when-not (satisfies? Recorder fake)
+  (when-not (protocol/implements? Recorder fake)
     (refuse! ::invalid-script "not a runner built by briko.process.fake/runner" {}))
   (-calls fake))

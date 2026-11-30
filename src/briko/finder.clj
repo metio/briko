@@ -41,7 +41,8 @@
    Nothing is shown and ::unattended is thrown unless
    briko.terminal/attended? holds. Every refusal is an ex-info whose data
    carries a stable :type, one of `refusal-types`."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [briko.process :as process]
             [briko.prompt :as prompt]
             [briko.terminal :as terminal]
@@ -270,7 +271,7 @@
     (refuse! ::invalid-options ":label must be a function" {:option :label}))
   (when-not (contains? #{nil :unattended :console} (:when-unknown opts))
     (refuse! ::invalid-options ":when-unknown must be :unattended or :console" {:option :when-unknown}))
-  (when-not (or (nil? (:finder opts)) (satisfies? Finder (:finder opts)))
+  (when-not (or (nil? (:finder opts)) (protocol/implements? Finder (:finder opts)))
     (refuse! ::invalid-options ":finder must satisfy briko.finder/Finder" {:option :finder}))
   opts)
 

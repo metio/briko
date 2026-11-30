@@ -41,7 +41,8 @@
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`. `load-edn-config` also passes on briko.edn's
    refusals, which carry the :file."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [briko.edn :as edn]
             [briko.fs :as bfs]
             [clojure.string :as str])
@@ -420,7 +421,7 @@
        (refuse! ::invalid-options ":ceiling must be a directory or :root" {:option :ceiling}))
      (when-not (boolean? owner-check?)
        (refuse! ::invalid-options ":owner-check? must be true or false" {:option :owner-check?}))
-     (when-not (satisfies? bfs/Inspect inspect)
+     (when-not (protocol/implements? bfs/Inspect inspect)
        (refuse! ::invalid-options ":inspect must implement briko.fs/Inspect" {:option :inspect}))
      (let [start (start-path start (boolean canonical?) opts)
            ceiling (ceiling-path ceiling (boolean canonical?) opts)

@@ -34,7 +34,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [clojure.string :as str])
+  (:require [briko.protocol :as protocol]
+            [clojure.string :as str])
   (:import (java.io IOException)
            (java.net BindException InetAddress InetSocketAddress ServerSocket Socket)
            (java.util Locale)))
@@ -218,7 +219,7 @@
   (when-let [unknown (seq (remove allowed (keys opts)))]
     (refuse! ::invalid-arguments (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
   (let [{:keys [host ports timeout-ms] :as o} (merge defaults opts)]
-    (when-not (or (nil? ports) (satisfies? Ports ports))
+    (when-not (or (nil? ports) (protocol/implements? Ports ports))
       (refuse! ::invalid-arguments ":ports must be nil or a briko.net/Ports" {:option :ports}))
     (when-not (and (int? timeout-ms) (<= 1 (long timeout-ms) 60000))
       (refuse! ::invalid-arguments ":timeout-ms must be an int from 1 to 60000" {:option :timeout-ms}))
@@ -406,7 +407,7 @@
      (refuse! ::invalid-arguments "the options must be a map"))
    (when-let [unknown (seq (remove #{:resolver :timeout-ms} (keys opts)))]
      (refuse! ::invalid-arguments (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
-   (when-not (or (nil? resolver) (satisfies? Resolver resolver))
+   (when-not (or (nil? resolver) (protocol/implements? Resolver resolver))
      (refuse! ::invalid-arguments ":resolver must be nil or a briko.net/Resolver" {:option :resolver}))
    (when-not (and (int? timeout-ms) (<= 1 (long timeout-ms) 600000))
      (refuse! ::invalid-arguments ":timeout-ms must be an int from 1 to 600000" {:option :timeout-ms}))
