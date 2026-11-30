@@ -136,7 +136,7 @@
    `{:outcome :done :value v}`, `{:outcome :failed :error e}` for a
    Throwable f threw, `{:outcome :cancelled :reason r}` when the token
    was cancelled by `cancel!` or its parent, or `{:outcome :deadline}`
-   when the deadline passed before f returned. The key is freed before
+   when the deadline passed before f returned a value. The key is freed before
    :on-outcome is called, so a client that reuses the id once it read
    the answer is admitted, and `running` no longer lists the request
    while :on-outcome runs. A caller that must know the answer is
@@ -162,7 +162,9 @@
                        :else (do (vreset! admitted :ok) (assoc m key t)))))
     (if-not (= :ok @admitted)
       @admitted
-      (let [result (spawn! #(f t))
+      ;; f returning after its deadline, such as a handler that noticed
+      ;; the deadline before this watcher woke, is a deadline outcome.
+      (let [result (spawn! #(let [v (f t)] (if (= :deadline (cancel/reason t)) ::deadline v)))
             outcome (promise)]
         (spawn! (fn []
                   (let [v (loop []

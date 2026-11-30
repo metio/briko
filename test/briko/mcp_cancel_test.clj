@@ -7,7 +7,7 @@
             [briko.mcp.cancel :as cancel]
             [briko.mcp.inflight :as inflight]
             [briko.mcp.session :as session]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -102,6 +102,19 @@
     (is (= {:outcome :deadline} (deref o 2000 ::timeout)))
     (is (empty? (inflight/running reg)))
     (deliver stuck :late)))
+
+(deftest a-value-returned-after-the-deadline-is-a-deadline-outcome
+  ;; The handler sees its deadline pass and returns before the watcher
+  ;; wakes; the value it returns is late all the same.
+  (let [c (cfake/clock)
+        reg (inflight/registry {:deadline-ms 50 :clock c})
+        o (inflight/start! reg [nil 1] (fn [t] (cfake/advance! c 50) (if (cancel/cancelled? t) :noticed :early)) nil)]
+    (is (= {:outcome :deadline} (deref o 2000 ::timeout))))
+  (testing "control: a value returned in time is done"
+    (let [c (cfake/clock)
+          reg (inflight/registry {:deadline-ms 50 :clock c})
+          o (inflight/start! reg [nil 1] (fn [_] (cfake/advance! c 49) :in-time) nil)]
+      (is (= {:outcome :done :value :in-time} (deref o 2000 ::timeout))))))
 
 (deftest a-failing-request-reports-its-error
   (let [reg (inflight/registry)
