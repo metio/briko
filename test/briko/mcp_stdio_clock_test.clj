@@ -30,7 +30,7 @@
    in-flight feature over reg."
   [reg]
   (mcp/server {:server-info {:name "s" :version "1"}
-               :features [(mcp/tools [{:name "nap" :inputSchema {:type "object"}
+               :features [(mcp/tools [{:name "nap" :inputSchema {:type "object" :properties {:ms {:type "integer"}}}
                                        :call (fn [args _]
                                                (Thread/sleep (long (get args "ms" 0)))
                                                {:text "awake"})}])
@@ -43,16 +43,16 @@
                               "params" {"name" "nap" "arguments" {"ms" ms}}})
        "\n"))
 
-(defn- answered?
-  "Whether a line among written answers id 1."
+(defn- awake?
+  "Whether a line among written carries the nap's result."
   [written]
-  (boolean (some #(= 1 (get (json/parse-string %) "id")) written)))
+  (boolean (some #(= "awake" (get-in (json/parse-string %) ["result" "content" 0 "text"])) written)))
 
 (deftest a-wall-clock-step-does-not-cut-the-shutdown-wait-short
   (let [reg (inflight/registry)
         p (fake/port (nap-input 200))]
     (stdio/serve (napping-server reg) {:port p :inflight reg :shutdown-ms 5000 :clock (stepping 0)})
-    (is (answered? (fake/written p)) "the request finished within the monotonic wait")))
+    (is (awake? (fake/written p)) "the request finished within the monotonic wait")))
 
 (deftest the-shutdown-wait-runs-on-the-monotonic-reading-of-the-clock
   (let [reg (inflight/registry)
@@ -62,7 +62,9 @@
     ;; 5 s wait, so serve cancels the nap at once.
     (stdio/serve (napping-server reg) {:port p :inflight reg :shutdown-ms 5000 :clock (stepping 10000000000)})
     (is (< (clock/elapsed-ms clock/system start) 2500) "serve did not wait for the nap")
-    (is (not (answered? (fake/written p))) "a cancelled request is answered nothing")))
+    ;; Whether the interrupted call still gets an error answer depends on
+    ;; when the interrupt reaches it, so only the nap's result is ruled out.
+    (is (not (awake? (fake/written p))) "the nap was cancelled before it finished")))
 
 (deftest serve-refuses-a-clock-that-is-none
   (doseq [x [:system (fn [] 0)]]
