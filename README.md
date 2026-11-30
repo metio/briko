@@ -136,7 +136,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;;     :launched? false :out-truncated? false :err-truncated? false}
 ```
 
-- `briko.terminal` decides how to write to a terminal: `terminal?` whether a standard stream is one (through `/proc/self/fd`; a stream it cannot tell counts as none), `color?` whether to colour it (a non-empty `FORCE_COLOR` forces colour, a non-empty `NO_COLOR` or `TERM=dumb` turns it off, otherwise a terminal is coloured), and `width` how many columns to fill (`COLUMNS` or other named variables, then `stty size` on the controlling terminal through `briko.process`, then a fallback). Every decision reads the world through the `Terminal` protocol, afresh on each call; `briko.terminal.fake/terminal` scripts one for tests and records what it was asked.
+- `briko.terminal` decides how to write to a terminal: `terminal?` whether a standard stream is one (through `/proc/self/fd`; a stream it cannot tell counts as none), `color?` whether to colour it (a non-empty `FORCE_COLOR` forces colour, a non-empty `NO_COLOR` or `TERM=dumb` turns it off, otherwise a terminal is coloured), and `width` how many columns to fill (`COLUMNS` or other named variables, then `stty size` on the controlling terminal through `briko.process`, then a fallback), and `attended?` whether an operator is there to answer (stdin and stderr both terminals; a stream it cannot tell counts as unattended unless the caller passes `:when-unknown :console`, which lets the runtime's console decide). Every decision reads the world through the `Terminal` protocol, afresh on each call; `briko.terminal.fake/terminal` scripts one for tests and records what it was asked.
 
 ```clojure
 (require '[briko.terminal :as terminal] '[briko.terminal.fake :as fake])
@@ -144,6 +144,16 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (terminal/color? :stdout)                               ;; => true on a terminal, false into a pipe
 (terminal/width {:env ["TOOL_WIDTH" "COLUMNS"] :fallback 80})
 (terminal/color? :stderr {:terminal (fake/terminal {:env {"NO_COLOR" "1"} :tty {:stderr true}})})  ;; => false
+```
+
+- `briko.prompt` asks the operator at the terminal: `ask` a line, `ask-secret` a line typed with echo off, `confirm?` a y/N question that is yes only for `y` or `yes`, and `typed?` a deliberate word such as `yes` or a cluster name. Nothing is shown and `:briko.prompt/unattended` is thrown unless `briko.terminal/attended?` holds, and the real `Console` reads and writes `/dev/tty`, so a pipe feeding stdin cannot answer for a person. An answer is one line of at most `:max-bytes` (4096) of valid UTF-8 without control characters; the end of input, a longer line (whose rest is read and discarded) and anything else are refused, and a confirmation or a typed word counts them as no. The question is shown as one printable line, and no refusal carries the answer. `briko.prompt.fake/console` answers from a list and records what was shown and read.
+
+```clojure
+(require '[briko.prompt :as prompt])
+
+(when-not (prompt/confirm? (str "Sign all " n " as " who "?"))   ;; shows "Sign all 3 as claude? [y/N] "
+  (throw (ex-info "declined" {})))
+(prompt/typed? "Type 'yes' to proceed:" "yes")
 ```
 
 - `briko.git` runs git through `briko.process` so that it never waits for a human: stdin closed, `GIT_TERMINAL_PROMPT=0`, no askpass program (`GIT_ASKPASS` empty, `SSH_ASKPASS` removed, `SSH_ASKPASS_REQUIRE=never`), `GCM_INTERACTIVE=never`, `GIT_EDITOR=:`, `GIT_PAGER=cat`, `LC_ALL=C`, and ssh in batch mode unless the user set `GIT_SSH`, `GIT_SSH_COMMAND` or `core.sshCommand`. A call has no deadline and keeps 64 MiB of stdout and the last 64 KiB of stderr unless the caller says otherwise. `git` returns the result map of `briko.process/run`; `git!` returns stdout untrimmed, or throws `:briko.git/failed` (data `:exit`, `:subcommand` and a bounded, printable `:err` excerpt) or `:briko.git/truncated` for stdout cut at its limit. The system and global git config stay in effect. Every call takes the `:runner` of `briko.process`, and the environment its decisions read is the `:env` option, so tests pass a map and a `briko.process.fake`. `operand` refuses a ref or URL that starts with `-`; a path goes after `--`. `parse-url` reads scp-style, `ssh://` and `https://` remotes into `{:scheme :user :host :port :path}` and refuses local paths and `file://` (unless `:allow-local? true`), unencrypted schemes, every `transport::address` and other remote-helper URL, and a password in the URL. `clone-url` writes a repository record's URL. The read-only queries `rev`, `current-branch`, `common-dir`, `work-tree?`, `ancestor?`, `changes`, `clean?` and `tracked?` run `git -C dir …` with a 60 s deadline, no optional locks, no lazy fetch, literal pathspecs and without `GIT_DIR` and the other variables that would point git at another repository; each answers "no" as nil or false and throws `:briko.git/not-a-repository`, `:briko.git/failed` or `:briko.git/unexpected-output` otherwise, and passes a revision after `--end-of-options` and a path after `--`.

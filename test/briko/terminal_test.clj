@@ -95,7 +95,8 @@
   terminal/Terminal
   (env [_ _] nil)
   (tty? [_ _] true)
-  (window-size [_] nil))
+  (window-size [_] nil)
+  (console? [_] false))
 
 (deftest a-record-extending-the-protocol-leaves-the-others-usable
   (is (satisfies? terminal/Terminal terminal/system))
@@ -114,3 +115,31 @@
   (doseq [bad [{:env "COLUMNS"} {:env [""]} {:env [nil]} {:fallback 0} {:fallback "80"} {:fallback 10001}]]
     (is (= ::terminal/invalid-options (refusal #(terminal/width (merge (with {}) bad)))) (pr-str bad)))
   (is (= #{::terminal/invalid-options ::terminal/invalid-stream} terminal/refusal-types)))
+
+(deftest attended-needs-stdin-and-stderr-to-be-terminals
+  (is (true? (terminal/attended? (with {:tty {:stdin true :stderr true}}))))
+  (is (true? (terminal/attended? (with {:tty {:stdin true :stderr true :stdout false}})))
+      "stdout may be piped, as in a run whose report is captured")
+  (doseq [tty [{:stdin true :stderr false} {:stdin false :stderr true} {:stdin false :stderr false} {}]]
+    (is (false? (terminal/attended? (with {:tty tty}))) (pr-str tty))))
+
+(deftest attended-is-false-where-a-stream-cannot-be-told
+  (doseq [tty [{:stdin nil :stderr nil} {:stdin true :stderr nil} {:stdin nil :stderr true}]]
+    (is (false? (terminal/attended? (with {:tty tty :console true}))) (pr-str tty))
+    (testing "unless the caller lets the console decide"
+      (is (true? (terminal/attended? (merge (with {:tty tty :console true}) {:when-unknown :console}))))
+      (is (false? (terminal/attended? (merge (with {:tty tty}) {:when-unknown :console})))))))
+
+(deftest a-stream-known-to-be-redirected-wins-over-the-console
+  (doseq [tty [{:stdin false :stderr nil} {:stdin nil :stderr false}]]
+    (let [t (fake/terminal {:tty tty :console true})]
+      (is (false? (terminal/attended? {:terminal t :when-unknown :console})) (pr-str tty))
+      (is (not-any? #{[:console?]} (fake/calls t)) "the console is not asked"))))
+
+(deftest attended-checks-its-options
+  (doseq [bad [{:when-unknown :yes} {:when-unknown nil} {:if-unknown :console} {:terminal :system}]]
+    (is (= ::terminal/invalid-options (refusal #(terminal/attended? (merge (with {}) bad)))) (pr-str bad))))
+
+(deftest the-system-terminal-answers-console
+  (is (boolean? (terminal/console? terminal/system)))
+  (is (boolean? (terminal/attended?))))
