@@ -41,6 +41,16 @@
   (gen/fmap (fn [cps] (str/join (map #(String. (Character/toChars (int %))) cps)))
             (gen/vector code-point 0 8)))
 
+(defn- representable?
+  "Whether an #inst carries d: the text Clojure prints for it reads back
+   to the same moment. Before 1582 the text is in the Julian calendar, so
+   a Julian leap day such as 0500-02-29 is no Gregorian date, and
+   clojure.instant refuses it."
+  [^Date d]
+  (let [printed (pr-str d)]
+    (try (= d (instant/read-instant-date (subs printed 7 (dec (count printed)))))
+         (catch Exception _ false))))
+
 (def ^:private scalar
   (gen/one-of [gen/large-integer
                (gen/double* {:NaN? false})
@@ -54,7 +64,8 @@
                gen/boolean
                (gen/return nil)
                gen/uuid
-               (gen/fmap #(Date. (long %)) (gen/choose -62135596800000 253402300799999))]))
+               (gen/such-that representable?
+                              (gen/fmap #(Date. (long %)) (gen/choose -62135596800000 253402300799999)))]))
 
 (defn- data-of
   [scalar]
