@@ -37,8 +37,7 @@
             [briko.fs :as bfs]
             [briko.paths :as paths]
             [clojure.string :as str])
-  (:import (java.io ByteArrayOutputStream IOException InputStream)
-           (java.nio.charset StandardCharsets)
+  (:import (java.io IOException InputStream)
            (java.nio.file Files LinkOption OpenOption Path)))
 
 (set! *warn-on-reflection* true)
@@ -153,19 +152,6 @@
         (refuse! ::unreadable (str p " cannot be read: " (or (ex-message e) (.getName (class e))))
                  {:file (str p)} e)))))
 
-(defn- frame!
-  "Writes bs to out preceded by its length in decimal and a colon, so no
-   two different sequences of parts frame to the same bytes."
-  [^ByteArrayOutputStream out ^bytes bs]
-  (let [len (.getBytes (str (alength bs) ":") StandardCharsets/US_ASCII)]
-    (.write out len 0 (alength len))
-    (.write out bs 0 (alength bs))))
-
-(defn- utf8
-  "The UTF-8 bytes of s."
-  ^bytes [^String s]
-  (.getBytes s StandardCharsets/UTF_8))
-
 (defn fingerprint
   "The SHA-256 fingerprint of files as 64 lowercase hex digits: of each
    file's real path (its directory's, for a file that is absent) and its
@@ -181,15 +167,15 @@
    is none."
   ([files] (fingerprint files nil))
   ([files opts]
-   (let [{:keys [max-bytes max-files]} (options opts #{:max-bytes :max-files})
-         out (ByteArrayOutputStream.)]
-     (frame! out (utf8 "briko.trust/fingerprint-v1"))
-     (doseq [^Path p (into [] (distinct) (map canonical (files-of files max-files)))]
-       (frame! out (utf8 (str p)))
-       (if-let [bs (read-bounded p max-bytes)]
-         (do (frame! out (utf8 "present")) (frame! out bs))
-         (frame! out (utf8 "absent"))))
-     (digest/sha256-hex (.toByteArray out)))))
+   (let [{:keys [max-bytes max-files]} (options opts #{:max-bytes :max-files})]
+     (digest/sha256-hex-framed
+      (into ["briko.trust/fingerprint-v1"]
+            (comp (distinct)
+                  (mapcat (fn [^Path p]
+                            (if-let [bs (read-bounded p max-bytes)]
+                              [(str p) "present" bs]
+                              [(str p) "absent"]))))
+            (map canonical (files-of files max-files)))))))
 
 (defn- key-of
   "The store key of the subject path s."
