@@ -1165,10 +1165,11 @@
   "Creates a fresh directory rwx------ in dir (default java.io.tmpdir)
    whose name starts with prefix, and returns its Path."
   ^Path [dir prefix]
-  (let [parent (if dir (path-of dir) (fs/path (System/getProperty "java.io.tmpdir")))
+  (let [^Path parent (if dir (path-of dir) (fs/path (System/getProperty "java.io.tmpdir")))
+        ^String prefix (or prefix "briko-")
         perms (PosixFilePermissions/fromString private-dir)
         ^Path p (try
-                  (Files/createTempDirectory ^Path parent ^String (or prefix "briko-") (attrs perms))
+                  (Files/createTempDirectory parent prefix (attrs perms))
                   (catch UnsupportedOperationException e
                     (unsupported-attrs! parent e))
                   (catch IOException e
