@@ -3,6 +3,8 @@
 
 (ns briko.fs-private-test
   (:require [babashka.fs :as fs]
+            [briko.exit :as exit]
+            [briko.exit.fake :as exit-fake]
             [briko.fs :as bfs]
             [briko.fs.fake :as fake]
             [clojure.string :as str]
@@ -243,3 +245,142 @@
                         (bfs/delete-tree! root)
                         (and (not (fs/exists? root {:nofollow-links true}))
                              (= "keep" (slurp (str outside "/x/f")))))))))))))
+
+;; write-if-changed!
+
+(deftest write-if-changed-writes-only-new-content
+  (in-temp-dir
+   (fn [dir]
+     (let [f (str dir "/f")]
+       (is (true? (bfs/write-if-changed! f "one")) "nothing there yet")
+       (let [before (fs/last-modified-time f)
+             ino (fs/get-attribute f "unix:ino")]
+         (is (false? (bfs/write-if-changed! f "one")))
+         (is (false? (bfs/write-if-changed! f (.getBytes "one" "UTF-8"))))
+         (is (= ino (fs/get-attribute f "unix:ino")) "the file was not replaced")
+         (is (= before (fs/last-modified-time f))))
+       (is (true? (bfs/write-if-changed! f "one more")) "a longer content")
+       (is (true? (bfs/write-if-changed! f "one")) "a shorter content")
+       (is (true? (bfs/write-if-changed! f "two")) "the same length")
+       (is (= "two" (slurp f)))
+       (is (false? (bfs/write-if-changed! f "two" {:fsync? true})))))))
+
+(deftest write-if-changed-holds-the-mode-asked-for
+  (in-temp-dir
+   (fn [dir]
+     (let [f (str dir "/f")]
+       (spit f "x")
+       (fs/set-posix-file-permissions f "rw-r--r--")
+       (is (false? (bfs/write-if-changed! f "x")) "no mode asked for")
+       (is (false? (bfs/write-if-changed! f "x" {:mode :keep})))
+       (is (true? (bfs/write-if-changed! f "x" {:private? true})))
+       (is (= "rw-------" (bfs/permissions f)))
+       (is (false? (bfs/write-if-changed! f "x" {:private? true})))
+       (is (true? (bfs/write-if-changed! f "x" {:mode "rw-r-----"})))
+       (is (= "rw-r-----" (bfs/permissions f)))))))
+
+(deftest write-if-changed-treats-a-link-as-atomic-write-does
+  (in-temp-dir
+   (fn [dir]
+     (let [target (str dir "/target")
+           link (str dir "/link")]
+       (spit target "same")
+       (fs/create-sym-link link target)
+       (is (true? (bfs/write-if-changed! link "same")) "a link is no file holding the content")
+       (is (not (fs/sym-link? link)) "the link was replaced by a file")
+       (is (= "same" (slurp target)))
+       (fs/delete link)
+       (fs/create-sym-link link target)
+       (is (false? (bfs/write-if-changed! link "same" {:symlink :follow})) "followed, the target holds it")
+       (is (fs/sym-link? link))
+       (is (true? (bfs/write-if-changed! link "new" {:symlink :follow})))
+       (is (fs/sym-link? link))
+       (is (= "new" (slurp target)))))))
+
+(deftest write-if-changed-refuses-as-atomic-write-does
+  (in-temp-dir
+   (fn [dir]
+     (is (= ::bfs/invalid-input (refusal-type #(bfs/write-if-changed! (str dir "/f") (fn [_])))))
+     (is (= ::bfs/invalid-input (refusal-type #(bfs/write-if-changed! (str dir "/f") 3))))
+     (is (= ::bfs/invalid-options (refusal-type #(bfs/write-if-changed! (str dir "/f") "x" {:private? true :mode "rw-------"}))))
+     (is (= ::bfs/invalid-options (refusal-type #(bfs/write-if-changed! (str dir "/f") "x" {:unknown 1}))))
+     (is (= ::bfs/no-directory (refusal-type #(bfs/write-if-changed! (str dir "/no/f") "x")))))))
+
+(deftest write-if-changed-leaves-the-file-holding-the-content
+  (in-temp-dir
+   (fn [dir]
+     (let [f (str dir "/f")]
+       (is (:pass? (tc/quick-check
+                    100
+                    (prop/for-all [old (gen/one-of [(gen/return nil) gen/string])
+                                   new gen/string]
+                      (fs/delete-if-exists f)
+                      (when old (spit f old))
+                      (let [wrote (bfs/write-if-changed! f new)]
+                        (and (= new (slurp f))
+                             (= wrote (not= old new))))))))))))
+
+;; Private temporary directories
+
+(deftest a-private-temp-dir-lives-until-exit
+  (in-temp-dir
+   (fn [dir]
+     (let [hooks (exit-fake/hooks)
+           registry (exit/registry {:hooks hooks})
+           t (bfs/private-temp-dir! {:dir dir :prefix "tik-backend." :registry registry})]
+       (is (str/starts-with? t (str dir "/tik-backend.")))
+       (is (= "rwx------" (bfs/permissions t)))
+       (spit (str t "/key") "secret")
+       (fs/create-sym-link (str t "/out") dir)
+       (is (= 1 (count (exit/registered registry))))
+       (exit-fake/exit! hooks)
+       (is (not (fs/exists? t {:nofollow-links true})))
+       (is (fs/exists? dir) "a link inside is removed, not followed")
+       (testing "a directory already gone is no problem at exit"
+         (let [t (bfs/private-temp-dir! {:dir dir :registry registry})]
+           (bfs/delete-tree! t)
+           (is (zero? (exit/run! registry)))))))))
+
+(deftest with-private-temp-dir-removes-it-after-the-call
+  (in-temp-dir
+   (fn [dir]
+     (let [hooks (exit-fake/hooks)
+           registry (exit/registry {:hooks hooks})
+           seen (atom nil)]
+       (is (= :v (bfs/with-private-temp-dir {:dir dir :registry registry}
+                   (fn [t]
+                     (reset! seen t)
+                     (is (= "rwx------" (bfs/permissions t)))
+                     (spit (str t "/f") "x")
+                     :v))))
+       (is (not (fs/exists? @seen)))
+       (is (empty? (exit/registered registry)))
+       (testing "when the call throws"
+         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"inside"
+                               (bfs/with-private-temp-dir {:dir dir :registry registry}
+                                 (fn [t] (reset! seen t) (throw (ex-info "inside" {}))))))
+         (is (not (fs/exists? @seen))))
+       (testing "when the JVM exits inside the call"
+         (bfs/with-private-temp-dir {:dir dir :registry registry}
+           (fn [t]
+             (reset! seen t)
+             (exit-fake/exit! hooks)
+             (is (not (fs/exists? t)))))
+         (is (empty? (exit/registered registry))))
+       (testing "without options, in java.io.tmpdir and the JVM's registry"
+         (let [before (exit/registered)]
+           (bfs/with-private-temp-dir
+             (fn [t]
+               (is (str/starts-with? t (str (fs/path (System/getProperty "java.io.tmpdir")) "/briko-")))
+               (is (= (inc (count before)) (count (exit/registered))))))
+           (is (= before (exit/registered)))))))))
+
+(deftest private-temp-dir-refusals
+  (in-temp-dir
+   (fn [dir]
+     (is (= ::bfs/invalid-options (refusal-type #(bfs/private-temp-dir! {:prefix "a/b"}))))
+     (is (= ::bfs/invalid-options (refusal-type #(bfs/private-temp-dir! {:dir ""}))))
+     (is (= ::bfs/invalid-options (refusal-type #(bfs/private-temp-dir! {:registry {}}))))
+     (is (= ::bfs/invalid-options (refusal-type #(bfs/private-temp-dir! {:mode "rwx------"}))))
+     (is (= ::bfs/failed (refusal-type #(bfs/private-temp-dir! {:dir (str dir "/missing")}))))
+     (is (= ::bfs/failed (refusal-type #(bfs/with-private-temp-dir {:dir (str dir "/missing")} (fn [_]))))))))

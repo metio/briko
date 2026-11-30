@@ -44,6 +44,8 @@
    whose :type is in `refusal-types`. Invalid arguments and unknown options are refused
    the same way, so a misspelt option never falls back unnoticed."
   (:require [babashka.fs :as fs]
+            [briko.exit :as exit]
+            [briko.fs :as bfs]
             [briko.process :as process]
             [briko.sshsig :as sshsig]
             [clojure.string :as str])
@@ -171,7 +173,7 @@
     (try
       (f dir)
       (finally
-        (fs/delete-tree dir)))))
+        (bfs/delete-tree! dir)))))
 
 (def ^:private write-options
   (into-array OpenOption [StandardOpenOption/WRITE LinkOption/NOFOLLOW_LINKS]))
@@ -291,11 +293,15 @@
    - :passphrase, the passphrase that encrypts the private key: \"\", no
      encryption, because the callers sign unattended. A passphrase
      reaches ssh-keygen on stdin, never on its command line, where other
-     users of the host could read it."
+     users of the host could read it.
+   - :registry, the briko.exit registry that removes the directory of
+     `with-temporary-key` when the JVM exits inside the call, or nil for
+     `briko.exit/default-registry`: nil. `generate-key!` ignores it."
   {:type :ed25519
    :name nil
    :comment ""
-   :passphrase ""})
+   :passphrase ""
+   :registry nil})
 
 (def ^:private key-file-name
   "A key file name: no path separator, no leading `-` or `.`."
@@ -308,7 +314,9 @@
    :comment [(fn [x] (and (string? x) (<= (count x) 1024) (not (re-find #"\p{Cc}" x))))
              "a string of at most 1024 characters without control characters"]
    :passphrase [(fn [x] (and (string? x) (<= (count x) 1024) (not (re-find #"[\x00\r\n]" x))))
-                "a string of at most 1024 characters without NUL, CR or LF"]})
+                "a string of at most 1024 characters without NUL, CR or LF"]
+   :registry [(fn [x] (or (nil? x) (instance? briko.exit.Registry x)))
+              "nil or a registry made by briko.exit/registry"]})
 
 (defn- key-options
   "opts merged over `defaults` and `key-defaults`, with :name filled in
@@ -472,33 +480,6 @@
          (finally
            (fs/delete-tree staging)))))))
 
-(defonce ^:private key-directories
-  ;; The directories with-temporary-key made that still hold a key: added
-  ;; once the directory exists, removed once the call has deleted it.
-  (atom #{}))
-
-(defn- delete-key-directories!
-  "Deletes every directory in `key-directories` with what it holds, each
-   on its own, so one that fails does not keep the others. What the
-   shutdown hook runs."
-  []
-  (doseq [dir @key-directories]
-    #_{:splint/disable [lint/catch-throwable]}
-    (try
-      (fs/delete-tree dir)
-      (swap! key-directories disj dir)
-      (catch Throwable _ nil))))
-
-(defonce ^:private key-shutdown-hook
-  ;; One hook for every temporary key of this JVM, registered on the first
-  ;; with-temporary-key call. System/exit, the end of the main thread and
-  ;; SIGTERM, SIGINT and SIGHUP run shutdown hooks without unwinding the
-  ;; thread inside the body, so its finally never runs. The hook is an
-  ;; unstarted Thread and keeps no JVM alive.
-  (delay (let [t (Thread. ^Runnable (fn [] (delete-key-directories!)) "briko.ssh-sign shutdown")]
-           (.addShutdownHook (Runtime/getRuntime) t)
-           t)))
-
 (defn with-temporary-key
   "Calls `f` with a key pair `generate-key!` made with `opts` in a fresh
    temporary directory only this user can enter, and removes the
@@ -508,26 +489,22 @@
 
    The directory is also removed when the JVM exits while f runs: on
    `System/exit` from any thread, when the last non-daemon thread ends,
-   and on SIGTERM, SIGINT or SIGHUP. One shutdown hook, registered once
-   per JVM, deletes every directory a call still holds, so no hook
-   accumulates across calls. Nothing removes it when the process dies
-   without running shutdown hooks: SIGKILL, `Runtime/halt`, a crash of
-   the JVM or of the machine leave the unencrypted private key in the
-   temporary directory, readable by its owner only, until something
-   deletes it. A passphrase in opts keeps such a leftover encrypted."
+   and on SIGTERM, SIGINT or SIGHUP, through the briko.exit registry
+   given as :registry (see `key-defaults`), whose one shutdown hook
+   serves every call. Nothing removes it when the process dies without
+   running shutdown hooks: SIGKILL, `Runtime/halt`, a crash of the JVM
+   or of the machine leave the unencrypted private key in the temporary
+   directory, readable by its owner only, until something deletes it. A
+   passphrase in opts keeps such a leftover encrypted."
   ([f] (with-temporary-key nil f))
   ([opts f]
-   @key-shutdown-hook
-   (with-private-directory
-     (fn [dir]
-       (swap! key-directories conj dir)
-       (try
-         (f (generate-key! dir opts))
-         (finally
-           (try
-             (fs/delete-tree dir)
-             (finally
-               (swap! key-directories disj dir)))))))))
+   (let [{:keys [registry]} (key-options opts)]
+     (with-private-directory
+       (fn [dir]
+         (exit/call-with-cleanup (fn [] (bfs/delete-tree! dir))
+                                 (cond-> {:name "briko.ssh-sign: remove a temporary key"}
+                                   registry (assoc :registry registry))
+                                 (fn [] (f (generate-key! dir opts)))))))))
 
 ;; Signing
 

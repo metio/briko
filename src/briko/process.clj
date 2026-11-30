@@ -105,6 +105,7 @@
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
             [briko.clock :as clock]
+            [briko.exit :as exit]
             [briko.net :as net]
             [briko.process.output :as po]
             [clojure.string :as str])
@@ -784,17 +785,17 @@
       (when program
         (try (-close program) (catch Throwable _ nil))))))
 
+(def ^:private exit-cleanup-name
+  "The name stop-all! is registered under in briko.exit."
+  "briko.process: stop the programs that asked to stop on exit")
+
 (defonce ^:private shutdown-hook
-  ;; One hook for every registered program, registered on the first run
-  ;; or start that asks for it. SIGTERM and SIGHUP run shutdown hooks and
-  ;; halt the JVM without unwinding any thread, so no finally of the
-  ;; caller runs.
-  ;; The hook is a registered, unstarted Thread; it holds no reference
-  ;; that keeps the JVM running, and stop-all! is bounded by the kills and
+  ;; One cleanup for every registered program, registered with briko.exit
+  ;; on the first run or start that asks for it. SIGTERM and SIGHUP run
+  ;; shutdown hooks and halt the JVM without unwinding any thread, so no
+  ;; finally of the caller runs. stop-all! is bounded by the kills and
   ;; one grace per program.
-  (delay (let [t (Thread. ^Runnable (fn [] (stop-all!)) "briko.process shutdown")]
-           (.addShutdownHook (Runtime/getRuntime) t)
-           t)))
+  (delay (exit/register! stop-all! {:name exit-cleanup-name})))
 
 (defn- run-with-pipes
   "Runs argv with opts, its piped output on named pipes created below

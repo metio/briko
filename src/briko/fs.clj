@@ -64,6 +64,7 @@
    is an ex-info whose data carries a stable :type, one of
    `refusal-types`, and the :file it concerns."
   (:require [babashka.fs :as fs]
+            [briko.exit :as exit]
             [clojure.string :as str])
   (:import (java.io IOException)
            (java.nio ByteBuffer)
@@ -72,7 +73,7 @@
            (java.nio.file CopyOption FileAlreadyExistsException Files LinkOption OpenOption Path
                           StandardCopyOption StandardOpenOption)
            (java.nio.file.attribute FileAttribute PosixFilePermission PosixFilePermissions)
-           (java.util HashSet Set UUID)))
+           (java.util Arrays HashSet Set UUID)))
 
 (set! *warn-on-reflection* true)
 
@@ -1095,3 +1096,121 @@
                      (refuse! ::failed (str p " cannot be removed: " (io-message e)) {:file (str p)} e)))
                  (recur (rest stack))))
            true))))))
+
+;; Writing only what changed
+
+(defn- holds?
+  "Whether the regular file at target, not followed through a link, holds
+   exactly bs, reading at most one byte more than bs is long."
+  [^Path target ^bytes bs]
+  (and (Files/isRegularFile target no-follow)
+       (= (alength bs) (Files/size target))
+       (let [read (with-open [in (Files/newInputStream target (into-array OpenOption [LinkOption/NOFOLLOW_LINKS]))]
+                    (.readNBytes in (inc (alength bs))))]
+         (Arrays/equals bs ^bytes read))))
+
+(defn write-if-changed!
+  "Writes content to path as `atomic-write!` does with opts, unless the
+   file there already holds exactly content with the permissions opts
+   ask for, and returns whether it wrote. content is a string (UTF-8) or
+   a byte array; a content function cannot be compared and is refused.
+   With :private? or a :mode other than :keep, a file holding the same
+   bytes with other permissions is written again, so the mode asked for
+   always holds afterwards. A symbolic link at path is compared and
+   replaced as `atomic-write!` treats it: as a link, unless `:symlink
+   :follow`. Takes and refuses what `atomic-write!` takes and refuses.
+
+   Reading the file and replacing it are two steps: a writer in between
+   is overwritten when the content differs and kept when it is the same,
+   as with any read-then-write."
+  ([path content] (write-if-changed! path content nil))
+  ([path content opts]
+   (let [{:keys [private? mode symlink root] :as checked}
+         (options opts #{:fsync? :private? :mode :symlink :root :ops} #{:fsync? :private?})
+         _ (check-write-options! checked)
+         bs (bytes-of content)
+         given (path-of path)
+         target (if (and (= :follow symlink) (Files/isDirectory (.getParent given) follow))
+                  (follow-links given root)
+                  given)
+         wanted (cond private? (PosixFilePermissions/fromString private-file)
+                      (= :keep mode) nil
+                      :else (mode-of mode))
+         same? (try
+                 (and (holds? target bs)
+                      (or (nil? wanted) (= (set wanted) (set (permissions-of target)))))
+                 (catch IOException _ false))]
+     (if same?
+       false
+       (do (atomic-write! path bs opts)
+           true)))))
+
+;; Temporary directories
+
+(def ^:private temp-dir-keys #{:dir :prefix :ops :registry})
+
+(defn- temp-dir-options
+  "The options of `private-temp-dir!`, checked."
+  [opts]
+  (let [{:keys [dir prefix registry] :as opts} (options opts temp-dir-keys #{})]
+    (when-not (or (nil? prefix) (and (string? prefix) (not (str/includes? prefix "/"))))
+      (refuse! ::invalid-options ":prefix must be a string without a /" {:option :prefix}))
+    (when-not (or (nil? dir) (and (string? dir) (not (str/blank? dir))) (instance? Path dir) (instance? java.io.File dir))
+      (refuse! ::invalid-options ":dir must be a non-blank string, a Path or a File" {:option :dir}))
+    (when-not (or (nil? registry) (instance? briko.exit.Registry registry))
+      (refuse! ::invalid-options ":registry must be made by briko.exit/registry" {:option :registry}))
+    opts))
+
+(defn- create-temp-dir!
+  "Creates a fresh directory rwx------ in dir (default java.io.tmpdir)
+   whose name starts with prefix, and returns its Path."
+  ^Path [dir prefix]
+  (let [parent (if dir (path-of dir) (fs/path (System/getProperty "java.io.tmpdir")))
+        perms (PosixFilePermissions/fromString private-dir)
+        ^Path p (try
+                  (Files/createTempDirectory ^Path parent ^String (or prefix "briko-") (attrs perms))
+                  (catch UnsupportedOperationException e
+                    (unsupported-attrs! parent e))
+                  (catch IOException e
+                    (refuse! ::failed (str "no temporary directory can be created in " parent ": " (io-message e))
+                             {:file (str parent)} e)))]
+    (check-within! p perms)
+    p))
+
+(defn private-temp-dir!
+  "Creates a fresh directory rwx------ and returns its path as a string;
+   it is removed with everything in it, through `delete-tree!`, when the
+   JVM exits. For a directory that lives as long as the process; prefer
+   `with-private-temp-dir` for one that serves a call. The removal stays
+   registered until the exit, removing nothing when the directory is
+   gone by then.
+
+   Options :dir, the existing directory to create it in (default the
+   java.io.tmpdir system property), :prefix of its name (default
+   \"briko-\"), :ops for the removal, and :registry, the briko.exit
+   registry of the removal (default `briko.exit/default-registry`).
+   Refuses with ::not-posix, removing the directory, on a file system
+   that cannot keep it private, and with ::failed when it cannot be
+   created."
+  ([] (private-temp-dir! nil))
+  ([opts]
+   (let [{:keys [dir prefix ops registry]} (temp-dir-options opts)
+         p (create-temp-dir! dir prefix)]
+     (exit/register! (fn [] (delete-tree! p {:ops ops}))
+                     (cond-> {:name (str "remove " p)} registry (assoc :registry registry)))
+     (str p))))
+
+(defn with-private-temp-dir
+  "Calls (f dir) with a fresh directory rwx------, dir its path as a
+   string, and removes it with everything in it once f returns or
+   throws, or when the JVM exits while f runs, whichever comes first.
+   Returns what f returns. Takes the options of `private-temp-dir!`, and
+   refuses as it does. A removal that fails after f returned is thrown;
+   one that fails after f threw is added to f's exception as suppressed."
+  ([f] (with-private-temp-dir nil f))
+  ([opts f]
+   (let [{:keys [dir prefix ops registry]} (temp-dir-options opts)
+         p (create-temp-dir! dir prefix)]
+     (exit/call-with-cleanup (fn [] (delete-tree! p {:ops ops}))
+                             (cond-> {:name (str "remove " p)} registry (assoc :registry registry))
+                             (fn [] (f (str p)))))))
