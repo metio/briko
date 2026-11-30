@@ -2,13 +2,16 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.ssh-keygen-fixture
-  "Helpers for the tests that run the real ssh-keygen. Those tests fail
-   when ssh-keygen is not on PATH, because a skipped oracle must never
-   read as a passed one; BRIKO_SKIP_SSH_KEYGEN=true skips them instead,
-   and each skip prints a line naming the test."
+  "Helpers for the tests that need the real ssh-keygen. Keys are made by
+   briko.ssh-sign/generate-key!. `available?` and `keygen-verifies?` run
+   ssh-keygen directly: whether the oracle is there, and its verdict, must
+   not depend on the code it judges. The tests fail when ssh-keygen is not
+   on PATH, because a skipped oracle must never read as a passed one;
+   BRIKO_SKIP_SSH_KEYGEN=true skips them instead, and each skip prints a
+   line naming the test."
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
-            [clojure.string :as str]
+            [briko.ssh-sign :as ssh-sign]
             [clojure.test :refer [is]]))
 
 (def available?
@@ -33,13 +36,12 @@
         false)))
 
 (defn keygen!
-  "A fresh key pair of `type` named `who` in dir: {:key path :public line}."
+  "A fresh unencrypted key pair of `type` (\"ed25519\", \"ecdsa\" or
+   \"rsa\") named and commented `who` in dir, made by
+   `briko.ssh-sign/generate-key!`: {:key path :public line}."
   [dir who type]
-  (let [key (str (fs/path dir who))]
-    (process/shell {:out :string :err :string :in ""}
-                   "ssh-keygen" "-q" "-t" type "-N" "" "-C" who "-f" key)
-    {:key key
-     :public (str/trim (slurp (str key ".pub")))}))
+  (let [{:keys [key-file pubkey]} (ssh-sign/generate-key! dir {:type (keyword type) :name who :comment who})]
+    {:key key-file :public pubkey}))
 
 (defn keygen-verifies?
   "ssh-keygen's own verdict on the armored signature over message."

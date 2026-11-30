@@ -299,3 +299,92 @@
       (is (true? (ssh-sign/with-temporary-key
                    (fn [{:keys [key-file pubkey]}]
                      (ssh-sign/verify-text (str "batch " pubkey) msg (ssh-sign/sign-bytes key-file msg "tik") "batch" "tik"))))))))
+
+;; Exit while a temporary key is in use
+
+(defn- held
+  "The directories the shutdown hook would delete now."
+  []
+  @@#'ssh-sign/key-directories)
+
+(deftest the-shutdown-hook-deletes-a-temporary-key-in-use
+  (let [seen (atom nil)]
+    (is (= :done
+           (ssh-sign/with-temporary-key {:runner (runner (writing))}
+             (fn [k]
+               (let [dir (fs/parent (:key-file k))]
+                 (reset! seen k)
+                 (is (contains? (set (map str (held))) (str dir)))
+                 (is (fs/exists? (:key-file k)) "negative control: the key is there before the hook")
+                 ;; The JVM starts the hook Thread on exit; this one runs
+                 ;; the same function, started by hand.
+                 (let [hook (Thread. ^Runnable (fn [] (#'ssh-sign/delete-key-directories!)))]
+                   (.start hook)
+                   (.join hook 10000)
+                   (is (false? (.isAlive hook))))
+                 (is (not (fs/exists? dir)) "the hook deleted the directory with the key")
+                 (is (not (contains? (set (map str (held))) (str dir))))
+                 :done)))))
+    (is (not (fs/exists? (fs/parent (:key-file @seen)))) "the call still returns normally")))
+
+(deftest the-shutdown-hook-is-registered-once-and-holds-nothing-after-the-calls
+  (let [r (runner (writing))
+        before (held)]
+    (ssh-sign/with-temporary-key {:runner r} (fn [_]))
+    (let [hook @@#'ssh-sign/key-shutdown-hook]
+      (dotimes [_ 5]
+        (ssh-sign/with-temporary-key {:runner r} (fn [_]))
+        (try (ssh-sign/with-temporary-key {:runner r} (fn [_] (throw (ex-info "failed" {}))))
+             (catch clojure.lang.ExceptionInfo _)))
+      (is (= :refused (try (ssh-sign/with-temporary-key {:runner (runner {:exit 1})} (fn [_]))
+                           (catch clojure.lang.ExceptionInfo _ :refused)))
+          "a key ssh-keygen did not make leaves nothing held either")
+      (is (= before (held)))
+      (is (identical? hook @@#'ssh-sign/key-shutdown-hook))
+      (is (= "NEW" (str (.getState ^Thread hook))))
+      (is (true? (.removeShutdownHook (Runtime/getRuntime) hook)) "the hook is registered")
+      (.addShutdownHook (Runtime/getRuntime) hook))))
+
+(def ^:private this-runtime
+  "The argv prefix that runs a Clojure expression on the runtime running
+   these tests, with the same class path."
+  (let [cp (System/getProperty "java.class.path")]
+    (if (System/getProperty "babashka.version")
+      [(.get (.command (.info (java.lang.ProcessHandle/current)))) "-cp" cp "-e"]
+      [(str (fs/path (System/getProperty "java.home") "bin" "java")) "-cp" cp "clojure.main" "-e"])))
+
+(defn- probe
+  "An expression that prints the key file of a temporary key and whether
+   it exists, then runs then-form inside the call."
+  [then-form]
+  (str "(require 'briko.ssh-sign)"
+       "(briko.ssh-sign/with-temporary-key"
+       "  (fn [k] (println (:key-file k)) (println (.exists (java.io.File. ^String (:key-file k)))) (flush)"
+       "    " then-form "))"))
+
+(deftest a-temporary-key-is-deleted-when-the-jvm-exits-inside-the-call
+  (when (kf/ssh-keygen? "a-temporary-key-is-deleted-when-the-jvm-exits-inside-the-call")
+    (let [r (process/run (conj this-runtime (probe "(System/exit 7)")) {:timeout-ms 180000})
+          [key-file existed] (str/split-lines (str (:out r)))]
+      (is (= 7 (:exit r)) (:err r))
+      (is (= "true" existed) "negative control: the key existed inside the call")
+      (is (string? key-file))
+      (when key-file
+        (is (not (fs/exists? key-file)))
+        (is (not (fs/exists? (fs/parent key-file))))))))
+
+(deftest a-temporary-key-is-deleted-when-sigterm-ends-the-process-inside-the-call
+  (when (kf/ssh-keygen? "a-temporary-key-is-deleted-when-sigterm-ends-the-process-inside-the-call")
+    (let [h (process/start (conj this-runtime (probe "(Thread/sleep 120000)")))]
+      (try
+        (process/wait-ready h {:pattern #"^(true|false)$" :timeout-ms 180000 :settle-ms 0})
+        (let [[key-file existed] (str/split-lines (str (:out (process/output h))))]
+          (is (= "true" existed) "negative control: the key existed inside the call")
+          (is (zero? (long (:exit (process/run ["kill" "-TERM" (str (:pid h))])))))
+          (let [deadline (+ (System/currentTimeMillis) 30000)]
+            (while (and (process/alive? h) (< (System/currentTimeMillis) deadline))
+              (Thread/sleep 50)))
+          (is (= 143 (process/close h)) "the process ended through SIGTERM, not a kill by close")
+          (is (not (fs/exists? key-file)))
+          (is (not (fs/exists? (fs/parent key-file)))))
+        (finally (process/close h))))))

@@ -9,6 +9,7 @@
   (:require [babashka.fs :as fs]
             [briko.process :as process]
             [briko.process.fake :as fake]
+            [briko.ssh-sign :as ssh-sign]
             [briko.ssh-tunnel :as tunnel]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -307,13 +308,6 @@
       true)
     (catch Exception _ false)))
 
-(defn- keygen!
-  "Writes an ed25519 key pair at path with ssh-keygen."
-  [keygen path]
-  (let [r (process/run [keygen "-q" "-t" "ed25519" "-N" "" "-C" "" "-f" (str path)])]
-    (when-not (zero? (long (:exit r)))
-      (throw (ex-info (str "ssh-keygen failed: " (:err r)) {})))))
-
 (defn- with-config
   "A Runner that runs ssh with `-F config`, the client configuration of
    the test's sshd, and everything else unchanged."
@@ -337,8 +331,8 @@
       (println "SKIPPED" test-name "- needs sshd, ssh and ssh-keygen; found" (pr-str {:sshd sshd :ssh ssh :ssh-keygen keygen}))
       (let [port (free-port)
             p #(str (fs/path dir %))]
-        (keygen! keygen (p "host_key"))
-        (keygen! keygen (p "user_key"))
+        (doseq [n ["host_key" "user_key"]]
+          (ssh-sign/generate-key! dir {:name n :ssh-keygen keygen}))
         (fs/copy (p "user_key.pub") (p "authorized_keys"))
         (spit (p "sshd_config")
               (str/join "\n" [(str "Port " port) "ListenAddress 127.0.0.1" (str "HostKey " (p "host_key"))
