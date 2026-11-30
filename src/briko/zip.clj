@@ -38,7 +38,8 @@
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`, and, where it concerns one, the :entry name. Refusals
    of briko.fs pass through `unpack!` unchanged."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [briko.compress :as compress]
             [briko.fs :as bfs]
             [briko.tar :as tar]
@@ -125,7 +126,7 @@
     (when-not (and (coll? skip-prefixes) (not (map? skip-prefixes))
                    (every? #(and (string? %) (not (str/blank? %))) skip-prefixes))
       (refuse! ::invalid-options ":skip-prefixes must be a collection of non-blank strings" {:option :skip-prefixes}))
-    (when-not (satisfies? bfs/FileOps ops)
+    (when-not (protocol/implements? bfs/FileOps ops)
       (refuse! ::invalid-options ":ops must implement briko.fs/FileOps" {:option :ops}))
     opts))
 

@@ -43,7 +43,8 @@
    Every function takes the `briko.process/Runner` that runs ssh as the
    :runner option, so a test hands it briko.process.fake and needs no
    ssh. Refusals throw an ex-info whose :type is in `refusal-types`."
-  (:require [briko.net :as net]
+  (:require [briko.protocol :as protocol]
+            [briko.net :as net]
             [briko.process :as process]
             [briko.ssh :as ssh]
             [briko.text :as text]
@@ -134,7 +135,7 @@
                 "a positive int below Integer/MAX_VALUE milliseconds"]
    :settle-ms [(fn [x] (and (int? x) (<= 0 (long x) Integer/MAX_VALUE)))
                "an int from 0 to Integer/MAX_VALUE milliseconds"]
-   :ports [(fn [p] (or (nil? p) (satisfies? net/Ports p))) "nil or a briko.net/Ports"]})
+   :ports [(fn [p] (or (nil? p) (protocol/implements? net/Ports p))) "nil or a briko.net/Ports"]})
 
 (defn- options
   "opts merged over `defaults`; refuses with ::invalid-options what is not

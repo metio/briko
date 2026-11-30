@@ -134,7 +134,8 @@
    port and path of the URL concerned. Query strings, fragments, user
    info, header values and response bodies never appear in a refusal's
    message or data, so a token in any of them stays out of logs."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [briko.clock :as clock]
             [briko.compress :as compress]
             [briko.fs :as bfs]
@@ -467,11 +468,11 @@
    :on-long-line [#{:refuse :truncate} "one of :refuse and :truncate"]
    :max-lines [(fn [n] (or (nil? n) (pos-int-below? Long/MAX_VALUE n))) "nil or a positive int"]
    :idle-timeout-ms [(fn [n] (or (nil? n) (pos-int-below? Integer/MAX_VALUE n))) "nil or a positive int"]
-   :transport [(fn [t] (or (nil? t) (satisfies? Transport t))) "nil or a briko.http/Transport"]
+   :transport [(fn [t] (or (nil? t) (protocol/implements? Transport t))) "nil or a briko.http/Transport"]
    :clock [(fn [c] (or (nil? c) (clock/clock? c))) "nil or a briko.clock/Clock"]
    :decompress? [boolean? "a boolean"]
    :public-only? [boolean? "a boolean"]
-   :resolver [(fn [r] (or (nil? r) (satisfies? net/Resolver r))) "nil or a briko.net/Resolver"]})
+   :resolver [(fn [r] (or (nil? r) (protocol/implements? net/Resolver r))) "nil or a briko.net/Resolver"]})
 
 (def ^:private line-options
   #{:on-line :max-line-bytes :on-long-line :max-lines})
@@ -1363,9 +1364,7 @@
 
 (def jdk-transport
   "The `Transport` over java.net.http that the namespace docstring
-   describes: what `request` uses when :transport is nil. It is a record,
-   because babashka answers false to `satisfies?` for a reify created
-   before another type extends the protocol."
+   describes: what `request` uses when :transport is nil."
   (->JdkTransport))
 
 ;; Redirects

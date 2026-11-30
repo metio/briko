@@ -20,7 +20,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [briko.clock :as clock]
+  (:require [briko.protocol :as protocol]
+            [briko.clock :as clock]
             [briko.mcp :as mcp]
             [briko.mcp.inflight :as inflight]
             [briko.mcp.session :as session]
@@ -223,7 +224,7 @@
      (when-not (and (int? max-message-bytes) (< 0 (long max-message-bytes) Integer/MAX_VALUE))
        (throw (ex-info ":max-message-bytes must be a positive int below Integer/MAX_VALUE"
                        {:type ::invalid-arguments :option :max-message-bytes})))
-     (when-not (or (nil? port) (satisfies? Port port))
+     (when-not (or (nil? port) (protocol/implements? Port port))
        (throw (ex-info ":port must be a briko.mcp.stdio/Port" {:type ::invalid-arguments :option :port})))
      (when-not (or (nil? inflight) (inflight/registry? inflight))
        (throw (ex-info ":inflight must come from briko.mcp.inflight/registry" {:type ::invalid-arguments :option :inflight})))

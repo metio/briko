@@ -38,7 +38,8 @@
    The single-key rule keeps a spec apart from ordinary configuration that
    happens to carry one of these keys next to others: `resolve-secrets`
    leaves such a map alone and only walks into its values."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [briko.process :as process]
             [clojure.string :as str])
   (:import (java.io IOException InputStream)
@@ -92,7 +93,7 @@
   {:timeout-ms [(fn [x] (and (int? x) (< 0 (long x) Integer/MAX_VALUE))) "a positive int"]
    :max-bytes [(fn [x] (and (int? x) (< 0 (long x) Integer/MAX_VALUE))) "a positive int below Integer/MAX_VALUE"]
    :getenv [ifn? "a function"]
-   :runner [(fn [x] (or (nil? x) (satisfies? process/Runner x))) "nil or a briko.process/Runner"]})
+   :runner [(fn [x] (or (nil? x) (protocol/implements? process/Runner x))) "nil or a briko.process/Runner"]})
 
 (defn- options
   "opts merged over `defaults`, refusing a non-map, an unknown key or a value

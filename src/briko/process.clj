@@ -102,7 +102,8 @@
    is a limit or keep option for a stream that is not captured. A thread
    interrupted while it waits kills the tree and rethrows the
    InterruptedException with its interrupt flag set."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [babashka.process :as process]
             [briko.clock :as clock]
             [briko.exit :as exit]
@@ -301,7 +302,7 @@
    :inherit-err? [boolean? "a boolean"]
    :on-start [(fn [f] (or (nil? f) (fn? f))) "nil or a function of one argument"]
    :stop-on-exit? [boolean? "a boolean"]
-   :runner [(fn [r] (or (nil? r) (satisfies? Runner r))) "nil or a briko.process/Runner"]})
+   :runner [(fn [r] (or (nil? r) (protocol/implements? Runner r))) "nil or a briko.process/Runner"]})
 
 (def ^:private contradictions
   "[option given, options it rules out, why], each refused when given
@@ -1188,7 +1189,7 @@
 (defn- check-handle!
   "Refuses with ::invalid-handle unless h is a handle `start` returned."
   [h]
-  (when-not (and (map? h) (satisfies? Program (::program h)))
+  (when-not (and (map? h) (protocol/implements? Program (::program h)))
     (refuse! ::invalid-handle "not a handle returned by start" {})))
 
 (defn alive?

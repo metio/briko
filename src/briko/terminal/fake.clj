@@ -43,8 +43,6 @@
      :size     [rows columns] of the controlling terminal, or nil for none
      :console  whether the runtime reports a console; false when missing
 
-   Every key is optional. It also satisfies `Recorder`. It is a record,
-   because babashka stops counting a reify as satisfying a protocol once
-   a record extends that protocol."
+   Every key is optional. It also satisfies `Recorder`."
   [script]
   (->ScriptedTerminal (select-keys script [:env :tty :size :console]) (atom [])))

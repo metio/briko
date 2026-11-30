@@ -48,7 +48,6 @@
    positions, :first, :last, :none, or a function from the rows to
    positions, such as one choosing the row that holds a name. Once the
    answers run out, every pick chooses nothing. It also satisfies
-   `Recorder`. It is a record, because babashka stops counting a reify as
-   satisfying a protocol once a record extends that protocol."
+   `Recorder`."
   [answers]
   (->ScriptedFinder (atom (vec answers)) (atom [])))

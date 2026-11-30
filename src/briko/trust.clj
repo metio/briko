@@ -31,7 +31,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [babashka.fs :as fs]
+  (:require [briko.protocol :as protocol]
+            [babashka.fs :as fs]
             [briko.digest :as digest]
             [briko.edn :as edn]
             [briko.fs :as bfs]
@@ -194,7 +195,7 @@
 (defn- store!
   "The store s, after refusing anything that is no Store."
   [s]
-  (when-not (satisfies? Store s)
+  (when-not (protocol/implements? Store s)
     (refuse! ::invalid-input "the store must implement briko.trust/Store" {}))
   s)
 
@@ -281,8 +282,6 @@
   ^Path [^Path dir key]
   (.resolve dir (str key ".edn")))
 
-;; A record rather than a reify: babashka answers false to satisfies? for
-;; a reify made before another type extends the protocol.
 (defrecord FileStore [^Path dir ops inspect]
   Store
   (-read [_ key]
@@ -321,9 +320,9 @@
      (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
    (let [ops (get opts :ops bfs/real-ops)
          inspect (get opts :inspect bfs/real-inspect)]
-     (when-not (satisfies? bfs/FileOps ops)
+     (when-not (protocol/implements? bfs/FileOps ops)
        (refuse! ::invalid-options ":ops must implement briko.fs/FileOps" {:option :ops}))
-     (when-not (satisfies? bfs/Inspect inspect)
+     (when-not (protocol/implements? bfs/Inspect inspect)
        (refuse! ::invalid-options ":inspect must implement briko.fs/Inspect" {:option :inspect}))
      (->FileStore (path-of dir) ops inspect))))
 

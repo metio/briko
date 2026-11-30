@@ -28,7 +28,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`. No refusal carries the answer."
-  (:require [briko.process :as process]
+  (:require [briko.protocol :as protocol]
+            [briko.process :as process]
             [briko.terminal :as terminal]
             [briko.text :as text]
             [briko.utf8 :as utf8]
@@ -145,8 +146,7 @@
    /dev/tty and answers read from it, so neither a redirected stderr nor a
    piped stdin takes part. Hidden answers turn echo off with `stty -echo`
    (run through briko.process against the terminal) and restore the saved
-   state afterwards. It is a record, because babashka stops counting a
-   reify as satisfying a protocol once a record extends that protocol."
+   state afterwards."
   (->TtyConsole))
 
 ;; Options
@@ -174,9 +174,9 @@
   (when-let [unknown (seq (remove (set (keys allowed)) (keys opts)))]
     (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
   (let [opts (merge allowed opts)]
-    (when-not (satisfies? Console (:console opts))
+    (when-not (protocol/implements? Console (:console opts))
       (refuse! ::invalid-options ":console must satisfy briko.prompt/Console" {:option :console}))
-    (when-not (satisfies? terminal/Terminal (:terminal opts))
+    (when-not (protocol/implements? terminal/Terminal (:terminal opts))
       (refuse! ::invalid-options ":terminal must satisfy briko.terminal/Terminal" {:option :terminal}))
     (when-not (#{:unattended :console} (:when-unknown opts))
       (refuse! ::invalid-options ":when-unknown must be :unattended or :console" {:option :when-unknown}))

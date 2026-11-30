@@ -57,7 +57,6 @@
 
    Once the answers run out, every read is the end of input. Reads are
    bounded by max-bytes exactly as the real console bounds them. It also
-   satisfies `Recorder`. It is a record, because babashka stops counting a
-   reify as satisfying a protocol once a record extends that protocol."
+   satisfies `Recorder`."
   [answers]
   (->ScriptedConsole (atom (vec answers)) (atom []) (atom [])))

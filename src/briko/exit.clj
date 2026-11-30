@@ -25,7 +25,8 @@
    another as :registry, typically one made by `registry` over
    `briko.exit.fake/hooks`, which records the hook instead of installing
    it and runs it on request."
-  (:refer-clojure :exclude [run!]))
+  (:refer-clojure :exclude [run!])
+  (:require [briko.protocol :as protocol]))
 
 (set! *warn-on-reflection* true)
 
@@ -78,7 +79,7 @@
      (refuse! ::invalid-options "the options must be a map" {}))
    (when-let [unknown (seq (remove #{:hooks} (keys opts)))]
      (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
-   (when-not (satisfies? Hooks hooks)
+   (when-not (protocol/implements? Hooks hooks)
      (refuse! ::invalid-options ":hooks must implement briko.exit/Hooks" {:option :hooks}))
    (let [r (->Registry hooks (atom (sorted-map)) (atom 0) nil)
          ;; The hook holds the registry it drains; it is created and

@@ -25,7 +25,8 @@
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
-  (:require [briko.loopback :as loopback]
+  (:require [briko.protocol :as protocol]
+            [briko.loopback :as loopback]
             [briko.mcp :as mcp]
             [briko.mcp.cancel :as cancel]
             [briko.mcp.inflight :as inflight]
@@ -377,7 +378,7 @@
    refuses them."
   [server request r opts]
   (check-serve-opts! opts)
-  (when-not (satisfies? Responder r)
+  (when-not (protocol/implements? Responder r)
     (invalid! "serve! answers through a briko.mcp.http/Responder"))
   (let [{:keys [guard sessions]} opts
         m (some-> (:method request) name str/upper-case)]
