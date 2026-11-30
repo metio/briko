@@ -463,7 +463,7 @@
 
 (deftest link-targets-are-bounded-and-verified
   (is (= {:type ::zip/too-large :limit :max-path-bytes :entry "l"}
-         (select-keys (refusal-data #(zip/entries (z/archive [(link "l" (apply str (repeat 65 "a")))]) {:max-path-bytes 64}))
+         (select-keys (refusal-data #(zip/entries (z/archive [(link "l" (str/join (repeat 65 "a")))]) {:max-path-bytes 64}))
                       [:type :limit :entry])))
   (is (= ::zip/corrupt (refusal #(zip/entries (z/archive [(link "l" (byte-array [(unchecked-byte 0xc3) 0x28]))])))))
   (is (= ::zip/corrupt (refusal #(zip/entries (z/archive [(assoc (link "l" "x") :crc 7)]))))))
