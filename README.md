@@ -310,6 +310,22 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (mcp/server {:server-info {:name "demo"} :features [(catalog/feature skills {:sign sign-entry})]})
 ```
 
+- `briko.skill-catalog.tree` reads those files from a repository's `skills/` tree, one directory per skill holding a SKILL.md, or stages the tree onto a class directory with an `index.edn` for a jar or a native image, which cannot list resources. Every listing refuses a symbolic link anywhere (a skill directory or the skills directory itself included), anything that is neither a regular file nor a directory, and a name or path outside the manifest grammar of `briko.skill-manifest`, and bounds the entries, depth and skills it walks and the bytes of each file and of the index. `read-index` checks a staged index again before anything it names is read. The namespace loads neither `briko.mcp` nor JSON, so a build script can require it.
+
+```clojure
+(require '[briko.skill-catalog.tree :as tree])
+
+;; at build time
+(tree/stage! "skills" "target/classes" "demo-skills")
+;; at run time
+(let [read-resource (tree/classpath-reader)]
+  (some-> (tree/read-staged-index "demo-skills" read-resource)
+          (tree/read-staged "demo-skills" read-resource)
+          (catalog/catalog limits)))
+;; in a checkout
+(catalog/catalog (tree/read-tree "skills") limits)
+```
+
 - `briko.lru` is a bounded map that forgets the least recently used key first, safe to share between threads, so a cache keyed by client input stays bounded. `lookup` returns `[value]` or nil, so a cached nil is a hit.
 
 ```clojure
