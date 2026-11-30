@@ -11,17 +11,28 @@
    as healthy and the next wait starts over at :first-ms, so a service
    that failed twice an hour ago is not restarted a minute late forever.
 
+   With :jitter, a percentage, each wait `supervise!` sleeps is
+   shortened by a random part of up to that share of it, so many
+   clients that failed together do not all come back at the same
+   moment. :jitter 100 draws the whole wait from 0 to the computed one
+   (full jitter), 50 from its half to all of it. The jitter only ever
+   shortens a wait, so :max-ms still bounds every one, and the next wait
+   grows from the computed one, not from the jittered one.
+
    `next-delay` is the pure step: a policy, the state it returned last
    time (nil at first) and how long the last run lasted, in, the wait
    and the next state out. `delays` lists the waits of a run that never
-   becomes stable. `supervise!` runs a function again and again with
-   those waits between the runs, sleeping and measuring on a
-   briko.clock `Clock` (:clock), so a test drives it with
-   briko.clock.fake and waits for nothing.
+   becomes stable, before jitter. `jittered` applies the jitter to one
+   wait with a briko.random `Random`. `supervise!` runs a function again
+   and again with those waits between the runs, sleeping and measuring
+   on a briko.clock `Clock` (:clock) and drawing from a `Random`
+   (:random), so a test drives it with briko.clock.fake and
+   briko.random.fake, waits for nothing and knows every wait.
 
    Every refusal is an ex-info whose data carries a :type from
    `refusal-types`."
-  (:require [briko.clock :as clock]))
+  (:require [briko.clock :as clock]
+            [briko.random :as random]))
 
 (set! *warn-on-reflection* true)
 
@@ -49,8 +60,10 @@
    - :factor, what each wait is multiplied by for the next, an int from
      1 (1 keeps the wait fixed): 2.
    - :stable-ms, how long a run must last for the next wait to start
-     over at :first-ms, or nil for never: nil."
-  {:first-ms 1000 :max-ms 60000 :factor 2 :stable-ms nil})
+     over at :first-ms, or nil for never: nil.
+   - :jitter, the largest share of a wait, in percent from 0 to 100,
+     that `supervise!` cuts from it at random: 0, no jitter."
+  {:first-ms 1000 :max-ms 60000 :factor 2 :stable-ms nil :jitter 0})
 
 (def ^:private max-ms
   "The longest wait any option may name: about 24 days, the largest
@@ -65,15 +78,16 @@
 (defn policy
   "The options opts merged over `defaults`, checked: :first-ms an int
    from 0, :max-ms one from :first-ms, both at most Integer/MAX_VALUE,
-   :factor an int from 1 to 1000, and :stable-ms nil or a positive int.
-   Unknown options are refused, so a misspelt :max-ms cannot fall back
-   to the default unnoticed."
+   :factor an int from 1 to 1000, :stable-ms nil or a positive int, and
+   :jitter an int from 0 to 100. Unknown options are refused, so a
+   misspelt :max-ms cannot fall back to the default unnoticed. A policy
+   this function returned is accepted as options again."
   [opts]
   (when-not (or (nil? opts) (map? opts))
     (refuse! "the options must be a map"))
-  (when-let [unknown (seq (remove (set (keys defaults)) (keys opts)))]
+  (when-let [unknown (seq (remove (conj (set (keys defaults)) ::checked) (keys opts)))]
     (refuse! (str "unknown options " (pr-str (vec unknown)))))
-  (let [{:keys [first-ms max-ms factor stable-ms] :as p} (merge defaults opts)]
+  (let [{:keys [first-ms max-ms factor stable-ms jitter] :as p} (merge defaults opts)]
     (when-not (ms? 0 first-ms)
       (refuse! ":first-ms must be an int of milliseconds from 0 to Integer/MAX_VALUE"))
     (when-not (ms? first-ms max-ms)
@@ -82,6 +96,8 @@
       (refuse! ":factor must be an int from 1 to 1000"))
     (when-not (or (nil? stable-ms) (ms? 1 stable-ms))
       (refuse! ":stable-ms must be nil or a positive int of milliseconds"))
+    (when-not (and (int? jitter) (<= 0 (long jitter) 100))
+      (refuse! ":jitter must be an int percentage from 0 to 100"))
     (assoc p ::checked true)))
 
 (defn- checked
@@ -114,18 +130,38 @@
   (let [p (checked p)]
     (map :wait-ms (rest (iterate (fn [{:keys [state]}] (next-delay p state 0)) {:state nil})))))
 
+(defn jittered
+  "wait-ms, an int of milliseconds from 0, shortened as the :jitter of
+   policy p says: by a part drawn uniformly from 0 to :jitter percent of
+   it, rounded down, through rnd, a briko.random `Random` or nil for
+   `briko.random/system`. Without jitter, or when that share of the wait
+   is under a millisecond, it is wait-ms and nothing is drawn."
+  ([p wait-ms] (jittered p wait-ms nil))
+  ([p wait-ms rnd]
+   (let [{:keys [jitter]} (checked p)
+         rnd (random/of rnd)]
+     (when-not (ms? 0 wait-ms)
+       (refuse! "the wait must be an int of milliseconds from 0 to Integer/MAX_VALUE"))
+     (let [most (quot (* (long wait-ms) (long jitter)) 100)]
+       (if (zero? most)
+         (long wait-ms)
+         (- (long wait-ms) (random/below rnd (inc most))))))))
+
 (def supervise-defaults
   "The options of `supervise!` beside the policy options of `defaults`.
 
    - :clock, the briko.clock `Clock` it sleeps and measures on, or nil
      for `briko.clock/system`: nil.
+   - :random, the briko.random `Random` the jitter is drawn from, or nil
+     for `briko.random/system`: nil.
    - :on-exit, a function called after each run, before the wait, with
      {:runs :ran-ms :wait-ms :value :error}: how many runs ended so far,
-     how long this one lasted, the wait before the next, and what it
-     returned or the exception it threw. nil does nothing: nil.
+     how long this one lasted, the wait before the next, jitter
+     included, and what it returned or the exception it threw. nil does
+     nothing: nil.
    - :stop?, a predicate over the same map; true ends `supervise!`,
      which returns that map instead of waiting: nil, never."
-  {:clock nil :on-exit nil :stop? nil})
+  {:clock nil :random nil :on-exit nil :stop? nil})
 
 (defn supervise!
   "Runs (f) again and again until :stop? says so or the thread is
@@ -146,7 +182,8 @@
   (let [own (select-keys opts (keys supervise-defaults))
         {:keys [on-exit stop?]} (merge supervise-defaults own)
         p (policy (apply dissoc opts (keys supervise-defaults)))
-        c (clock/of (:clock own))]
+        c (clock/of (:clock own))
+        rnd (random/of (:random own))]
     (when-not (or (nil? on-exit) (ifn? on-exit))
       (refuse! ":on-exit must be nil or a function"))
     (when-not (or (nil? stop?) (ifn? stop?))
@@ -157,7 +194,8 @@
                          (catch InterruptedException e (throw e))
                          (catch Exception e {:error e}))
             ran-ms (clock/elapsed-ms c start)
-            {:keys [wait-ms] :as step} (next-delay p state ran-ms)
+            step (next-delay p state ran-ms)
+            wait-ms (jittered p (:wait-ms step) rnd)
             exit (merge {:runs runs :ran-ms ran-ms :wait-ms wait-ms :value nil :error nil} outcome)]
         (when on-exit (on-exit exit))
         (if (and stop? (stop? exit))
