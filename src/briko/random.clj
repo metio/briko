@@ -6,7 +6,8 @@
    bound.
 
    `system` draws from a java.security.SecureRandom, so no caller can
-   predict or replay a draw from what it saw before. briko.random.fake is
+   predict or replay a draw from what it saw before. It makes that
+   generator on its first draw, never while the namespace loads. briko.random.fake is
    a scripted one, so a test of something random, such as a jittered
    wait, knows every draw in advance. A brick that draws takes its
    Random as the :random option, `system` when nil, and the caller hands
@@ -41,14 +42,20 @@
     "An int drawn uniformly from 0 to bound - 1, bound an int from 1 to
      Integer/MAX_VALUE."))
 
-(defrecord ^:private SystemRandom [^SecureRandom source]
+(defrecord ^:private SystemRandom [source]
   Random
-  (-below [_ bound] (.nextInt source (int bound))))
+  (-below [_ bound]
+    (let [^SecureRandom generator @source]
+      (.nextInt generator (int bound)))))
 
 (def system
   "The `Random` of this machine: one java.security.SecureRandom, which
-   is safe to share between threads."
-  (->SystemRandom (SecureRandom.)))
+   is safe to share between threads. It is made on the first draw, so
+   loading this namespace makes none. A native image that initialises
+   this namespace at build time therefore carries no generator, and
+   every binary seeds its own when it first draws: a generator made at
+   build time would hand every copy of the binary the same seed."
+  (->SystemRandom (delay (SecureRandom.))))
 
 (defn random?
   "Whether x implements `Random`."
