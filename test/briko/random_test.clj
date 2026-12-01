@@ -2,8 +2,11 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.random-test
-  (:require [briko.random :as random]
+  (:require [babashka.fs :as fs]
+            [briko.process :as process]
+            [briko.random :as random]
             [briko.random.fake :as fake]
+            [clojure.edn :as edn]
             [clojure.test :refer [deftest is testing]]))
 
 (defn- refusal
@@ -12,6 +15,34 @@
   (try (f) :no-refusal (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
 
 ;; The system random
+
+(def ^:private this-runtime
+  "The argv prefix that runs a Clojure expression on the runtime running
+   these tests, with the same class path."
+  (let [cp (System/getProperty "java.class.path")]
+    (if (System/getProperty "babashka.version")
+      [(.get (.command (.info (java.lang.ProcessHandle/current)))) "-cp" cp "-e"]
+      [(str (fs/path (System/getProperty "java.home") "bin" "java")) "-cp" cp "clojure.main" "-e"])))
+
+(deftest loading-the-namespace-makes-no-generator
+  (testing "in a fresh runtime, so no earlier test has drawn yet"
+    (let [expr (str "(require 'briko.random 'briko.backoff)"
+                    "(let [source (:source briko.random/system)"
+                    "      loaded (realized? source)]"
+                    "  (briko.random/below briko.random/system 10)"
+                    "  (prn [loaded (realized? source)]))")
+          r (process/run (conj this-runtime expr) {:timeout-ms 180000})]
+      (is (zero? (:exit r)) (:err r))
+      (is (= [false true] (edn/read-string (:out r)))
+          "no generator after loading briko.random and briko.backoff; the first draw makes it"))))
+
+(deftest every-draw-of-the-system-random-uses-one-generator
+  (let [draws (doall (pmap (fn [_] (random/below random/system 10)) (range 200)))
+        source (:source random/system)]
+    (is (every? #(<= 0 % 9) draws))
+    (is (realized? source))
+    (is (instance? java.security.SecureRandom @source))
+    (is (identical? @source @(:source (random/of nil))))))
 
 (deftest the-system-random-draws-below-the-bound
   (doseq [bound [1 2 7 1000 Integer/MAX_VALUE]]
