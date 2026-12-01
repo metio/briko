@@ -130,14 +130,14 @@
 (deftest a-line-passes-the-width-only-at-an-atom
   ;; With atoms of at most three characters and vectors only, a line that
   ;; passes the width before its closing brackets holds nothing but
-  ;; opening brackets in front of one atom: its items cannot be put on
-  ;; lines of their own any further.
+  ;; opening brackets in front of at most one atom: its items cannot be put
+  ;; on lines of their own any further, and an empty vector cannot be split.
   (holds? 200
           (prop/for-all [x (gen/recursive-gen gen/vector (gen/choose 0 999))
                          w (gen/choose 4 40)]
             (every? (fn [line]
                       (or (<= (count (str/replace line #"\]+$" "")) w)
-                          (re-matches #" *\[*\d{1,3}\]*" line)))
+                          (re-matches #" *\[*\d{0,3}\]*" line)))
                     (str/split-lines (edn/write-pretty x {:width w}))))))
 
 (defn- maps-of-records
@@ -165,3 +165,7 @@
                   ;; refused only where the tag's text would rebuild another name
                   (and (= ::edn/unreadable-name (:type (ex-data e)))
                        (not= x (if kw? (keyword (subs (str x) 1)) (symbol (str x)))))))))))
+
+(deftest nested-empty-vectors-stay-on-one-line
+  (is (= "[[[[[]]]]]\n" (edn/write-pretty [[[[[]]]]] {:width 4})))
+  (is (= "[[[[[]]]]\n 4]\n" (edn/write-pretty [[[[[]]]] 4] {:width 4}))))
