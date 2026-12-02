@@ -15,5 +15,3 @@
 .clj-kondo/.cache/
 .lsp/.cache/
 .nrepl-port
-/.eastwood
-/target/
