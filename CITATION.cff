@@ -11,3 +11,7 @@ authors:
   email: seb@hoß.de
 url: https://github.com/metio/briko/
 license: 0BSD
+keywords:
+  - babashka
+  - clojure
+  - library

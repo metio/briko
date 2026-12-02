@@ -758,4 +758,4 @@ reuse lint     # licence headers
 
 ## License
 
-briko is licensed under [0BSD](LICENSE).
+[0BSD](LICENSES/0BSD.txt).
