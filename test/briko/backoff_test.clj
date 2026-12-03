@@ -61,6 +61,26 @@
                                       (partition 2 1 waits)
                                       (rest runs))))))))
 
+(deftest a-state-above-the-longest-wait-is-refused
+  (let [p (backoff/policy {:first-ms 10 :max-ms 100})]
+    (is (= ::backoff/invalid-options (refusal #(backoff/next-delay p 5000 0))))
+    (is (= ::backoff/invalid-options (refusal #(backoff/next-delay p 101 0))))
+    (is (= {:wait-ms 100 :state 100} (backoff/next-delay p 100 0)) "control: the longest wait itself")))
+
+(deftest any-state-gives-a-wait-within-max-ms-or-is-refused
+  (holds? 300
+          (prop/for-all [first-ms (gen/large-integer* {:min 0 :max 1000})
+                         extra (gen/large-integer* {:min 0 :max 100000})
+                         factor (gen/large-integer* {:min 1 :max 1000})
+                         state (gen/large-integer* {:min -10 :max Integer/MAX_VALUE})
+                         ran (gen/large-integer* {:min 0 :max 100000})]
+            (let [max-ms (+ first-ms extra)
+                  p (backoff/policy {:first-ms first-ms :max-ms max-ms :factor factor})
+                  result (try (backoff/next-delay p state ran) (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
+              (if (<= 0 state max-ms)
+                (and (<= (:wait-ms result) max-ms) (<= (:state result) max-ms))
+                (= ::backoff/invalid-options result))))))
+
 (deftest the-policy-refuses-what-it-cannot-use
   (doseq [opts [[:a] {:other 1} {:first-ms -1} {:first-ms 1.5} {:first-ms 10 :max-ms 9}
                 {:max-ms (inc Integer/MAX_VALUE)} {:factor 0} {:factor 1001} {:factor 1.5}
