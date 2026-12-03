@@ -138,7 +138,7 @@
 (defn remote-command
   "The command line the remote login shell reads to run remote-argv, a
    non-empty sequential collection of words: each word quoted for
-   shell (:posix by `briko.shell/quote-sh-if-needed`, :fish by
+   shell (:posix by `briko.shell/command-line`, :fish by
    `briko.shell/quote-fish`), joined by spaces. Refuses an empty or
    non-sequential remote-argv with ::invalid-command; a word briko.shell
    refuses is refused with ::briko.shell/invalid-word."
