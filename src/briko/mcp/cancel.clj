@@ -8,8 +8,15 @@
    cancelled by `cancel!` (a client's `notifications/cancelled`, a
    closed stream, a server shutting down), by its deadline passing, or
    by its parent being cancelled, so a transport can tie a request to the
-   connection it arrived on. The first reason wins and stays. A handler
-   reads `cancelled?` between steps; nothing interrupts it.
+   connection it arrived on. The first reason wins and stays: once
+   `reason` has answered, it answers the same for good. A deadline that
+   passed before the parent was cancelled stays :deadline, and a parent
+   cancelled before the deadline passed gives its reason, even when the
+   token is first asked after both. That order is read off the clocks:
+   when the parent's cancellation and the deadline were measured on
+   different clocks, which came first cannot be told and the parent's
+   reason wins. A handler reads `cancelled?` between steps; nothing
+   interrupts it.
 
    Time comes from the token's briko.clock `Clock`, its monotonic
    reading, `briko.clock/system` unless the caller passes another, so a
@@ -25,7 +32,11 @@
   "Every :type a refusal carries."
   #{::invalid-arguments})
 
-(defrecord Token [state deadline parent])
+;; state holds nil or the cause of the cancellation, {:why reason :clock c
+;; :at-ns n}: n is the reading of clock c from which the token counts as
+;; cancelled, so a child can tell whether its parent's cancellation or its
+;; own deadline came first.
+(defrecord Token [state deadline parent clock])
 
 (defn token
   "A token that is not cancelled. `opts`: :deadline-ms, after which it
@@ -43,38 +54,68 @@
      (throw (ex-info ":parent must be a token" {:type ::invalid-arguments})))
    (when-not (or (nil? clock) (clock/clock? clock))
      (throw (ex-info ":clock must be a briko.clock/Clock" {:type ::invalid-arguments})))
-   (->Token (atom nil)
-            (when deadline-ms (clock/deadline (clock/of clock) deadline-ms))
-            parent)))
+   (let [clock (clock/of clock)]
+     (->Token (atom nil)
+              (when deadline-ms (clock/deadline clock deadline-ms))
+              parent
+              clock))))
 
 (defn token?
   "Whether `x` is a token from `token`."
   [x]
   (instance? Token x))
 
-(defn reason
-  "Why token `t` is cancelled: the reason given to `cancel!`, :deadline,
-   its parent's reason, or nil while it is not."
+(defn- deadline-cause
+  "The cause of token `t` reading as cancelled by its deadline, when that
+   has passed."
+  [^Token t]
+  (when-let [d (:deadline t)]
+    (when (clock/expired? d)
+      {:why :deadline :clock (:clock d) :at-ns (:at-ns d)})))
+
+(defn- earlier
+  "Of the parent's cause `p` and the deadline cause `d`, either nil, the
+   one in force first: `d` when both were measured on the same clock and
+   the deadline came no later than the parent's cancellation, else `p`."
+  [p d]
+  (cond
+    (nil? p) d
+    (nil? d) p
+    (and (identical? (:clock p) (:clock d))
+         (<= 0 (unchecked-subtract (long (:at-ns p)) (long (:at-ns d))))) d
+    :else p))
+
+(defn- cause
+  "The cause of token `t`'s cancellation, or nil while it is not
+   cancelled. The first cause found is kept in the token, so every later
+   call returns it."
   [^Token t]
   (or @(:state t)
-      (when-let [p (:parent t)] (reason p))
-      (when-let [d (:deadline t)]
-        (when (clock/expired? d) :deadline))))
+      (when-let [c (earlier (some-> (:parent t) cause) (deadline-cause t))]
+        (compare-and-set! (:state t) nil c)
+        @(:state t))))
+
+(defn reason
+  "Why token `t` is cancelled: the reason given to `cancel!`, :deadline,
+   its parent's reason, or nil while it is not. Once it answered a
+   reason, it answers that reason for good."
+  [t]
+  (:why (cause t)))
 
 (defn cancelled?
   "Whether token `t` is cancelled."
   [t]
-  (some? (reason t)))
+  (some? (cause t)))
 
 (defn cancel!
   "Cancels token `t` for `why` (any value but nil, :cancelled unless
    given) unless it is cancelled already. Returns whether this call
    cancelled it."
   ([t] (cancel! t :cancelled))
-  ([t why]
+  ([^Token t why]
    (when (nil? why) (throw (ex-info "a reason cannot be nil" {:type ::invalid-arguments})))
-   (and (not (cancelled? t))
-        (compare-and-set! (:state t) nil why))))
+   (and (nil? (cause t))
+        (compare-and-set! (:state t) nil {:why why :clock (:clock t) :at-ns (clock/mono-ns (:clock t))}))))
 
 (defn remaining-ms
   "The milliseconds left before the deadline of token `t`, rounded up so
