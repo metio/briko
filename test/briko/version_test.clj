@@ -147,7 +147,35 @@
   (is (= ::version/invalid-version (refusal #(version/next-version (str "1." (str/join (repeat 19 "9")))))))
   (is (= ::version/invalid-version (refusal #(version/next-version nil)))))
 
+(deftest next-version-stays-within-the-length-compare-accepts
+  (let [x (fn [n] (str/join (repeat n "x")))]
+    (testing "a next version of 256 characters is returned"
+      (is (= (str (x 254) "10") (version/next-version (str (x 254) "9"))))
+      (is (= (str (x 254) ".1") (version/next-version (x 254))))
+      (is (= (str (x 255) "2") (version/next-version (str (x 255) "1"))) "a run keeping its width"))
+    (testing "one that would be longer is refused"
+      (is (= ::version/invalid-version (refusal #(version/next-version (str (x 255) "9")))))
+      (is (= ::version/invalid-version (refusal #(version/next-version (x 255)))))
+      (is (= ::version/invalid-version (refusal #(version/next-version (x 256))))))))
+
 (deftest next-version-sorts-above-the-version
   (holds? 300
           (prop/for-all [v version-gen]
             (version/older? v (version/next-version v)))))
+
+(def ^:private long-version-gen
+  "Versions of up to 256 characters, most of them near that bound."
+  (gen/let [v version-gen
+            pad (gen/choose 0 256)]
+    (let [s (str (str/join (repeat pad "x")) "." v)]
+      (subs s (max 0 (- (count s) 256))))))
+
+(deftest next-version-of-a-long-version-sorts-above-it-or-is-refused
+  (holds? 300
+          (prop/for-all [v long-version-gen]
+            (let [stepped (try (version/next-version v)
+                               (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
+              (if (= ::version/invalid-version stepped)
+                (or (re-find #"[0-9]{19}[^0-9]*$" v)
+                    (< 256 (+ (count v) (if (re-find #"[0-9]" v) 1 2))))
+                (and (<= (count stepped) 256) (version/older? v stepped)))))))

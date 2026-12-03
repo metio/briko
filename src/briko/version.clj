@@ -194,13 +194,20 @@
   "version with its last digit run incremented, keeping its width
    (`1.09` gives `1.10`, `v2.3-rc` gives `v2.4-rc`), or with `.1`
    appended when it holds no digit: the smallest version above every
-   release of the same line, for an exclusive upper bound. Refuses a
-   version that is not a string of at most 256 characters, and one whose
-   last digit run is longer than 18 digits, with ::invalid-version."
+   release of the same line, for an exclusive upper bound. The result is
+   a version `compare` accepts, at most 256 characters. Refuses a
+   version that is not a string of at most 256 characters, one whose
+   last digit run is longer than 18 digits, and one whose next version
+   would be longer than 256 characters (`9` growing to `10`, or `.1`
+   appended), with ::invalid-version."
   [version]
-  (let [v (version! version (:max-chars defaults) "the version")]
-    (if-let [[_ head n tail] (re-matches #"(?s)(.*?)([0-9]+)([^0-9]*)" v)]
-      (do (when (> (count n) 18)
-            (refuse! ::invalid-version "the last number of the version is longer than 18 digits" {}))
-          (str head (String/format Locale/ROOT (str "%0" (count n) "d") (object-array [(inc (parse-long n))])) tail))
-      (str v ".1"))))
+  (let [max-chars (long (:max-chars defaults))
+        v (version! version max-chars "the version")
+        stepped (if-let [[_ head n tail] (re-matches #"(?s)(.*?)([0-9]+)([^0-9]*)" v)]
+                  (do (when (> (count n) 18)
+                        (refuse! ::invalid-version "the last number of the version is longer than 18 digits" {}))
+                      (str head (String/format Locale/ROOT (str "%0" (count n) "d") (object-array [(inc (parse-long n))])) tail))
+                  (str v ".1"))]
+    (when (> (count stepped) max-chars)
+      (refuse! ::invalid-version (str "the next version would be longer than " max-chars " characters") {:limit max-chars}))
+    stepped))
