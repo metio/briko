@@ -109,11 +109,12 @@
   "After a run that lasted ran-ms: {:wait-ms :state}, the wait before the
    next run and the state to pass next time. state is what the last call
    returned, or nil before the first. A run of at least :stable-ms starts
-   the waits over at :first-ms."
+   the waits over at :first-ms. No wait is longer than :max-ms, so a
+   state above it, which next-delay never returns, is refused."
   [p state ran-ms]
   (let [{:keys [first-ms max-ms factor stable-ms]} (checked p)]
-    (when-not (or (nil? state) (ms? 0 state))
-      (refuse! "the state must be nil or what next-delay returned"))
+    (when-not (or (nil? state) (and (int? state) (<= 0 (long state) (long max-ms))))
+      (refuse! "the state must be nil or what next-delay returned, an int of milliseconds from 0 to :max-ms"))
     (when-not (and (int? ran-ms) (<= 0 (long ran-ms)))
       (refuse! "the run time must be an int of milliseconds from 0"))
     (let [wait (if (or (nil? state) (and stable-ms (<= (long stable-ms) (long ran-ms))))
