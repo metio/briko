@@ -44,6 +44,90 @@
     (is (= :deadline (cancel/reason t)))
     (is (zero? (cancel/remaining-ms t)))))
 
+(deftest a-deadline-reason-stays-when-the-parent-is-cancelled-later
+  (let [c (cfake/clock)
+        parent (cancel/token {:clock c})
+        child (cancel/token {:parent parent :deadline-ms 10 :clock c})]
+    (cfake/advance! c 11)
+    (is (= :deadline (cancel/reason child)))
+    (is (false? (cancel/cancel! child :late)))
+    (is (true? (cancel/cancel! parent :closed)))
+    (is (= :closed (cancel/reason parent)))
+    (is (= :deadline (cancel/reason child)) "the first reason stays")
+    (is (cancel/cancelled? child))))
+
+(deftest the-first-cause-wins-even-when-nobody-asked-in-between
+  (testing "the deadline passed first"
+    (let [c (cfake/clock)
+          parent (cancel/token {:clock c})
+          child (cancel/token {:parent parent :deadline-ms 10 :clock c})]
+      (cfake/advance! c 12)
+      (cancel/cancel! parent :closed)
+      (cfake/advance! c 1)
+      (is (= :deadline (cancel/reason child)))))
+  (testing "the parent was cancelled first"
+    (let [c (cfake/clock)
+          parent (cancel/token {:clock c})
+          child (cancel/token {:parent parent :deadline-ms 10 :clock c})]
+      (cfake/advance! c 5)
+      (cancel/cancel! parent :closed)
+      (cfake/advance! c 6)
+      (is (= :closed (cancel/reason child)))))
+  (testing "the parent was cancelled at the very moment of the deadline"
+    (let [c (cfake/clock)
+          parent (cancel/token {:clock c})
+          child (cancel/token {:parent parent :deadline-ms 10 :clock c})]
+      (cfake/advance! c 10)
+      (cancel/cancel! parent :closed)
+      (is (= :deadline (cancel/reason child)) "the deadline had passed by then")))
+  (testing "on different clocks the order cannot be told and the parent's reason wins, for good"
+    (let [parent (cancel/token {:clock (cfake/clock)})
+          c (cfake/clock)
+          child (cancel/token {:parent parent :deadline-ms 10 :clock c})]
+      (cfake/advance! c 11)
+      (cancel/cancel! parent :closed)
+      (is (= :closed (cancel/reason child)))
+      (is (= :closed (cancel/reason child))))))
+
+(defn- first-reasons
+  "The reasons a child token with a 10 ms deadline reads after each of
+   `events`, run against tokens on a fake clock and against a model
+   that keeps the reason of the first event in force. Returns
+   [actual expected]."
+  [events]
+  (let [c (cfake/clock)
+        parent (cancel/token {:clock c})
+        child (cancel/token {:parent parent :deadline-ms 10 :clock c})
+        step (fn [[now first-reason] [kind x]]
+               (let [first-reason (or first-reason (when (<= 10 (long now)) :deadline))]
+                 (case kind
+                   :advance [(+ (long now) (long x)) first-reason]
+                   :cancel-parent [now (or first-reason x)]
+                   :cancel-child [now (or first-reason x)]
+                   :read [now first-reason])))
+        expected (mapv (fn [[now first-reason]] (or first-reason (when (<= 10 (long now)) :deadline)))
+                       (rest (reductions step [0 nil] events)))
+        actual (mapv (fn [[kind x]]
+                       (case kind
+                         :advance (cfake/advance! c x)
+                         :cancel-parent (cancel/cancel! parent x)
+                         :cancel-child (cancel/cancel! child x)
+                         :read nil)
+                       (cancel/reason child))
+                     events)]
+    [actual expected]))
+
+(deftest a-child-keeps-the-reason-of-whatever-came-first
+  (let [event (gen/one-of [(gen/tuple (gen/return :advance) (gen/choose 0 6))
+                           (gen/tuple (gen/return :cancel-parent) (gen/elements [:closed :shutdown]))
+                           (gen/tuple (gen/return :cancel-child) (gen/elements [:user :other]))
+                           (gen/tuple (gen/return :read) (gen/return nil))])
+        result (tc/quick-check 300
+                               (prop/for-all [events (gen/vector event 1 12)]
+                                 (let [[actual expected] (first-reasons events)]
+                                   (= expected actual))))]
+    (is (true? (:pass? result)) (pr-str (:shrunk result)))))
+
 (deftest tokens-refuse-what-they-cannot-use
   (doseq [opts [{:deadline-ms 0} {:deadline-ms 1.5} {:parent :x} {:clock 1} {:clock (fn [] 0)} {:other 1} [:a]]]
     (is (= ::cancel/invalid-arguments (refusal #(cancel/token opts))) (pr-str opts)))
@@ -115,6 +199,32 @@
           reg (inflight/registry {:deadline-ms 50 :clock c})
           o (inflight/start! reg [nil 1] (fn [_] (cfake/advance! c 49) :in-time) nil)]
       (is (= {:outcome :done :value :in-time} (deref o 2000 ::timeout))))))
+
+(deftest a-deadline-the-handler-saw-stays-a-deadline-outcome-when-the-parent-is-cancelled-later
+  ;; The handler sees its deadline pass, the connection the request came
+  ;; on closes, and the handler returns, all before the watcher wakes.
+  (let [c (cfake/clock)
+        parent (cancel/token {:clock c})
+        reg (inflight/registry {:deadline-ms 50 :clock c})
+        seen (promise)
+        o (inflight/start! reg [nil 1] (fn [t]
+                                         (cfake/advance! c 50)
+                                         (deliver seen (cancel/reason t))
+                                         (cancel/cancel! parent :closed)
+                                         :noticed)
+                           {:parent parent})]
+    (is (= {:outcome :deadline} (deref o 2000 ::timeout)))
+    (is (= :deadline (deref seen 2000 ::timeout))))
+  (testing "control: a parent cancelled before the deadline is a cancelled outcome"
+    (let [c (cfake/clock)
+          parent (cancel/token {:clock c})
+          reg (inflight/registry {:deadline-ms 50 :clock c})
+          o (inflight/start! reg [nil 1] (fn [t]
+                                           (cancel/cancel! parent :closed)
+                                           (cfake/advance! c 50)
+                                           (cancel/reason t))
+                             {:parent parent})]
+      (is (= {:outcome :cancelled :reason :closed} (deref o 2000 ::timeout))))))
 
 (deftest a-failing-request-reports-its-error
   (let [reg (inflight/registry)
