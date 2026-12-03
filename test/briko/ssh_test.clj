@@ -43,6 +43,8 @@
 
 (deftest the-remote-command-is-quoted-for-the-remote-shell
   (is (= "cat '/etc/a b' '$(id)' ';' 'it'\\''s'" (ssh/remote-command ["cat" "/etc/a b" "$(id)" ";" "it's"] :posix)))
+  (is (= "'FOO=bar' id" (ssh/remote-command ["FOO=bar" "id"] :posix)) "the remote shell runs the first word as the command")
+  (is (= "'if' x" (ssh/remote-command ["if" "x"] :posix)))
   (is (= "'cat' '/etc/a b' '$(id)' 'it\\'s' 'a\\\\'" (ssh/remote-command ["cat" "/etc/a b" "$(id)" "it's" "a\\"] :fish)))
   (is (= ["--" "h" "'x'"] (take-last 3 (ssh/exec-argv "h" ["x"] {:remote-shell :fish})))))
 

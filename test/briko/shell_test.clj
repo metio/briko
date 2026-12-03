@@ -56,6 +56,12 @@
          (shell/command-line ["kubectl" "get" "pods" "-o" "jsonpath={.items[*].metadata.name}"])))
   (is (= "vtysh -c 'show evpn mac vni 4208'" (shell/command-line ["vtysh" "-c" "show evpn mac vni 4208"])))
   (is (= "printf ''" (shell/command-line ["printf" ""])))
+  (testing "a first word the shell would read as an assignment or as syntax is quoted"
+    (is (= "'FOO=bar' printf x" (shell/command-line ["FOO=bar" "printf" "x"])))
+    (is (= "'FOO+=bar' x" (shell/command-line ["FOO+=bar" "x"])))
+    (is (= "'if' x" (shell/command-line ["if" "x"])))
+    (is (= "'time' true" (shell/command-line ["time" "true"])))
+    (is (= "env FOO=bar if" (shell/command-line ["env" "FOO=bar" "if"])) "control: later words stay bare"))
   (doseq [bad [[] nil "ls -la" #{"ls"}]]
     (is (= ::shell/invalid-argv (refusal #(shell/command-line bad))) (pr-str bad))))
 
@@ -141,3 +147,61 @@
     (let [broken (fn [w] (str "'" w "'"))
           result (tc/quick-check 200 (round-trips (program "sh") broken) :seed 11)]
       (is (false? (:pass? result)) "the round trip property catches a broken quote"))))
+
+;; The first word of a command line
+
+(def ^:private reserved-words
+  "The reserved words of sh, bash, dash and zsh."
+  ["!" "{" "}" "[[" "]]" "case" "do" "done" "elif" "else" "esac" "fi" "for" "if" "in"
+   "then" "until" "while" "function" "select" "time" "coproc" "foreach" "end" "repeat"
+   "nocorrect" "declare" "export" "float" "integer" "local" "readonly" "typeset"])
+
+(def ^:private builtin-words
+  "The reserved words that are also builtins of bash or zsh, so the shell
+   runs its builtin for them, quoted or not, before it looks on PATH."
+  #{"declare" "export" "float" "integer" "local" "readonly" "typeset"})
+
+(def ^:private assignment-word
+  "A word a shell reads as a variable assignment where a command begins."
+  (gen/let [head (gen/elements (seq "abcxyzABCXYZ_"))
+            tail (gen/vector (gen/elements (seq "abzAZ09_")) 0 6)
+            op (gen/elements ["=" "+="])
+            value (gen/vector (gen/elements (seq "abz09_@%+=:,.-")) 0 6)]
+    (str head (str/join tail) op (str/join value))))
+
+(defn- with-argv-printers
+  "Calls f with a fresh directory and a function that writes a program
+   of the given name into it, a script printing its own name and its
+   arguments, each followed by NUL. The directory is deleted afterwards."
+  [f]
+  (let [dir (fs/create-temp-dir {:prefix "briko-shell-"})]
+    (try
+      (f (str dir)
+         (fn [name]
+           (let [path (fs/path dir name)]
+             (spit (str path) "#!/bin/sh\nprintf '%s\\000' \"${0##*/}\" \"$@\"\n")
+             (fs/set-posix-file-permissions path "rwx------"))))
+      (finally (fs/delete-tree dir)))))
+
+(defn- runs
+  "What shell-path prints when it reads the command line of argv with
+   dir first on PATH."
+  [shell-path dir argv]
+  (printed shell-path (str "PATH=" (shell/quote-sh dir) ":\"$PATH\"\n" (shell/command-line argv))))
+
+(deftest a-command-line-runs-its-first-word-as-the-command
+  (doseq [name ["sh" "bash" "dash" "zsh"]]
+    (if-let [path (program name)]
+      (testing name
+        (with-argv-printers
+          (fn [dir write!]
+            (doseq [command (concat ["argv-printer" "FOO=bar" "FOO+=bar" "_x=" "a=b=c"]
+                                    (remove builtin-words reserved-words))]
+              (write! command)
+              (let [argv [command "if" "FOO=bar" "a b" "$HOME"]]
+                (is (= argv (runs path dir argv)) (pr-str command))))
+            (holds? 40 (prop/for-all [command (gen/one-of [(gen/elements (remove builtin-words reserved-words)) assignment-word])
+                                      args (gen/vector hostile-word 0 4)]
+                         (write! command)
+                         (= (into [command] args) (runs path dir (into [command] args))))))))
+      (println "SKIPPED a-command-line-runs-its-first-word-as-the-command:" name "is not installed"))))

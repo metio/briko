@@ -80,18 +80,21 @@
   (str "'" (str/replace (word! word) "'" "'\\''") "'"))
 
 (def ^:private bare-word
-  "A word every POSIX shell reads as itself unquoted, in any position:
+  "A word every POSIX shell reads as itself unquoted as an argument:
    letters, digits and _ @ % + = : , . / -, not starting with = or ~
    (zsh expands a word starting with = to a command's path, and every
-   shell a leading ~ to a home directory)."
+   shell a leading ~ to a home directory). Where a command begins, some
+   such words are assignments or syntax; see `quote-command-name`."
   #"[A-Za-z0-9_@%+:,./-][A-Za-z0-9_@%+=:,./-]*")
 
 (defn quote-sh-if-needed
   "word as one word for POSIX sh, bash, dash and zsh: as it is when it is
    not empty and holds only letters, digits and _ @ % + = : , . / - (and
    does not start with = or ~), else as `quote-sh` writes it. A recorded
-   command line stays readable this way. Refuses what `quote-sh`
-   refuses."
+   command line stays readable this way. A bare word is read as itself
+   as an argument; the first word of a command line needs
+   `command-line`, which also quotes an assignment or a reserved word
+   there. Refuses what `quote-sh` refuses."
   [word]
   (let [s (word! word)]
     (if (re-matches bare-word s) s (quote-sh s))))
@@ -103,16 +106,42 @@
   [word]
   (str "'" (-> (word! word) (str/replace "\\" "\\\\") (str/replace "'" "\\'")) "'"))
 
+(def ^:private reserved-words
+  "The words sh, bash, dash or zsh read as syntax instead of as a
+   command name when they stand unquoted where a command begins. Only
+   those made of the characters of `bare-word` matter here, because
+   `quote-sh-if-needed` quotes the others anyway."
+  #{"!" "{" "}" "[[" "]]" "case" "do" "done" "elif" "else" "esac" "fi" "for" "if" "in"
+    "then" "until" "while" "function" "select" "time" "coproc" "foreach" "end" "repeat"
+    "nocorrect" "declare" "export" "float" "integer" "local" "readonly" "typeset"})
+
+(defn- quote-command-name
+  "word as the first word of a command line: as `quote-sh-if-needed`
+   writes it, but always quoted when it holds = or is one of
+   `reserved-words`. Unquoted, the shell would read `FOO=bar` or
+   `FOO+=bar` as a variable assignment for the word after it, and `if`
+   or `time` as syntax; a quoted word is neither, so the shell runs the
+   command of that name."
+  [word]
+  (let [s (word! word)]
+    (if (or (str/includes? s "=") (contains? reserved-words s))
+      (quote-sh s)
+      (quote-sh-if-needed s))))
+
 (defn command-line
   "argv, a non-empty sequential collection of words, as one line for a
    POSIX shell: each word as `quote-sh-if-needed` writes it, joined by
-   single spaces, so the shell splits it back into exactly argv. Refuses
-   an argv that is not such a collection with ::invalid-argv and a word
-   `quote-sh` refuses with ::invalid-word."
+   single spaces, so the shell splits it back into exactly argv and runs
+   its first word as the command. That first word is also quoted when it
+   holds = or is a reserved word of sh, bash, dash or zsh, which the
+   shell would otherwise read as an assignment or as syntax:
+   `'FOO=bar' printf x`, `'if' x`. Refuses an argv that is not such a
+   collection with ::invalid-argv and a word `quote-sh` refuses with
+   ::invalid-word."
   [argv]
   (when-not (and (sequential? argv) (seq argv))
     (refuse! ::invalid-argv "the argv must be a non-empty sequential collection of words" {}))
-  (str/join " " (map quote-sh-if-needed argv)))
+  (str/join " " (cons (quote-command-name (first argv)) (map quote-sh-if-needed (rest argv)))))
 
 (def ^:private variable-name
   "A name every shell accepts for a variable."
