@@ -44,12 +44,21 @@
   [x]
   (and (int? x) (pos? (long x))))
 
+(defn- lifetime?
+  "Whether `x` is a lifetime an entry can have: an int of milliseconds
+   from 1 to `briko.clock/max-timeout-ms`, about 146 years. A longer one
+   would overflow the moment of expiry, a long of milliseconds on the
+   monotonic clock."
+  [x]
+  (and (int? x) (<= 1 (long x) (long clock/max-timeout-ms))))
+
 (defn cache
   "An empty cache holding at most `bound` keys, a positive int. `opts`:
 
-   - :ttl-ms, a positive int: how long an entry lives after it was
-     stored, unless the store names its own lifetime; without it entries
-     live until evicted;
+   - :ttl-ms, an int of milliseconds from 1 to
+     `briko.clock/max-timeout-ms` (about 146 years): how long an entry
+     lives after it was stored, unless the store names its own lifetime;
+     without it entries live until evicted;
    - :ttl-from, :write (the default) or :access: with :access a lookup,
      a `through` hit and an `update!` restart the lifetime of an entry
      that has one, so it expires after it went unused that long;
@@ -70,8 +79,8 @@
    (when-not (or (nil? opts) (and (map? opts) (every? #{:ttl-ms :ttl-from :clock :on-evict} (keys opts))))
      (invalid! "a cache takes :ttl-ms, :ttl-from, :clock and :on-evict"))
    (let [{:keys [ttl-ms ttl-from clock on-evict] :or {ttl-from :write}} opts]
-     (when-not (or (nil? ttl-ms) (positive-int? ttl-ms))
-       (invalid! ":ttl-ms must be a positive int"))
+     (when-not (or (nil? ttl-ms) (lifetime? ttl-ms))
+       (invalid! (str ":ttl-ms must be an int from 1 to " clock/max-timeout-ms)))
      (when-not (#{:write :access} ttl-from)
        (invalid! ":ttl-from must be :write or :access"))
      (when-not (or (nil? clock) (clock/clock? clock))
@@ -192,10 +201,10 @@
                       s)))))
 
 (defn- check-ttl!
-  "Refuses a per-entry lifetime that is neither nil nor a positive int."
+  "Refuses a per-entry lifetime that is neither nil nor `lifetime?`."
   [ttl]
-  (when-not (or (nil? ttl) (positive-int? ttl))
-    (invalid! ":ttl-ms of an entry must be a positive int")))
+  (when-not (or (nil? ttl) (lifetime? ttl))
+    (invalid! (str ":ttl-ms of an entry must be an int from 1 to " clock/max-timeout-ms))))
 
 (defn- put-entry!
   "Stores `v` under `k` in cache `c` with lifetime `ttl` (nil: the
@@ -213,8 +222,9 @@
 
 (defn put!
   "Stores `v` under `k` in cache `c`, forgetting expired keys and then
-   the least recently used keys beyond its bound. `opts`: :ttl-ms, a
-   positive int, the lifetime of this entry instead of the cache's.
+   the least recently used keys beyond its bound. `opts`: :ttl-ms, the
+   lifetime of this entry instead of the cache's, an int of milliseconds
+   from 1 to `briko.clock/max-timeout-ms`.
    Returns `v`."
   ([c k v] (put! c k v nil))
   ([c k v opts]
@@ -316,8 +326,9 @@
    - :keep?, a predicate over the value: only a value it holds for is
      stored, so a result that should be asked for again (a failed read)
      reaches the threads waiting for it and is then forgotten;
-   - :ttl-ms, the lifetime of the stored entry: a positive int, or a
-     function of the value returning one or nil (nil: the cache's), so
+   - :ttl-ms, the lifetime of the stored entry: an int of milliseconds
+     from 1 to `briko.clock/max-timeout-ms`, or a function of the value
+     returning one or nil (nil: the cache's), so
      an incomplete answer can live shorter than a complete one."
   ([c k f] (through c k f nil))
   ([c k f opts]

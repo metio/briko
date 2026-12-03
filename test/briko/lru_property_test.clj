@@ -4,7 +4,8 @@
 (ns briko.lru-property-test
   "briko.lru against a model that keeps every entry in a plain map and
    finds the least recently used and the expired ones by scanning it."
-  (:require [briko.clock.fake :as fake]
+  (:require [briko.clock :as clock]
+            [briko.clock.fake :as fake]
             [briko.lru :as lru]
             [clojure.test :refer [deftest is]]
             [clojure.test.check :as tc]
@@ -154,3 +155,15 @@
                                                        (lru/size c)))))
                                         (range 4)))]
                  (every? #(<= % bound) (flatten sizes))))))
+
+(deftest any-lifetime-is-stored-or-refused-with-a-refusal
+  (holds? 300 (prop/for-all [ttl (gen/one-of [gen/large-integer
+                                              (gen/elements [0 1 clock/max-timeout-ms (inc clock/max-timeout-ms)
+                                                             Long/MAX_VALUE Long/MIN_VALUE])])
+                             start (gen/large-integer* {:min -1000000000000 :max 1000000000000})]
+                (let [c (lru/cache 2 {:clock (fake/clock {:mono-ns start})})
+                      valid? (<= 1 ttl clock/max-timeout-ms)
+                      outcome (try (lru/put! c :a 1 {:ttl-ms ttl}) :stored
+                                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
+                  (and (= (if valid? :stored ::lru/invalid-arguments) outcome)
+                       (= (if valid? {:a 1} {}) (lru/snapshot c)))))))
