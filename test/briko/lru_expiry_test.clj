@@ -181,6 +181,27 @@
     (is (zero? (lru/size c)) "a refused store stores nothing"))
   (is (= #{::lru/invalid-arguments ::lru/recursive-load} lru/refusal-types)))
 
+(deftest a-lifetime-is-bounded-by-the-longest-timeout-a-clock-takes
+  (let [longest clock/max-timeout-ms]
+    (testing "the longest lifetime is stored and expires on time"
+      (let [[now advance!] (clock 1000)
+            c (lru/cache 4 {:ttl-ms longest :clock now})]
+        (is (= 1 (lru/put! c :a 1)))
+        (is (= 2 (lru/put! c :b 2 {:ttl-ms longest})))
+        (is (= 3 (lru/through c :c (constantly 3) {:ttl-ms (constantly longest)})))
+        (advance! (dec longest))
+        (is (= {:a 1 :b 2 :c 3} (lru/snapshot c)))
+        (advance! 1)
+        (is (= {} (lru/snapshot c)))))
+    (testing "a longer one is refused as every bad option is, and stores nothing"
+      (doseq [ttl [(inc longest) Long/MAX_VALUE]]
+        (is (= ::lru/invalid-arguments (refusal #(lru/cache 4 {:ttl-ms ttl}))) (str ttl))
+        (let [c (lru/cache 4)]
+          (is (= ::lru/invalid-arguments (refusal #(lru/put! c :a 1 {:ttl-ms ttl}))) (str ttl))
+          (is (= ::lru/invalid-arguments (refusal #(lru/through c :a (constantly 1) {:ttl-ms ttl}))) (str ttl))
+          (is (= ::lru/invalid-arguments (refusal #(lru/through c :a (constantly 1) {:ttl-ms (constantly ttl)}))) (str ttl))
+          (is (zero? (lru/size c)) (str ttl)))))))
+
 (deftest time-is-read-in-whole-milliseconds-across-zero
   (let [c (fake/clock {:mono-ns -1500000})
         cache (lru/cache 2 {:ttl-ms 2 :clock c})]
