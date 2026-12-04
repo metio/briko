@@ -337,12 +337,22 @@
 
 ;; Tables
 
+(def max-pad-width
+  "The widest a `pad` may make a text, in columns. The padding is built
+   as a string, so a width near Integer/MAX_VALUE would need more memory
+   than any heap holds."
+  1048576)
+
 (defn pad
   "s followed by spaces up to width columns (see `columns`), so a coloured
    or wide text still fills exactly width columns; a text already as wide
-   or wider is returned as it is. Takes anything and prints it with str."
+   or wider is returned as it is. Refuses a width that is not an int from
+   0 to `max-pad-width` with ::invalid-width. Takes anything and prints it
+   with str."
   [s width]
   (let [width (check-width! "width" width)
+        _ (when (< (long max-pad-width) width)
+            (refuse! ::invalid-width (str "width must be an int from 0 to " max-pad-width) {:argument "width"}))
         s (str s)]
     (str s (str/join (repeat (- width (columns s)) \space)))))
 
@@ -371,6 +381,11 @@
 
 ;; Data
 
+(def max-sequence-items
+  "The most items `printable-data` walks in a sequence that is not
+   counted before it prints the sequence bounded instead."
+  10000)
+
 (defn printable-data
   "data with every string in it, map keys included, made `printable` and
    `cut`, so a structure built from untrusted text can be printed in any
@@ -378,9 +393,11 @@
    width-of maps the map key a string sits under (the nearest key above
    it, nil at the top and for a key itself) to its width in columns.
    Keywords, numbers, instants and other values pass through, and records
-   keep their type. A collection nested deeper than max-depth levels is
-   replaced by its printed form, with print length and level bounded,
-   made printable and cut, so neither deep nor endless data stops the walk.
+   keep their type. A collection nested deeper than max-depth levels,
+   and a sequence that is not counted (a lazy one) and holds more than
+   `max-sequence-items` items, are replaced by their printed form, with
+   print length and level bounded, made printable and cut, so neither
+   deep nor endless data stops the walk.
    Refuses a max-depth that is not an int from 0, and a width width-of
    gives that is not one, with ::invalid-width."
   [data width-of max-depth]
@@ -390,7 +407,10 @@
               (cond
                 (string? v) (fit k v)
                 (not (coll? v)) v
-                (> depth max-depth) (fit k (binding [*print-length* 100 *print-level* 4] (pr-str v)))
+                (or (> depth max-depth)
+                    (and (seq? v) (not (counted? v))
+                         (< (long max-sequence-items) (bounded-count (inc (long max-sequence-items)) v))))
+                (fit k (binding [*print-length* 100 *print-level* 4] (pr-str v)))
                 (map? v) (let [entry (fn [[mk mv]]
                                        [(if (string? mk) (fit nil mk) mk)
                                         (walk mk (inc depth) mv)])]
