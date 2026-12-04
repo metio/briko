@@ -82,7 +82,7 @@
             (agree? s opts))))
 
 (deftest the-screen-passes-a-package-definition-without-the-per-character-scan
-  (let [text (str ";; SPDX-License-Identifier: 0BSD\n\n"
+  (let [text (str ";; A package definition with a comment on top\n\n"
                   "{:description \"Command-line JSON processor\"\n"
                   " :source {:github \"jqlang/jq\"}\n"
                   " :bins {\"jq\" \"{asset}\"}\n"

@@ -48,8 +48,8 @@
   [^Random r i]
   (let [tool (str "tool-" i)
         platforms ["linux-x86_64" "linux-aarch64" "darwin-x86_64" "darwin-aarch64"]]
-    (str ";; SPDX-FileCopyrightText: The breto Authors\n"
-         ";; SPDX-License-Identifier: 0BSD\n\n"
+    (str ";; A package of the generated registry.\n"
+         ";; Its license header would be two comment lines like these.\n\n"
          "{:description \"A command-line tool number " i " for " (hex r 8) "\"\n"
          " :source {:github \"org-" (.nextInt r 500) "/" tool "\"}\n"
          " :tag-prefix \"v\"\n"
