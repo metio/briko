@@ -20,10 +20,10 @@
    thread throws InterruptedException and clears the flag, as
    Thread/sleep does, so interrupt handling is tested too.
 
-   The wall clock never wraps: an advance or a sleep that would carry it
-   past Long/MAX_VALUE is refused, and so is a sleep longer than
-   Long/MAX_VALUE / 10^6 ms, the most nanoseconds the monotonic counter
-   can move by at once; a refused move leaves the clock as it was. The
+   The wall clock never wraps: an advance that would carry it past
+   Long/MAX_VALUE is refused, and leaves the clock as it was, while a
+   sleep stops it at Long/MAX_VALUE, because a sleep takes every length
+   `briko.clock/sleep!` admits, up to `briko.clock/max-sleep-ms`. The
    monotonic counter wraps, as System/nanoTime does.
 
    With :tick-ns, every monotonic reading moves the counter forward by
@@ -57,7 +57,7 @@
 (def ^:private max-move-ms
   "The longest sleep or advance in milliseconds whose nanoseconds fit a
    long."
-  (quot Long/MAX_VALUE 1000000))
+  clock/max-sleep-ms)
 
 (defn- add-wall
   "wall-ms moved forward by ms, refused when it would pass
@@ -66,6 +66,13 @@
   (when (< (- Long/MAX_VALUE (long ms)) (long wall-ms))
     (refuse! "the move would carry the wall clock past Long/MAX_VALUE"))
   (+ (long wall-ms) (long ms)))
+
+(defn- sleep-wall
+  "wall-ms moved forward by ms, stopping at Long/MAX_VALUE."
+  ^long [wall-ms ms]
+  (if (< (- Long/MAX_VALUE (long ms)) (long wall-ms))
+    Long/MAX_VALUE
+    (+ (long wall-ms) (long ms))))
 
 (defrecord ^:private FakeClock [state on-sleep tick-ns]
   clock/Clock
@@ -80,7 +87,7 @@
       (refuse! (str "a sleep on the fake clock must be at most " max-move-ms " ms")))
     (swap! state (fn [s]
                    (-> s
-                       (update :wall-ms add-wall ms)
+                       (update :wall-ms sleep-wall ms)
                        (update :sleeps conj ms)
                        (update :mono-ns unchecked-add (* 1000000 (long ms))))))
     (when on-sleep (on-sleep ms))))

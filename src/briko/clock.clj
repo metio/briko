@@ -62,8 +62,14 @@
     "A monotonic count of nanoseconds from an arbitrary origin; only the
      difference between two readings of the same clock means anything.")
   (-sleep-ms [clock ms]
-    "Returns after ms milliseconds, ms an int from 0, or throws
-     InterruptedException when the thread is interrupted."))
+    "Returns after ms milliseconds, ms an int from 0 to `max-sleep-ms`,
+     or throws InterruptedException when the thread is interrupted."))
+
+(def max-sleep-ms
+  "The longest sleep `sleep!` takes, about 292 years: the most
+   milliseconds whose nanoseconds fit a long, so a clock can move its
+   monotonic counter by the whole sleep."
+  (quot Long/MAX_VALUE 1000000))
 
 (defrecord ^:private SystemClock []
   Clock
@@ -110,13 +116,14 @@
   (long (-mono-ns clock)))
 
 (defn sleep!
-  "Waits ms milliseconds on clock, ms an int from 0. An interrupted
+  "Waits ms milliseconds on clock, ms an int from 0 to `max-sleep-ms`;
+   a longer sleep is refused before it reaches the clock. An interrupted
    thread throws InterruptedException with its interrupt flag set, so a
    caller further up still sees it."
   [clock ms]
   (check-clock! clock)
-  (when-not (and (int? ms) (<= 0 (long ms)))
-    (refuse! "a sleep must be an int of milliseconds from 0"))
+  (when-not (and (int? ms) (<= 0 (long ms) (long max-sleep-ms)))
+    (refuse! (str "a sleep must be an int of milliseconds from 0 to " max-sleep-ms)))
   (try
     (-sleep-ms clock (long ms))
     (catch InterruptedException e

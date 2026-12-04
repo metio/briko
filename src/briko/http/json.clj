@@ -95,10 +95,10 @@
    - :json, options of `briko.json/parse-bytes`: {:keys :keyword}, with
      :max-bytes that of the request unless given.
    - :retry-pauses-ms, the pause before each repeat of a transient
-     answer; its length is how many repeats a request gets, at most 10:
-     [2000 10000].
+     answer, each an int from 0 to `briko.clock/max-sleep-ms`; its length
+     is how many repeats a request gets, at most 10: [2000 10000].
    - :max-wait-ms, the longest wait a server may ask for and still be
-     waited for: 60 s.
+     waited for, an int from 0 to `briko.clock/max-sleep-ms`: 60 s.
    - :clock, the briko.clock `Clock` to wait and measure on, or nil for
      `briko.clock/system`: nil.
 
@@ -122,17 +122,18 @@
    :max-pages 100
    :idempotent? false})
 
-(defn- non-negative-int?
-  "Whether x is an int from 0."
+(defn- sleep-length?
+  "Whether x is an int from 0 to `briko.clock/max-sleep-ms`, a length
+   `briko.clock/sleep!` takes."
   [x]
-  (and (int? x) (<= 0 (long x))))
+  (and (int? x) (<= 0 (long x) (long clock/max-sleep-ms))))
 
 (def ^:private option-checks
   "key -> [valid? description] for the options of this namespace."
   {:json [(fn [x] (or (nil? x) (map? x))) "nil or a map of briko.json options"]
-   :retry-pauses-ms [(fn [x] (and (vector? x) (<= (count x) 10) (every? non-negative-int? x)))
-                     "a vector of at most 10 ints from 0"]
-   :max-wait-ms [non-negative-int? "an int from 0"]
+   :retry-pauses-ms [(fn [x] (and (vector? x) (<= (count x) 10) (every? sleep-length? x)))
+                     (str "a vector of at most 10 ints from 0 to " clock/max-sleep-ms)]
+   :max-wait-ms [sleep-length? (str "an int from 0 to " clock/max-sleep-ms)]
    :clock [(fn [x] (or (nil? x) (clock/clock? x))) "nil or a briko.clock/Clock"]
    :items [ifn? "a function"]
    :page-param [(fn [x] (or (nil? x) (and (string? x) (not (str/blank? x))))) "nil or a non-blank string"]
@@ -193,19 +194,33 @@
     (try (.toEpochMilli (.toInstant (ZonedDateTime/parse ^String s DateTimeFormatter/RFC_1123_DATE_TIME)))
          (catch Exception _ nil))))
 
+(defn- until-ms
+  "The milliseconds from now-ms to at-ms, both epoch milliseconds, held
+   within Long/MIN_VALUE and Long/MAX_VALUE."
+  ^long [at-ms now-ms]
+  (let [at (long at-ms)
+        now (long now-ms)
+        d (unchecked-subtract at now)]
+    ;; The difference overflowed when the operands' signs differ and the
+    ;; result's sign is not the minuend's.
+    (if (neg? (bit-and (bit-xor at now) (bit-xor at d)))
+      (if (neg? at) Long/MIN_VALUE Long/MAX_VALUE)
+      d)))
+
 (defn rate-wait-ms
   "The milliseconds a server asks for before the next request, read from
    headers, a map from lower-cased name to a vector of values, at now-ms,
    the epoch milliseconds: the longer of Retry-After (seconds or an HTTP
    date) and, once X-RateLimit-Remaining is 0, the time until
    X-RateLimit-Reset (epoch seconds). 0 when the headers ask for no wait
-   or name it in a form not read here."
+   or name it in a form not read here; Long/MAX_VALUE when the wait is
+   longer than a long holds."
   [headers now-ms]
   (let [retry (header headers "retry-after")
         retry-ms (or (some-> (seconds retry) (* 1000))
-                     (some-> (http-date-ms retry) (- (long now-ms))))
+                     (some-> (http-date-ms retry) (until-ms now-ms)))
         reset-ms (when (= "0" (header headers "x-ratelimit-remaining"))
-                   (some-> (seconds (header headers "x-ratelimit-reset")) (* 1000) (- (long now-ms))))]
+                   (some-> (seconds (header headers "x-ratelimit-reset")) (* 1000) (until-ms now-ms)))]
     (max 0 (long (or retry-ms 0)) (long (or reset-ms 0)))))
 
 (defn- rate-limited?
