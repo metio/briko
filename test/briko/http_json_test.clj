@@ -87,11 +87,22 @@
                 {:retry-pauses-ms [-1]}
                 {:retry-pauses-ms (vec (repeat 11 0))}
                 {:retry-pauses-ms '(1)}
+                {:retry-pauses-ms [9223372036855]}
+                {:retry-pauses-ms [1 Long/MAX_VALUE]}
                 {:max-wait-ms -1}
+                {:max-wait-ms 9223372036855}
+                {:max-wait-ms Long/MAX_VALUE}
                 {:clock :now}
                 {:json []}]]
     (is (= ::hjson/invalid-options (refusal #(get-json (answering {}) "/x" opts))) (pr-str opts)))
   (is (= ::hjson/invalid-options (refusal #(hjson/get-json (str base "/x") [])))))
+
+(deftest the-longest-pause-and-wait-a-clock-can-sleep-are-accepted
+  (let [most 9223372036854
+        t (fake/transport [[[:get (str base "/x")] (fake/in-turn {:status 503} {:body "1"})]])
+        clock (fake/clock)]
+    (is (= 1 (hjson/get-json (str base "/x") {:transport t :clock clock :retry-pauses-ms [most] :max-wait-ms most})))
+    (is (= [most] (fake/sleeps clock)))))
 
 (deftest unknown-request-options-are-refused-by-briko-http
   (is (= ::http/invalid-options (refusal #(get-json (answering {}) "/x" {:retries 3})))))
@@ -247,6 +258,41 @@
                                 [{"x-ratelimit-remaining" ["0"]} 0]
                                 [{"retry-after" ["10"] "x-ratelimit-remaining" ["0"] "x-ratelimit-reset" ["1445412540"]} 60000]]]
       (is (= expected (hjson/rate-wait-ms headers now)) (pr-str headers)))))
+
+(deftest a-rate-wait-beyond-a-long-is-the-longest-long
+  (let [date {"retry-after" ["Wed, 21 Oct 2015 07:28:00 GMT"]}
+        reset {"x-ratelimit-remaining" ["0"] "x-ratelimit-reset" ["1700000000"]}
+        small-reset {"x-ratelimit-remaining" ["0"] "x-ratelimit-reset" ["10"]}
+        far-date {"retry-after" ["Fri, 31 Dec 9999 23:59:59 GMT"]}
+        far-reset {"x-ratelimit-remaining" ["0"] "x-ratelimit-reset" ["999999999999"]}]
+    (doseq [[headers now expected] [[date -9223370591442295806 (dec Long/MAX_VALUE)]
+                                    [date -9223370591442295807 Long/MAX_VALUE]
+                                    [date -9223370591442295808 Long/MAX_VALUE]
+                                    [date Long/MIN_VALUE Long/MAX_VALUE]
+                                    [reset -9223370336854775806 (dec Long/MAX_VALUE)]
+                                    [reset -9223370336854775807 Long/MAX_VALUE]
+                                    [reset -9223370336854775808 Long/MAX_VALUE]
+                                    [small-reset -9223372036854765807 Long/MAX_VALUE]
+                                    [small-reset Long/MIN_VALUE Long/MAX_VALUE]
+                                    [far-date Long/MIN_VALUE Long/MAX_VALUE]
+                                    [far-reset Long/MIN_VALUE Long/MAX_VALUE]
+                                    [(merge date reset) Long/MIN_VALUE Long/MAX_VALUE]]]
+      (is (= expected (hjson/rate-wait-ms headers now)) (pr-str [headers now])))))
+
+(deftest a-rate-wait-before-a-long-is-no-wait
+  (let [ancient {"retry-after" ["Mon, 01 Jan 0001 00:00:00 GMT"]}]
+    (doseq [now [9223309901257975807 9223309901257975808 9223309901257975809 (dec Long/MAX_VALUE) Long/MAX_VALUE]]
+      (is (zero? (hjson/rate-wait-ms ancient now)) (pr-str now)))
+    (is (zero? (hjson/rate-wait-ms {"x-ratelimit-remaining" ["0"] "x-ratelimit-reset" ["0"]} Long/MAX_VALUE)))
+    (is (zero? (hjson/rate-wait-ms {"retry-after" ["0"]} Long/MIN_VALUE)))))
+
+(deftest a-wall-clock-at-the-smallest-reading-is-refused-as-a-rate-limit
+  (let [t (answering {:status 429 :headers {"X-RateLimit-Remaining" "0" "X-RateLimit-Reset" "10"}})
+        clock (cfake/clock {:wall-ms Long/MIN_VALUE})
+        e (caught #(hjson/get-json (str base "/x") {:transport t :clock clock}))]
+    (is (= ::hjson/rate-limited (:type (ex-data e))))
+    (is (= Long/MAX_VALUE (:wait-ms (ex-data e))))
+    (is (empty? (cfake/sleeps clock)))))
 
 ;; Paging
 

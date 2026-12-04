@@ -83,10 +83,15 @@
 
 (deftest a-rate-wait-is-never-negative-and-never-throws
   (holds? 500
-          (prop/for-all [retry (gen/one-of [gen/string-ascii (gen/fmap str gen/large-integer)])
+          (prop/for-all [retry (gen/one-of [gen/string-ascii (gen/fmap str gen/large-integer)
+                                            (gen/elements ["Mon, 01 Jan 0001 00:00:00 GMT" "Wed, 21 Oct 2015 07:28:00 GMT"
+                                                           "Fri, 31 Dec 9999 23:59:59 GMT" "999999999999"])])
                          remaining (gen/elements ["0" "1" "" "x"])
-                         reset (gen/one-of [gen/string-ascii (gen/fmap str gen/large-integer)])
-                         now (gen/choose 0 4102444800000)]
+                         reset (gen/one-of [gen/string-ascii (gen/fmap str gen/large-integer)
+                                            (gen/elements ["0" "999999999999"])])
+                         now (gen/one-of [(gen/choose 0 4102444800000)
+                                          gen/large-integer
+                                          (gen/elements [Long/MIN_VALUE (inc Long/MIN_VALUE) -1 (dec Long/MAX_VALUE) Long/MAX_VALUE])])]
             (let [w (hjson/rate-wait-ms {"retry-after" [retry]
                                          "x-ratelimit-remaining" [remaining]
                                          "x-ratelimit-reset" [reset]}

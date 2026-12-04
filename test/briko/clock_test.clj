@@ -38,6 +38,49 @@
     (is (clock/expired? d))
     (is (zero? (clock/remaining-ms d)))))
 
+(defn- recording-clock
+  "A Clock whose sleeps return at once and are conj'd onto the atom
+   sleeps."
+  [sleeps]
+  (reify clock/Clock
+    (-wall-ms [_] 0)
+    (-mono-ns [_] 0)
+    (-sleep-ms [_ ms] (swap! sleeps conj ms))))
+
+(deftest the-longest-sleep-is-whole-nanoseconds-of-a-long
+  (is (= 9223372036854 clock/max-sleep-ms))
+  (is (= (quot Long/MAX_VALUE 1000000) clock/max-sleep-ms)))
+
+(deftest the-longest-sleep-reaches-the-clock-and-one-more-is-refused
+  (let [most 9223372036854
+        sleeps (atom [])
+        c (recording-clock sleeps)]
+    (is (= :no-refusal (refusal #(clock/sleep! c most))))
+    (is (= :no-refusal (refusal #(clock/sleep! c (dec most)))))
+    (doseq [ms [(inc most) (+ most 2) (* 2 most) (dec Long/MAX_VALUE) Long/MAX_VALUE]]
+      (is (= ::clock/invalid-arguments (refusal #(clock/sleep! c ms))) (pr-str ms))
+      (is (= ::clock/invalid-arguments (refusal #(clock/sleep! clock/system ms))) (pr-str ms))
+      (is (= ::clock/invalid-arguments (refusal #(clock/sleep! (fake/clock) ms))) (pr-str ms)))
+    (is (= [most (dec most)] @sleeps) "a refused sleep never reaches the clock")))
+
+(deftest a-sleep-on-the-fake-is-taken-or-refused-with-a-type-of-this-namespace
+  (holds? 300
+          (prop/for-all [wall (gen/one-of [gen/large-integer
+                                           (gen/elements [Long/MIN_VALUE -1 0 1 Long/MAX_VALUE
+                                                          (dec Long/MAX_VALUE) (- Long/MAX_VALUE 9223372036854)
+                                                          9223363240761753601])])
+                         ms (gen/one-of [gen/large-integer
+                                         (gen/elements [0 1 9223372036853 9223372036854 9223372036855
+                                                        8796093022208 Long/MAX_VALUE])])]
+            (let [c (fake/clock {:wall-ms wall})]
+              (try (clock/sleep! c ms)
+                   (and (<= 0 ms 9223372036854)
+                        (= (min Long/MAX_VALUE (+' wall ms)) (clock/wall-ms c)))
+                   (catch clojure.lang.ExceptionInfo e
+                     (and (clock/refusal? e)
+                          (not (<= 0 ms 9223372036854))
+                          (= wall (clock/wall-ms c)))))))))
+
 (deftest an-interrupted-sleep-throws-and-keeps-the-flag
   (doseq [c [clock/system (fake/clock)]]
     (.interrupt (Thread/currentThread))
