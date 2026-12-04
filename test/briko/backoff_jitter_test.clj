@@ -82,6 +82,20 @@
       (is (= ::backoff/invalid-options (refusal #(backoff/jittered p bad (fake/random [0.0])))) (pr-str bad)))
     (is (= ::random/invalid-arguments (refusal #(backoff/jittered p 1000 "random"))))))
 
+(deftest full-jitter-of-the-longest-wait-draws-from-zero-to-all-of-it
+  (let [p (backoff/policy {:jitter 100 :first-ms 0})
+        longest Integer/MAX_VALUE]
+    (testing "the smallest draw keeps the whole wait"
+      (is (= longest (backoff/jittered p longest (fake/random [0.0])))))
+    (testing "the largest draws cut the whole wait"
+      (is (zero? (backoff/jittered p longest (fake/random [(- 1.0 (/ 1.0 0x40000000)) 0.5])))))
+    (testing "the cut is drawn as an even part below 2^31 and a last bit"
+      (let [r (fake/random [0.5 0.0])]
+        (is (= (- longest 0x40000000) (backoff/jittered p longest r)))
+        (is (= [[0x40000000 0x20000000] [2 0]] (fake/draws r)))))
+    (testing "the system random stays within the wait"
+      (is (every? #(<= 0 % longest) (repeatedly 200 #(backoff/jittered p longest)))))))
+
 (deftest the-system-random-stays-within-the-share
   (let [p (backoff/policy {:jitter 30})
         waits (repeatedly 2000 #(backoff/jittered p 1000))]
@@ -90,8 +104,10 @@
 
 (deftest jittered-waits-stay-within-their-bounds
   (holds? 300
-          (prop/for-all [wait (gen/large-integer* {:min 0 :max Integer/MAX_VALUE})
-                         jitter (gen/large-integer* {:min 0 :max 100})
+          (prop/for-all [wait (gen/one-of [(gen/large-integer* {:min 0 :max Integer/MAX_VALUE})
+                                           (gen/elements [0 1 99 100 (dec Integer/MAX_VALUE) Integer/MAX_VALUE])])
+                         jitter (gen/one-of [(gen/large-integer* {:min 0 :max 100})
+                                             (gen/elements [0 1 99 100])])
                          fraction (gen/double* {:min 0.0 :max 0.9999 :NaN? false :infinite? false})]
             (let [p (backoff/policy {:jitter jitter :first-ms 0})
                   w (backoff/jittered p wait (fake/random [fraction]))]
@@ -113,6 +129,14 @@
   (let [[sleeps] (supervised-waits 5 {:first-ms 1000 :factor 2 :max-ms 4000 :jitter 100
                                       :random (fake/random [0.9999 0.0])})]
     (is (= [0 2000 0 4000] sleeps))))
+
+(deftest supervise-jitters-the-longest-wait-fully
+  (let [[sleeps] (supervised-waits 3 {:first-ms Integer/MAX_VALUE :max-ms Integer/MAX_VALUE :jitter 100
+                                      :random (fake/random [0.0])})]
+    (is (= [Integer/MAX_VALUE Integer/MAX_VALUE] sleeps)))
+  (let [[sleeps] (supervised-waits 3 {:first-ms 3000000 :factor 1000 :max-ms Integer/MAX_VALUE :jitter 100
+                                      :random (fake/random [0.5])})]
+    (is (= [1500000 (- Integer/MAX_VALUE 0x40000000 1)] sleeps) "a wait capped at :max-ms")))
 
 (deftest supervise-refuses-what-is-not-a-random
   (is (= ::random/invalid-arguments
