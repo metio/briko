@@ -62,7 +62,10 @@
    - :readers, a map from tag symbol to reader function: none, so every
      tagged literal is refused.
    - :one-form?, whether the text holds exactly one form: true.
-   - :expect, a predicate every form must satisfy: none."
+   - :expect, a predicate every form must satisfy, or nil: none. It is
+     anything Clojure calls with one argument and that answers for any
+     form, such as a function, a set, a map or a keyword; a vector is
+     refused, because calling one with a form throws."
   {:max-bytes 1048576
    :max-depth 64
    :max-number-chars 100
@@ -106,7 +109,7 @@
    :readers [(fn [m] (and (map? m) (every? (fn [[k v]] (and (symbol? k) (ifn? v))) m)))
              "a map from tag symbol to function"]
    :one-form? [boolean? "a boolean"]
-   :expect [(fn [p] (or (nil? p) (ifn? p))) "nil or a predicate"]})
+   :expect [(fn [p] (or (nil? p) (and (ifn? p) (not (vector? p))))) "nil or a predicate other than a vector"]})
 
 (defn- options
   "opts merged over `defaults`. Refuses opts that are not a map, an

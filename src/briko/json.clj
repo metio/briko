@@ -73,7 +73,10 @@
      last one winning: false.
    - :one-value?, whether the text holds exactly one value: true. With
      false a read returns a vector of every value, as of JSON Lines.
-   - :expect, a predicate every value must satisfy: none."
+   - :expect, a predicate every value must satisfy, or nil: none. It is
+     anything Clojure calls with one argument and that answers for any
+     value, such as a function, a set, a map or a keyword; a vector is
+     refused, because calling one with a value throws."
   {:max-bytes 1048576
    :max-depth 64
    :max-number-chars 100
@@ -197,7 +200,7 @@
    :keys [keys-option? ":string, :keyword, a set of strings or a function"]
    :allow-duplicate-keys? [boolean? "a boolean"]
    :one-value? [boolean? "a boolean"]
-   :expect [(fn [p] (or (nil? p) (ifn? p))) "nil or a predicate"]
+   :expect [(fn [p] (or (nil? p) (and (ifn? p) (not (vector? p))))) "nil or a predicate other than a vector"]
    :pretty? [boolean? "a boolean"]
    :indent [(fn [n] (or (nil? n) (and (int? n) (<= 0 (long n) (long max-indent)))))
             (str "nil or an int from 0 to " max-indent)]

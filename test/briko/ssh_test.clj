@@ -41,6 +41,11 @@
                         {:quiet? true :config "/home/u/.ssh/config" :port 2222 :connect-timeout-s 10
                          :server-alive-interval-s 0 :server-alive-count-max 4 :multiplex? true}))))
 
+(deftest an-unknown-remote-shell-is-refused-typed
+  (doseq [shell [:bash nil "posix" 1]]
+    (is (= ::ssh/invalid-options (refusal #(ssh/remote-command ["ls"] shell))) (pr-str shell)))
+  (is (= ::ssh/invalid-options (refusal #(ssh/remote-command [] :bash))) "the shell is checked first"))
+
 (deftest the-remote-command-is-quoted-for-the-remote-shell
   (is (= "cat '/etc/a b' '$(id)' ';' 'it'\\''s'" (ssh/remote-command ["cat" "/etc/a b" "$(id)" ";" "it's"] :posix)))
   (is (= "'FOO=bar' id" (ssh/remote-command ["FOO=bar" "id"] :posix)) "the remote shell runs the first word as the command")

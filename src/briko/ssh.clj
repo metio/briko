@@ -140,9 +140,12 @@
    non-empty sequential collection of words: each word quoted for
    shell (:posix by `briko.shell/command-line`, :fish by
    `briko.shell/quote-fish`), joined by spaces. Refuses an empty or
-   non-sequential remote-argv with ::invalid-command; a word briko.shell
-   refuses is refused with ::briko.shell/invalid-word."
+   non-sequential remote-argv with ::invalid-command, a shell other than
+   :posix or :fish with ::invalid-options, and a word briko.shell
+   refuses with ::briko.shell/invalid-word."
   [remote-argv shell]
+  (when-not (contains? #{:posix :fish} shell)
+    (refuse! ::invalid-options "the remote shell must be :posix or :fish" {:option :remote-shell}))
   (when-not (and (sequential? remote-argv) (seq remote-argv))
     (refuse! ::invalid-command "the remote command must be a non-empty sequential collection of words" {}))
   (case shell

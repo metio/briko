@@ -105,6 +105,13 @@
       (is (= ["/etc/xdg"] (paths/config-dirs (env {"XDG_CONFIG_DIRS" value}))))
       (is (= ["/usr/local/share" "/usr/share"] (paths/data-dirs (env {"XDG_DATA_DIRS" value})))))))
 
+(deftest a-vector-is-no-environment-function
+  (doseq [k [:getenv :getprop]
+          v [[] ["/home/a"]]]
+    (is (= ::paths/invalid-options (refusal #(paths/config-home {k v}))) (pr-str [k v])))
+  (testing "negative control: a map of variables serves as :getenv"
+    (is (= "/x/conf" (paths/config-home {:getenv {"XDG_CONFIG_HOME" "/x/conf"}})))))
+
 (deftest unknown-options-are-refused
   (is (= ::paths/invalid-options (refusal #(paths/config-home {:get-env identity}))))
   (is (= ::paths/invalid-options (refusal #(paths/config-home {:getenv "x"}))))
