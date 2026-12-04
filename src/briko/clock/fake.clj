@@ -20,6 +20,12 @@
    thread throws InterruptedException and clears the flag, as
    Thread/sleep does, so interrupt handling is tested too.
 
+   The wall clock never wraps: an advance or a sleep that would carry it
+   past Long/MAX_VALUE is refused, and so is a sleep longer than
+   Long/MAX_VALUE / 10^6 ms, the most nanoseconds the monotonic counter
+   can move by at once; a refused move leaves the clock as it was. The
+   monotonic counter wraps, as System/nanoTime does.
+
    With :tick-ns, every monotonic reading moves the counter forward by
    that many nanoseconds after it was read, so code that polls the
    counter between real waits still sees time pass.
@@ -48,6 +54,19 @@
   [e]
   (contains? refusal-types (:type (ex-data e))))
 
+(def ^:private max-move-ms
+  "The longest sleep or advance in milliseconds whose nanoseconds fit a
+   long."
+  (quot Long/MAX_VALUE 1000000))
+
+(defn- add-wall
+  "wall-ms moved forward by ms, refused when it would pass
+   Long/MAX_VALUE."
+  ^long [wall-ms ms]
+  (when (< (- Long/MAX_VALUE (long ms)) (long wall-ms))
+    (refuse! "the move would carry the wall clock past Long/MAX_VALUE"))
+  (+ (long wall-ms) (long ms)))
+
 (defrecord ^:private FakeClock [state on-sleep tick-ns]
   clock/Clock
   (-wall-ms [_] (:wall-ms @state))
@@ -57,10 +76,12 @@
   (-sleep-ms [_ ms]
     (when (Thread/interrupted)
       (throw (InterruptedException. "sleep interrupted")))
+    (when (< (long max-move-ms) (long ms))
+      (refuse! (str "a sleep on the fake clock must be at most " max-move-ms " ms")))
     (swap! state (fn [s]
                    (-> s
+                       (update :wall-ms add-wall ms)
                        (update :sleeps conj ms)
-                       (update :wall-ms + (long ms))
                        (update :mono-ns unchecked-add (* 1000000 (long ms))))))
     (when on-sleep (on-sleep ms))))
 
@@ -113,14 +134,14 @@
   (swap! (:state c) (fn [s]
                       (-> s
                           (update :mono-ns unchecked-add (long ns))
-                          (update :wall-ms + (quot (long ns) 1000000)))))
+                          (update :wall-ms add-wall (quot (long ns) 1000000)))))
   nil)
 
 (defn advance!
   "Moves both readings of c forward by ms milliseconds, an int from 0.
    Returns nil."
   [c ms]
-  (when-not (and (int? ms) (<= 0 (long ms) (quot Long/MAX_VALUE 1000000)))
+  (when-not (and (int? ms) (<= 0 (long ms) (long max-move-ms)))
     (refuse! "an advance must be an int of milliseconds from 0"))
   (advance-ns! c (* 1000000 (long ms))))
 

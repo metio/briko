@@ -177,6 +177,17 @@
     (is (= {:a ["(0 1 2 3…"]} (text/printable-data {:a [(range)]} (constantly 9) 1))
         "an endless sequence is bounded")))
 
+(deftest printable-data-returns-for-endless-sequences-within-max-depth
+  (doseq [[data max-depth] [[[(range)] 1] [(range) 0] [(range) 1] [(range) 3]
+                            [{:a (repeat "x")} 4] [[(iterate inc 0)] 2]]]
+    (let [out (deref (future (text/printable-data data (constantly 12) max-depth)) 5000 ::timeout)]
+      (is (not= ::timeout out) (str "max-depth " max-depth))))
+  (is (= ["(0 1 2 3 4…"] (text/printable-data [(range)] (constantly 11) 1)))
+  (testing "negative control: a finite lazy sequence within the bound is walked"
+    (is (= ["a" "b"] (text/printable-data (map identity ["a" "b"]) (constantly 5) 1)))
+    (is (= text/max-sequence-items
+           (count (text/printable-data (range text/max-sequence-items) (constantly 5) 1))))))
+
 (deftest paint-wraps-in-sgr
   (is (= (str esc "[1;31mfailed" esc "[0m") (text/paint "failed" "1;31")))
   (is (= (str esc "[32m42" esc "[0m") (text/paint 42 "32"))))
@@ -187,6 +198,9 @@
     (is (= ::text/invalid-width (refusal #(text/elide "x" bad))) (pr-str bad))
     (is (= ::text/invalid-width (refusal #(text/wrap "x" bad))) (pr-str bad))
     (is (= ::text/invalid-width (refusal #(text/printable-data {} (constantly 1) bad))) (pr-str bad)))
+  (doseq [bad [-1 (inc text/max-pad-width) Integer/MAX_VALUE]]
+    (is (= ::text/invalid-width (refusal #(text/pad "a" bad))) (pr-str bad)))
+  (is (= text/max-pad-width (count (text/pad "a" text/max-pad-width))) "the bound itself pads")
   (is (= ::text/invalid-width (refusal #(text/printable-data {:a "x"} (constantly nil) 3))))
   (doseq [bad [nil [] [["A"]] [["A" :a :b]] [["A" "not-a-fn"]] {:a :b}]]
     (is (= ::text/invalid-columns (refusal #(text/table bad [{:a 1}]))) (pr-str bad)))

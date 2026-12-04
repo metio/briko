@@ -79,6 +79,23 @@
     (is (= 800 (clock/wall-ms c)))
     (is (= 800000000 (clock/mono-ns c)))))
 
+(deftest a-fake-refuses-a-move-past-the-largest-wall-clock-reading
+  (let [c (fake/clock {:wall-ms Long/MAX_VALUE :mono-ns 7})]
+    (is (= ::fake/invalid-script (refusal #(fake/advance! c 1))))
+    (is (= ::fake/invalid-script (refusal #(fake/advance-ns! c 1000000))))
+    (is (= ::fake/invalid-script (refusal #(clock/sleep! c 1))))
+    (is (= Long/MAX_VALUE (clock/wall-ms c)) "a refused move leaves the clock as it was")
+    (is (= [] (fake/sleeps c)))
+    (is (= :no-refusal (refusal #(fake/advance-ns! c 999999))) "less than a millisecond leaves the wall clock where it is"))
+  (let [c (fake/clock)
+        most (quot Long/MAX_VALUE 1000000)]
+    (is (= ::fake/invalid-script (refusal #(clock/sleep! c (inc most)))))
+    (is (= ::fake/invalid-script (refusal #(clock/sleep! c Long/MAX_VALUE))))
+    (is (= :no-refusal (refusal #(clock/sleep! c most))) "the longest sleep is taken")
+    (is (= [most] (fake/sleeps c)))
+    (is (= ::fake/invalid-script (refusal #(fake/advance! (fake/clock {:wall-ms (- Long/MAX_VALUE 5)}) 6))))
+    (is (= :no-refusal (refusal #(fake/advance! (fake/clock {:wall-ms (- Long/MAX_VALUE 5)}) 5))))))
+
 (deftest a-fake-refuses-what-it-cannot-use
   (doseq [opts [[:a] {:other 1} {:wall-ms 1.5} {:mono-ns "0"} {:tick-ns -1} {:on-sleep 5}]]
     (is (= ::fake/invalid-script (refusal #(fake/clock opts))) (pr-str opts)))
