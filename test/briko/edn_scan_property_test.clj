@@ -93,7 +93,7 @@
       (is (not (#'edn/screened? text 5 screen)))
       (is (#'edn/screened? text 6 screen))
       (is (not (#'edn/screened? (str text "#t 1") 64 screen)))
-      (is (not (#'edn/screened? (str text (apply str (repeat 101 "1"))) 64 screen)))
+      (is (not (#'edn/screened? (str text (str/join (repeat 101 "1"))) 64 screen)))
       (is (not (#'edn/screened? (str text "\"never closed") 64 screen))))))
 
 (deftest the-scan-agrees-with-the-reference-on-arbitrary-text
@@ -118,7 +118,7 @@
   (testing "number literals around the limit, signed, with a surrogate or a digit outside the plane"
     (doseq [limit [1 2 3 100]
             text ["1" "12" "123" "+12" "-12" "+" "-" "-a" "1𝟎" "𝟎1" "1\uD83D" "٣٣"
-                  (apply str (repeat 100 "1")) (apply str (repeat 101 "1"))]
+                  (str/join (repeat 100 "1")) (str/join (repeat 101 "1"))]
             wrap [identity #(str "[" % "]") #(str "^:m " %) #(str "[#_ " % " 2]")]]
       (is (agree? (wrap text) {:max-number-chars limit}) (pr-str [limit (wrap text)]))))
   (testing "the largest limit the options accept"
@@ -129,4 +129,4 @@
   (testing "nesting exactly at and beyond the limit"
     (doseq [k [63 64 65]
             open ["[" "#{" "#t " "## " "^:m " "#:a{" "#_ "]]
-      (is (agree? (apply str (repeat k open)) {:readers {'t identity}}) (pr-str [k open])))))
+      (is (agree? (str/join (repeat k open)) {:readers {'t identity}}) (pr-str [k open])))))
