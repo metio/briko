@@ -140,6 +140,13 @@
   (is (= ::json/unexpected (refused "[1]" {:expect map?})))
   (is (= "an array" (:found (ex-data (thrown #(json/parse-string "[1]" {:expect map?})))))))
 
+(deftest a-vector-is-no-expect-predicate
+  (doseq [v [[] [1 2]]]
+    (is (= ::json/invalid-options (refused "1.0" {:expect v})) (pr-str v)))
+  (testing "negative control: a function and a set are predicates"
+    (is (= 1.0 (json/parse-string "1.0" {:expect number?})))
+    (is (= 1 (json/parse-string "1" {:expect #{1}})))))
+
 (deftest options-are-checked
   (is (= ::json/invalid-options (refused "1" {:bogus 1})))
   (is (= ::json/invalid-options (refused "1" {:pretty? true})) "a write option is unknown to a read")

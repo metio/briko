@@ -32,6 +32,9 @@
      :getprop  a function from a system property name to its value or
                nil; System/getProperty by default
 
+   A map from names to values serves as either function; a vector is
+   refused, because calling one with a name throws.
+
    `find-up` finds the nearest directory at or above a start that holds
    what a caller looks for, such as a project file, without climbing
    past a ceiling (the home directory by default) or into a directory
@@ -74,7 +77,7 @@
 
 (defn- env-options
   "opts merged over `defaults`, refused unless every key is in allowed
-   and :getenv and :getprop are functions."
+   and :getenv and :getprop are functions other than vectors."
   [opts allowed]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-options "the options must be a map" {}))
@@ -82,8 +85,9 @@
     (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
   (let [opts (merge defaults opts)]
     (doseq [k [:getenv :getprop]]
-      (when-not (ifn? (get opts k))
-        (refuse! ::invalid-options (str k " must be a function") {:option k})))
+      (let [f (get opts k)]
+        (when-not (and (ifn? f) (not (vector? f)))
+          (refuse! ::invalid-options (str k " must be a function") {:option k}))))
     opts))
 
 (def ^:private env-keys (set (keys defaults)))

@@ -61,6 +61,14 @@
         (is (= expected (edn/read-file (str file)))))
       (finally (fs/delete-tree dir)))))
 
+(deftest a-vector-is-no-expect-predicate
+  (doseq [v [[] [1 2]]]
+    (is (= ::edn/invalid-options (refused "a" {:expect v})) (pr-str v)))
+  (testing "negative control: a function, a set and a keyword are predicates"
+    (is (= 'a (edn/read-string "a" {:expect symbol?})))
+    (is (= 1 (edn/read-string "1" {:expect #{1 2}})))
+    (is (= {:a 1} (edn/read-string "{:a 1}" {:expect :a})))))
+
 (deftest options-are-checked
   (is (= ::edn/invalid-options (refused "1" {:max-byte 10})))
   (is (= ::edn/invalid-options (refused "1" {:reader {}})))
