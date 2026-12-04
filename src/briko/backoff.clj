@@ -131,6 +131,17 @@
   (let [p (checked p)]
     (map :wait-ms (rest (iterate (fn [{:keys [state]}] (next-delay p state 0)) {:state nil})))))
 
+(defn- cut
+  "A part of a wait drawn uniformly from 0 to most inclusive through
+   rnd, most a long from 1 to Integer/MAX_VALUE. `random/below` takes a
+   bound up to Integer/MAX_VALUE, one short of the 2^31 values from 0 to
+   Integer/MAX_VALUE, so that range is drawn as an even part below 2^31
+   and a last bit, which keeps it uniform."
+  ^long [rnd ^long most]
+  (if (< most Integer/MAX_VALUE)
+    (random/below rnd (inc most))
+    (+ (* 2 (random/below rnd 0x40000000)) (random/below rnd 2))))
+
 (defn jittered
   "wait-ms, an int of milliseconds from 0, shortened as the :jitter of
    policy p says: by a part drawn uniformly from 0 to :jitter percent of
@@ -146,7 +157,7 @@
      (let [most (quot (* (long wait-ms) (long jitter)) 100)]
        (if (zero? most)
          (long wait-ms)
-         (- (long wait-ms) (random/below rnd (inc most))))))))
+         (- (long wait-ms) (cut rnd most)))))))
 
 (def supervise-defaults
   "The options of `supervise!` beside the policy options of `defaults`.
