@@ -48,7 +48,8 @@
   (:import (java.io IOException InputStream PushbackReader StringReader)
            (java.math BigDecimal BigInteger)
            (java.text SimpleDateFormat)
-           (java.util Date Locale TimeZone UUID)))
+           (java.util Date Locale TimeZone UUID)
+           (java.util.regex Matcher)))
 
 (set! *warn-on-reflection* true)
 
@@ -243,6 +244,88 @@
   [max-depth]
   (refuse! ::too-deep (format "the input nests deeper than %d levels" max-depth) {:limit max-depth}))
 
+;; The skip and the screen
+;;
+;; Between two structural characters, most of a text is whitespace,
+;; comments, strings, character literals and tokens. While the frame on
+;; top of the stack is a collection, or there is none, such a form
+;; completes nothing, so the scan may pass over a whole run of them
+;; without looking at each. `skip-pattern` walks that run in one native
+;; match: babashka interprets a loop written here at a few microseconds
+;; per character, while java.util.regex runs compiled code on both
+;; runtimes.
+;;
+;; The pattern accepts only what the per-character scan passes over
+;; without a refusal, and stops at everything else, which the scan then
+;; reads one step at a time: a number literal that may be longer than the
+;; limit, a string never closed and a backslash at the end. Java's regex
+;; reads code points where the scan reads UTF-16 chars, so a number
+;; literal holding a surrogate or a character outside the Basic
+;; Multilingual Plane is left to the scan, and a digit outside that plane
+;; does not count as one, since the scan sees its high surrogate. Every
+;; quantifier is possessive and the alternatives start with disjoint
+;; characters, so the match never backtracks, its time is linear in what
+;; it walks, and its stack does not grow with the length of the text.
+;;
+;; Most texts never reach the per-character scan at all. A frame is
+;; pushed only at one of ( [ { ^ #, so a text holding at most :max-depth
+;; of them, wherever they are, cannot nest too deep. When, besides, the
+;; skip's alternatives together with the brackets, ^ and the dispatches
+;; #{ #_ #^ #: ## walk the whole text, it holds no tag and no number
+;; literal over the limit, and the scan would refuse nothing: that is
+;; `screened?`, two native passes over the text.
+
+(def ^:private token-char
+  "A character inside a token: neither whitespace nor terminating."
+  "[^\\p{javaWhitespace},\";^()\\[\\]{}\\\\]")
+
+(def ^:private bmp-digit
+  "A digit, as Character/isDigit decides for a UTF-16 char."
+  "[\\p{javaDigit}&&[\\x{0}-\\x{FFFF}]]")
+
+(defn- gap-or-atom
+  "The alternatives of whitespace, a comment, a closed string, a
+   character literal, a token other than a number literal, and a number
+   literal of at most max-number-chars chars holding only characters of
+   the Basic Multilingual Plane outside the surrogates."
+  [^long max-number-chars]
+  (str "[\\p{javaWhitespace},]++"
+       "|;[^\\n\\r]*+"
+       "|\"[^\"\\\\]*+(?:\\\\[\\s\\S][^\"\\\\]*+)*+\""
+       "|\\\\[\\s\\S]" token-char "*+"
+       ;; A token that is not a number literal, which # cannot start.
+       "|(?![+-]?" bmp-digit ")[^\\p{javaWhitespace},\";^()\\[\\]{}\\\\#]" token-char "*+"
+       ;; A number literal that ends within the limit.
+       "|(?=[+-]?" bmp-digit ")"
+       "[^\\p{javaWhitespace},\";^()\\[\\]{}\\\\\\x{D800}-\\x{DFFF}\\x{10000}-\\x{10FFFF}]{1,"
+       max-number-chars "}+(?!" token-char ")"))
+
+(defn- patterns
+  "The :skip pattern of a run the scan may pass over while a collection
+   or nothing is on top of the stack, and the :screen pattern of a text
+   the scan refuses nothing of when it holds few enough frames."
+  [^long max-number-chars]
+  (let [alternatives (gap-or-atom max-number-chars)]
+    {:skip (re-pattern (str "(?:" alternatives ")*+"))
+     :screen (re-pattern (str "(?:" alternatives "|[()\\[\\]{}^]|#[{_^:#])*+"))}))
+
+(def ^:private default-patterns (patterns (:max-number-chars defaults)))
+
+(defn- patterns-for
+  "The patterns for max-number-chars, built once for the default."
+  [^long max-number-chars]
+  (if (= max-number-chars (long (:max-number-chars defaults)))
+    default-patterns
+    (patterns max-number-chars)))
+
+(defn- screened?
+  "Whether s holds at most max-depth of the characters that push a frame
+   and the screen walks it to its end, so the scan refuses nothing."
+  [^String s ^long max-depth screen]
+  (and (<= (.length (.replaceAll (re-matcher #"[^(\[{^#]++" s) "")) max-depth)
+       (let [^Matcher m (re-matcher screen s)]
+         (and (.lookingAt m) (= (.end m) (.length s))))))
+
 (defn- scan!
   "Refuses text that nests deeper than :max-depth, holds a number literal
    longer than :max-number-chars or a tag :readers does not name. Linear
@@ -250,83 +333,104 @@
   [^String s {:keys [max-depth max-number-chars readers]}]
   (let [max-depth (long max-depth)
         max-number-chars (long max-number-chars)
-        n (.length s)
-        stack (int-array (inc (min max-depth n)))
-        depth (volatile! 0)
-        push! (fn [kind]
-                (let [d (long @depth)]
-                  (when (>= d max-depth)
-                    (too-deep! max-depth))
-                  (aset stack d (int kind))
-                  (vreset! depth (inc d))))
-        ;; A form ended: pop the prefixes it completes.
-        complete! (fn []
+        {:keys [skip screen]} (patterns-for max-number-chars)]
+    (when-not (screened? s max-depth screen)
+      (let [n (.length s)
+            stack (int-array (inc (min max-depth n)))
+            depth (volatile! 0)
+            push! (fn [kind]
                     (let [d (long @depth)]
-                      (when (pos? d)
-                        (let [top (aget stack (dec d))]
-                          (cond
-                            (= top form-prefix) (do (vreset! depth (dec d)) (recur))
-                            (= top discard) (vreset! depth (dec d))
-                            (= top two-forms) (aset stack (dec d) (int one-form))
-                            (= top one-form) (do (vreset! depth (dec d)) (recur))
-                            :else nil)))))
-        ;; A closing delimiter: drop the prefixes still waiting for a form
-        ;; (the reader refuses those) and the collection it closes.
-        close! (fn []
-                 (let [d (long @depth)]
-                   (when (pos? d)
-                     (let [top (aget stack (dec d))]
-                       (vreset! depth (dec d))
-                       (if (= top collection)
-                         (complete!)
-                         (recur))))))
-        ;; atom! returns the index after the token boxed, so the loop
-        ;; below coerces it to keep its index primitive.
-        atom! (fn [^long i]
-                (let [end (token-end s i)]
-                  (when (and (number-start? s i) (> (- end i) max-number-chars))
-                    (refuse! ::number-too-long
-                             (format "a number literal is longer than %d characters" max-number-chars)
-                             {:limit max-number-chars}))
-                  (complete!)
-                  end))]
-    (loop [i 0]
-      (when (< i n)
-        (let [c (.charAt s i)]
-          (cond
-            (whitespace? c) (recur (inc i))
-            (= c \;) (recur (line-end s i))
-            (= c \") (do (complete!) (recur (string-end s i)))
-            ;; A character literal: the character after the backslash,
-            ;; whatever it is, then the rest of the token.
-            (= c \\) (let [end (if (< (inc i) n) (token-end s (+ i 2)) (long n))]
-                       (complete!)
-                       (recur end))
-            (or (= c \() (= c \[) (= c \{)) (do (push! collection) (recur (inc i)))
-            (or (= c \)) (= c \]) (= c \})) (do (close!) (recur (inc i)))
-            (= c \^) (do (push! two-forms) (recur (inc i)))
-            (= c \#)
-            (if (< (inc i) n)
-              (let [d (.charAt s (inc i))]
-                (cond
-                  (= d \{) (do (push! collection) (recur (+ i 2)))
-                  (= d \_) (do (push! discard) (recur (+ i 2)))
-                  (or (= d \^) (= d \:)) (do (push! two-forms) (recur (+ i 2)))
-                  (= d \#) (do (push! form-prefix) (recur (+ i 2)))
-                  (Character/isLetter d)
-                  (let [end (token-end s (inc i))
-                        t (symbol (subs s (inc i) end))]
-                    (when-not (contains? readers t)
-                      (refuse! ::tag-refused (str "the input holds the tagged literal #" t
-                                                  ", and no reader is given for it")
-                               {:tag t}))
-                    (push! form-prefix)
-                    (recur end))
-                  ;; The reader refuses any other dispatch character here
-                  ;; and reads nothing after it.
-                  :else (recur (+ i 2))))
-              (recur (inc i)))
-            :else (recur (long (atom! i)))))))))
+                      (when (>= d max-depth)
+                        (too-deep! max-depth))
+                      (aset stack d (int kind))
+                      (vreset! depth (inc d))))
+            ;; A form ended: pop the prefixes it completes.
+            complete! (fn []
+                        (let [d (long @depth)]
+                          (when (pos? d)
+                            (let [top (aget stack (dec d))]
+                              (cond
+                                (= top form-prefix) (do (vreset! depth (dec d)) (recur))
+                                (= top discard) (vreset! depth (dec d))
+                                (= top two-forms) (aset stack (dec d) (int one-form))
+                                (= top one-form) (do (vreset! depth (dec d)) (recur))
+                                :else nil)))))
+            ;; A closing delimiter: drop the prefixes still waiting for a form
+            ;; (the reader refuses those) and the collection it closes.
+            close! (fn []
+                     (let [d (long @depth)]
+                       (when (pos? d)
+                         (let [top (aget stack (dec d))]
+                           (vreset! depth (dec d))
+                           (if (= top collection)
+                             (complete!)
+                             (recur))))))
+            ;; atom! returns the index after the token boxed, so the loop
+            ;; below coerces it to keep its index primitive.
+            atom! (fn [^long i]
+                    (let [end (token-end s i)]
+                      (when (and (number-start? s i) (> (- end i) max-number-chars))
+                        (refuse! ::number-too-long
+                                 (format "a number literal is longer than %d characters" max-number-chars)
+                                 {:limit max-number-chars}))
+                      (complete!)
+                      end))
+            ^Matcher m (re-matcher skip s)
+            ;; The index after the run `skip` walks from i when a form
+            ;; there completes nothing, else i.
+            skip-from (fn ^long [^long i]
+                        (let [d (long @depth)]
+                          (if (or (zero? d) (= collection (aget stack (dec d))))
+                            (do (.region m i n)
+                                (.lookingAt m)
+                                (.end m))
+                            i)))]
+        (loop [i 0]
+          (when (< i n)
+            (let [c (.charAt s i)]
+              (cond
+                (whitespace? c) (recur (let [j (long (skip-from i))] (if (> j i) j (inc i))))
+                (= c \;) (recur (line-end s i))
+                (= c \") (let [j (long (skip-from i))]
+                           (if (> j i)
+                             (recur j)
+                             (do (complete!) (recur (string-end s i)))))
+                ;; A character literal: the character after the backslash,
+                ;; whatever it is, then the rest of the token.
+                (= c \\) (let [j (long (skip-from i))]
+                           (if (> j i)
+                             (recur j)
+                             (let [end (if (< (inc i) n) (token-end s (+ i 2)) (long n))]
+                               (complete!)
+                               (recur end))))
+                (or (= c \() (= c \[) (= c \{)) (do (push! collection) (recur (inc i)))
+                (or (= c \)) (= c \]) (= c \})) (do (close!) (recur (inc i)))
+                (= c \^) (do (push! two-forms) (recur (inc i)))
+                (= c \#)
+                (if (< (inc i) n)
+                  (let [d (.charAt s (inc i))]
+                    (cond
+                      (= d \{) (do (push! collection) (recur (+ i 2)))
+                      (= d \_) (do (push! discard) (recur (+ i 2)))
+                      (or (= d \^) (= d \:)) (do (push! two-forms) (recur (+ i 2)))
+                      (= d \#) (do (push! form-prefix) (recur (+ i 2)))
+                      (Character/isLetter d)
+                      (let [end (token-end s (inc i))
+                            t (symbol (subs s (inc i) end))]
+                        (when-not (contains? readers t)
+                          (refuse! ::tag-refused (str "the input holds the tagged literal #" t
+                                                      ", and no reader is given for it")
+                                   {:tag t}))
+                        (push! form-prefix)
+                        (recur end))
+                      ;; The reader refuses any other dispatch character
+                      ;; here and reads nothing after it.
+                      :else (recur (+ i 2))))
+                  (recur (inc i)))
+                :else (let [j (long (skip-from i))]
+                        (if (> j i)
+                          (recur j)
+                          (recur (long (atom! i)))))))))))))
 
 ;; The read
 
