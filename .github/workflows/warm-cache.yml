@@ -8,6 +8,7 @@ on:
     paths:
       - "**/.breto.edn"
       - "**/breto.lock"
+      - "**/deps.edn"
       - .github/workflows/warm-cache.yml
   schedule:
     - cron: 17 3 * * *
@@ -19,7 +20,14 @@ permissions:
 jobs:
   warm:
     name: Warm
-    uses: metio/ci/.github/workflows/warm-cache.yml@4c9199e7b8e721e5d3e519c48debc382e5c75cce # 2026.12.1220427
+    uses: metio/ci/.github/workflows/warm-cache.yml@5a98471e629a47fe630ab51db4effe06c2675643 # 2026.12.4221721
     with:
       combinations: |
         [{"runs-on": "ubuntu-latest"}]
+  clojure:
+    # Saves the dependency cache of the Clojure pipeline on main, the only
+    # ref whose caches pull request and merge-queue runs can restore.
+    name: Clojure
+    uses: metio/ci/.github/workflows/clojure.yml@5a98471e629a47fe630ab51db4effe06c2675643 # 2026.12.4221721
+    with:
+      warm-only: true
