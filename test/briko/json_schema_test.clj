@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.json-schema-test
-  (:require [briko.json-schema :as js]
+  (:require [briko.json :as json]
+            [briko.json-schema :as js]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -103,6 +104,25 @@
   (testing "negative control: annotations, extension keys and the 2020-12 dialect are taken"
     (is (map? (js/compile {:$schema js/dialect :title "t" :description "d" :default 1 :examples [1] :format "email"
                            :$comment "c" :deprecated false :readOnly true :writeOnly false :x-mcp-header "Region"})))))
+
+(deftest a-count-beyond-a-long-is-refused-typed
+  (doseq [text ["{\"minLength\": 9223372036854775808}"
+                "{\"maxItems\": 99999999999999999999}"
+                "{\"properties\": {\"a\": {\"maxProperties\": 18446744073709551616}}}"]]
+    (is (= ::js/invalid-schema (:type (refusal #(js/compile (json/parse-string text))))) text))
+  (testing "negative control: the largest long is a count, and a bigint minimum is a number"
+    (is (= [] (keywords-of (json/parse-string "{\"maxLength\": 9223372036854775807}") "abc")))
+    (is (= [] (keywords-of (json/parse-string "{\"minimum\": -99999999999999999999}") 1)))))
+
+(deftest a-schema-nested-past-its-data-bound-is-refused-before-it-is-walked
+  (doseq [depth [1000 8000]]
+    (is (= ::js/invalid-schema (:type (refusal #(js/compile (reduce (fn [acc _] {"items" acc}) {} (range depth))))))
+        (str depth " levels of items")))
+  (is (= ::js/invalid-schema (:type (refusal #(js/compile {:const (reduce (fn [acc _] [acc]) [] (range 5000))}))))
+      "a deep keyword value is bounded too")
+  (testing "negative control: a deep const within the bound is taken"
+    (is (= [] (keywords-of {:const (reduce (fn [acc _] [acc]) [] (range 60))}
+                           (reduce (fn [acc _] [acc]) [] (range 60)))))))
 
 (deftest invalid-calls-are-refused
   (is (= ::js/invalid-arguments (:type (refusal #(js/errors {:type "string"} "x")))))

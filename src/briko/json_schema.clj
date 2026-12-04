@@ -28,7 +28,11 @@
    Validation is bounded: a schema nests at most :max-depth levels and
    holds at most :max-subschemas subschemas, and validation follows
    `$ref` at most :max-depth levels deep, so a schema cannot make
-   validation run without end.
+   validation run without end. Its data, keyword values such as `const`
+   and `enum` included, nests at most 2 × :max-depth + 64 levels, so a
+   deep schema is refused before any of it is walked. A count keyword
+   (`minLength`, `maxItems` and the like) is an integer from 0 to
+   Long/MAX_VALUE.
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
@@ -64,20 +68,32 @@
 
 (def ^:private type-names #{"null" "boolean" "object" "array" "number" "integer" "string"})
 
-(defn- stringify
-  "Schema `s` with every keyword map key written as its name, so a
-   schema given with keyword keys reads like one parsed from JSON."
-  [s]
-  (cond
-    (map? s) (into {} (map (fn [[k v]] [(if (keyword? k) (name k) k) (stringify v)])) s)
-    (sequential? s) (mapv stringify s)
-    :else s))
-
 (defn- invalid!
   "Throws the ::invalid-schema refusal at `path` with `message`."
   [path message]
   (throw (ex-info (str "invalid schema at " (if (seq path) (str/join "/" path) "the root") ": " message)
                   {:type ::invalid-schema :path path})))
+
+(defn- data-depth
+  "How many levels of data a schema checked with `max-depth` may nest:
+   each subschema level takes at most two (a keyword and a map or array
+   under it), and keyword values such as `const` get 64 more."
+  ^long [max-depth]
+  (+ 64 (* 2 (min (long max-depth) Integer/MAX_VALUE))))
+
+(defn- stringify
+  "Schema `s` with every keyword map key written as its name, so a
+   schema given with keyword keys reads like one parsed from JSON.
+   Refuses data nested deeper than `limit` levels with ::invalid-schema
+   before it recurses further, so the walk stays within the stack."
+  [s limit]
+  (when (neg? (long limit))
+    (invalid! [] "the schema's data nests too deep"))
+  (let [limit (dec (long limit))]
+    (cond
+      (map? s) (into {} (map (fn [[k v]] [(if (keyword? k) (name k) k) (stringify v limit)])) s)
+      (sequential? s) (mapv #(stringify % limit) s)
+      :else s)))
 
 (defn- json-type
   "The JSON Schema type name of a value."
@@ -120,9 +136,10 @@
     :else v))
 
 (defn- nat?
-  "Whether `x` is an integer of at least 0."
+  "Whether `x` is an integer from 0 to Long/MAX_VALUE, the counts the
+   checks compare as longs."
   [x]
-  (and (integer? x) (not (neg? (long x)))))
+  (and (integer? x) (<= 0 x Long/MAX_VALUE)))
 
 (defn- check-schema!
   "Refuses schema `s` at `path` (see the namespace doc), counting
@@ -138,7 +155,7 @@
     :else
     (let [sub (fn [x p] (check-schema! x p (inc (long depth)) seen defs opts))
           number! (fn [k] (when (and (contains? s k) (not (number? (get s k)))) (invalid! (conj path k) "must be a number")))
-          count! (fn [k] (when (and (contains? s k) (not (nat? (get s k)))) (invalid! (conj path k) "must be an integer of at least 0")))]
+          count! (fn [k] (when (and (contains? s k) (not (nat? (get s k)))) (invalid! (conj path k) "must be an integer from 0 to Long/MAX_VALUE")))]
       (doseq [k (keys s)
               :when (not (or (contains? keywords k) (str/starts-with? k "x-")))]
         (invalid! (conj path k) "this keyword is not supported, so the schema cannot be validated completely"))
@@ -202,7 +219,7 @@
    (let [opts (merge defaults opts)]
      (when-not (every? #(and (int? %) (pos? (long %))) (vals opts))
        (throw (ex-info "every bound must be a positive int" {:type ::invalid-arguments})))
-     (let [s (stringify schema)
+     (let [s (stringify schema (data-depth (:max-depth opts)))
            defs (if (map? s) (set (keys (get s "$defs"))) #{})]
        (check-schema! s [] 0 (volatile! 0) defs opts)
        {::schema s ::defs (when (map? s) (get s "$defs")) ::opts opts}))))
