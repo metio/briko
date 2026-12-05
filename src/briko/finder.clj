@@ -56,8 +56,9 @@
   (choose [finder rows opts]
     "Shows rows, a vector of printable one-line strings without tabs or
      with tabs only between columns, and returns the positions of the
-     rows the operator chose as a vector of ints, in the order the finder
-     reports them; [] when nothing was chosen. opts holds :multi?,
+     rows the operator chose as a vector of ints (Long, Integer, Short or
+     Byte; anything else is refused as ::invalid-reply), in the order the
+     finder reports them; [] when nothing was chosen. opts holds :multi?,
      whether several may be chosen, and :prompt, :query, :auto-select? and
      :preview as the namespace describes."))
 
@@ -314,7 +315,9 @@
                        (= (count positions) (count (distinct positions)))
                        (or multi? (<= (count positions) 1)))
           (refuse! ::invalid-reply "the finder answered positions it was not given" {}))
-        (mapv candidates positions)))))
+        ;; A vector invoked as a function refuses a Short or Byte key, which
+        ;; int? admits, so each position is read through nth as a long.
+        (mapv #(nth candidates (long %)) positions)))))
 
 (defn pick-one
   "The candidate the operator chose, or nil when nothing was chosen or
