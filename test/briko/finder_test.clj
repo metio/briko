@@ -101,6 +101,23 @@
       (is (= ::finder/invalid-reply (refusal #(finder/pick-one ["a" "b" "c"] (with f)))) (pr-str bad))))
   (is (= ["a" "b"] (finder/pick-many ["a" "b" "c"] (with (fake/finder [[0 1]]))))))
 
+(deftest a-boxed-position-maps-back-or-is-refused
+  (doseq [[answer one many] [[[(short 1)] "b" ["b"]]
+                             [[(byte 2)] "c" ["c"]]
+                             [[(int 0)] "a" ["a"]]
+                             [[1] "b" ["b"]]]]
+    (is (= one (finder/pick-one ["a" "b" "c"] (with (fake/finder [answer])))) (pr-str (map class answer)))
+    (is (= many (finder/pick-many ["a" "b" "c"] (with (fake/finder [answer])))) (pr-str (map class answer))))
+  (is (= ["c" "a"] (finder/pick-many ["a" "b" "c"] (with (fake/finder [[(short 2) (byte 0)]]))))
+      "a mixed answer keeps the finder's order")
+  (is (= "a" (finder/pick-one ["a" "b" "c"] (with (fake/finder [(fn [_] [(short 0)])]))))
+      "an answer function may return boxed positions")
+  (doseq [bad [[1N] [(bigint 0)] [(biginteger 1)] [(short 3)] [(byte -1)] [(short 1) 1] [(int 4)]]]
+    (is (= ::finder/invalid-reply (refusal #(finder/pick-one ["a" "b" "c"] (with (fake/finder [bad])))))
+        (pr-str (map class bad)))
+    (is (= ::finder/invalid-reply (refusal #(finder/pick-many ["a" "b" "c"] (with (fake/finder [bad])))))
+        (pr-str (map class bad)))))
+
 (deftest options-are-checked
   (doseq [bad [{:prompt 5} {:query :q} {:preview ["x"]} {:label "name"} {:finder :fzf} {:multi? true} {:colour "red"}]]
     (is (= ::finder/invalid-options (refusal #(finder/pick-one ["a"] (merge (with (fake/finder [])) bad)))) (pr-str bad)))
