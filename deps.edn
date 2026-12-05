@@ -12,7 +12,9 @@
  ;; used: babashka carries it and the JVM consumers declare it, so briko
  ;; itself needs it only for its tests. The jackson-core pin keeps the
  ;; resolution above GHSA-r7wm-3cxj-wff9 (patched in 2.21.4), which
- ;; cheshire 6.2.1 would otherwise resolve below.
+ ;; cheshire 6.2.1 would otherwise resolve below. briko.composite.bc signs
+ ;; the ML-DSA half of briko.composite with BouncyCastle, which a JVM or
+ ;; native-image consumer declares the same way; babashka uses openssl.
  :aliases
  {;; Native access lets briko.process create its pipes through mkfifo(3)
   ;; (briko.mkfifo), so the JVM suite exercises that path and babashka's
@@ -22,17 +24,20 @@
          :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
                       org.clojure/test.check {:mvn/version "1.1.3"}
                       cheshire/cheshire {:mvn/version "6.2.1"}
-                      com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}}
+                      com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}
+                      org.bouncycastle/bcprov-jdk18on {:mvn/version "1.87"}}
          :main-opts ["-m" "kaocha.runner"]}
   :dev {:extra-paths ["test" "dev"]
         :extra-deps {org.clojure/test.check {:mvn/version "1.1.3"}
                      cheshire/cheshire {:mvn/version "6.2.1"}
-                     com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}}}
+                     com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}
+                     org.bouncycastle/bcprov-jdk18on {:mvn/version "1.87"}}}
   :eastwood {:extra-paths ["test"]
              :extra-deps {jonase/eastwood {:mvn/version "1.4.3"}
                           org.clojure/test.check {:mvn/version "1.1.3"}
                           cheshire/cheshire {:mvn/version "6.2.1"}
-                          com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}}
+                          com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}
+                          org.bouncycastle/bcprov-jdk18on {:mvn/version "1.87"}}
              :main-opts ["-m" "eastwood.lint"
                          "{:source-paths [\"src\"] :test-paths [\"test\"]}"]}
   :splint {:extra-deps {io.github.noahtheduke/splint {:mvn/version "1.25.0"}}

@@ -26,7 +26,7 @@ Every namespace runs under babashka, on the JVM and in a GraalVM native image:
 
 - it uses only classes babashka exposes;
 - it compiles without reflection warnings, because a reflective call fails at run time in a native image;
-- it depends on nothing beyond Clojure, [babashka.fs](https://github.com/babashka/fs) and [babashka.process](https://github.com/babashka/process). babashka carries both built in; on the JVM they arrive through briko's `deps.edn`. `briko.json`, and `briko.mcp` through it, resolve [cheshire](https://github.com/dakrone/cheshire) when first called: babashka carries it, a JVM consumer declares it, and a native image requires `cheshire.core` and `cheshire.factory` where it is built.
+- it depends on nothing beyond Clojure, [babashka.fs](https://github.com/babashka/fs) and [babashka.process](https://github.com/babashka/process). babashka carries both built in; on the JVM they arrive through briko's `deps.edn`. `briko.json`, and `briko.mcp` through it, resolve [cheshire](https://github.com/dakrone/cheshire) when first called: babashka carries it, a JVM consumer declares it, and a native image requires `cheshire.core` and `cheshire.factory` where it is built. `briko.composite` signs the ML-DSA half of its signatures with [BouncyCastle](https://www.bouncycastle.org/) (`org.bouncycastle/bcprov-jdk18on`) on the JVM and in a native image, which the consumer declares and a native image requires as `briko.composite.bc` where it is built; babashka cannot load BouncyCastle and runs the `openssl` program, 3.5 or later, instead.
 
 A function that cannot do its job cleanly throws an `ex-info` whose data carries a stable `:type` keyword, so callers can branch on the failure without parsing messages.
 
@@ -284,6 +284,19 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 
 (sshsig/verify allowed-signers-text message-bytes armored-signature "alice" "my-app-event")
 ;; => true, false or :briko.sshsig/unsupported
+```
+
+- `briko.composite` signs and verifies RFC 10073 composite ML-DSA signatures on the row `id-MLDSA87-ECDSA-P384-SHA512` (OID 1.3.6.1.5.5.7.6.49): ML-DSA-87 and ECDSA P-384 both sign the RFC's message representative under the caller's context string, and a signature counts only when both halves verify. Keys and signatures are the RFC's raw encodings: a 2689-byte public key, a 96-byte private key and a signature of 4635 to 4731 bytes. A scheme is a value the caller names, never a tag read from input. The ECDSA half and the SHA-512 pre-hash run on the JDK, which draws each ECDSA nonce from a `SecureRandom`; the ML-DSA half runs on BouncyCastle (`:bouncycastle`, the JVM and native images) or the `openssl` program (`:openssl`, babashka), so the two halves never share an implementation. The ECDSA half must be exact DER. `verify` answers false for every malformed input. `generate-key` makes both halves together, `public-key` derives the public key of a private one, `fingerprint` is the hex SHA-256 of the raw public key, and a key file is a PEM `PRIVATE KEY` (PKCS#8, version 0, the composite OID, the RFC 10073 private key), written `rw-------` and read only when neither group nor others may read it. The suite checks every function against the RFC's test vectors.
+
+```clojure
+(require '[briko.composite :as composite])
+
+(def scheme composite/mldsa87-ecdsa-p384-sha512)
+(def k (composite/generate-key scheme))         ;; => {:private-key <96 bytes> :public-key <2689 bytes>}
+(composite/write-private-key! scheme "/path/to/key.pem" (:private-key k))
+(def sig (composite/sign scheme (composite/read-private-key scheme "/path/to/key.pem") "my-app-event" message-bytes))
+(composite/verify scheme (:public-key k) "my-app-event" message-bytes sig)  ;; => true
+(composite/fingerprint scheme (:public-key k))  ;; => "3f1c…", 64 hex digits
 ```
 
 - `briko.ssh-sign` signs bytes through `ssh-keygen -Y sign` and verifies them: in process through `briko.sshsig` where it can, through `ssh-keygen -Y verify` for the key types it cannot judge. A verdict is true, false, or nil when neither could judge. The signing namespace is always an explicit argument. `generate-key!` makes an Ed25519 (or ECDSA or RSA) key pair through `ssh-keygen` in an existing directory, refusing a name at which anything exists, a symbolic link included: ssh-keygen writes into a private directory inside it and each file is hard-linked to its name, so the private key is owner-only from the start and nothing planted meanwhile is replaced or written through. The comment is empty and the passphrase empty unless given; a passphrase reaches ssh-keygen on stdin, never on its command line. `with-temporary-key` hands a throwaway key pair to a function and removes it afterwards, also when the JVM exits or SIGTERM, SIGINT or SIGHUP ends it while the function runs; only a death that runs no shutdown hook, such as SIGKILL, leaves the key behind. Every function takes a `briko.process/Runner` as `:runner`.
