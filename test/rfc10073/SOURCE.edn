@@ -1,0 +1,16 @@
+;; SPDX-FileCopyrightText: The briko Authors
+;; SPDX-License-Identifier: 0BSD
+;;
+;; Where testvectors.json comes from. briko.composite-test checks the file
+;; against :sha256, so a changed vector file fails the suite.
+{:file "testvectors.json"
+ :url "https://raw.githubusercontent.com/lamps-wg/draft-composite-sigs/f0627ab34acfe1aee0abce4bee91ed2b577eab76/src/testvectors.json"
+ :commit "f0627ab34acfe1aee0abce4bee91ed2b577eab76"
+ :sha256 "a60f697f9fd94c3cd5e4501a40c4396d9a9ffc7cf0f8a1ddd87dedbb46a7abf0"
+ ;; RFC 10073 Appendix E prints the same vectors and names this commit
+ ;; as [TestVectors]. Fetched on 2026-12-05, the JSON of Appendix E
+ ;; (lines unwrapped) and this file were equal under `jq -S .`, both
+ ;; fec80611208190eb4f7f06500de39bfb13971b3f2795d2a82eb51573328dfaf3.
+ :rfc "https://www.rfc-editor.org/rfc/rfc10073.txt"
+ :rfc-sha256 "f3c1a1e2499eec60c54a6334281b3341307214c41938230a65dbb711dafb43c0"
+ :fetched "2026-12-05"}
