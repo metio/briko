@@ -6,6 +6,10 @@ extend-ignore-re = []
 
 [default.extend-words]
 edn = "edn"
+# pruvo's name for a goal over a region the executor could not follow,
+# in the verification harness's tests and recorded rows
+unx = "unx"
+juxt = "juxt"
 
 [default.extend-identifiers]
 

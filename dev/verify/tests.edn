@@ -1,0 +1,8 @@
+;; SPDX-FileCopyrightText: The briko Authors
+;; SPDX-License-Identifier: 0BSD
+
+;; kaocha's configuration for the verification harness (clojure -M:verify).
+#kaocha/v1
+{:tests [{:id :verify
+          :test-paths ["dev/verify/test"]
+          :source-paths ["dev/verify/src"]}]}

@@ -20,5 +20,25 @@
        :task (shell (str "clojure -M:cljfmt " (or (first *command-line-args*) "check")))}
   reflection {:doc "Load every namespace under src on the JVM and fail on any compiler warning"
               :task (shell "clojure -M:dev -m briko.reflection-check src")}
+  verify {:doc "Run the verification harness in dev/verify on the JVM and under babashka"
+          :depends [verify:jvm verify:bb]}
+  verify:jvm {:doc "Run the verification harness on the JVM (kaocha); arguments go to kaocha"
+              :task (apply shell "clojure -M:verify" *command-line-args*)}
+  verify:bb {:doc "Run the verification harness under babashka; arguments name namespaces to run"
+             :extra-paths ["test" "dev/verify/src" "dev/verify/test"]
+             :extra-deps {io.github.metio/pruvo {:git/tag "2026.12.5232751"
+                                                 :git/sha "745d1fd5b6d439eebb7bd2e9524632b405a24811"}}
+             :requires ([briko.test-runner :as runner])
+             :task (runner/run "dev/verify/test" *command-line-args*)}
+  verify:record {:doc "Record the harness's verdict rows anew into dev/verify/rows; arguments name the parts"
+                 :extra-paths ["dev/verify/src"]
+                 :extra-deps {io.github.metio/pruvo {:git/tag "2026.12.5232751"
+                                                     :git/sha "745d1fd5b6d439eebb7bd2e9524632b405a24811"}}
+                 :task (apply (requiring-resolve 'briko.verify.record/-main) *command-line-args*)}
+  pruvo {:doc "The pruvo command line over the harness, such as `bb pruvo recall dev/verify/registry.edn`"
+         :extra-paths ["dev/verify/src"]
+         :extra-deps {io.github.metio/pruvo {:git/tag "2026.12.5232751"
+                                             :git/sha "745d1fd5b6d439eebb7bd2e9524632b405a24811"}}
+         :task (apply (requiring-resolve 'pruvo.cli/-main) *command-line-args*)}
   vuln {:doc "Dependency CVE scan (clj-watson; needs GITHUB_TOKEN)"
         :task (shell "clojure -M:watson -p deps.edn -t github-advisory")}}}

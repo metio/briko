@@ -1,4 +1,5 @@
 ;; SPDX-FileCopyrightText: The briko Authors
 ;; SPDX-License-Identifier: 0BSD
 
-{:packages ["@graalvm" "@clojure" "@lint"]}
+{;; cvc5 is the SMT solver of the verification harness in dev/verify.
+ :packages ["@graalvm" "@clojure" "@lint" "cvc5"]}

@@ -1,0 +1,82 @@
+;; SPDX-FileCopyrightText: The briko Authors
+;; SPDX-License-Identifier: 0BSD
+
+;; Mutants: one-line edits of briko's source that break a claim the
+;; harness checks. Each is written as text to find in :file (under src)
+;; and its replacement; the text must occur exactly once. A mutant of
+;; layer C is a root of the registry (mut-<name>) checked by :suite over
+;; the targets of :only; one of layer B names the :model whose rows it
+;; must turn violated. Every mutant's recorded rows hold a violated
+;; verdict: a fresh run that loses it shows the harness lost the ability
+;; to find that defect.
+{:mutants
+ [;; briko.backoff (next-delay, jittered), from the q22 mutation set. Its
+  ;; M3, M6, M9, M10 and M11 are left out: no target's claim tells them
+  ;; from the original, so their verdicts stay clean.
+  {:name "M1-state-bound" :layer :C :suite :numeric :only ["backoff/next-delay"]
+   :file "briko/backoff.clj"
+   :find "(<= 0 (long state) (long max-ms))"
+   :replace "(<= 0 (long state) (inc (long max-ms)))"}
+  {:name "M2-min-to-max" :layer :C :suite :numeric :only ["backoff/next-delay"]
+   :file "briko/backoff.clj"
+   :find ":state (min (long max-ms) (* wait (long factor)))"
+   :replace ":state (max (long max-ms) (* wait (long factor)))"}
+  {:name "M4-cap-off-by-one" :layer :C :suite :numeric :only ["backoff/next-delay"]
+   :file "briko/backoff.clj"
+   :find ":state (min (long max-ms) (* wait (long factor)))"
+   :replace ":state (min (inc (long max-ms)) (* wait (long factor)))"}
+  {:name "M5-quot-99" :layer :C :suite :numeric :only ["backoff/jittered"]
+   :file "briko/backoff.clj"
+   :find "(let [most (quot (* (long wait-ms) (long jitter)) 100)]"
+   :replace "(let [most (quot (* (long wait-ms) (long jitter)) 99)]"}
+  {:name "M7-cut-le" :layer :C :suite :numeric :only ["backoff/jittered"]
+   :file "briko/backoff.clj"
+   :find "(if (< most Integer/MAX_VALUE)"
+   :replace "(if (<= most Integer/MAX_VALUE)"}
+  {:name "M8-wait-from-minus1" :layer :C :suite :numeric :only ["backoff/jittered"]
+   :file "briko/backoff.clj"
+   :find "(when-not (ms? 0 wait-ms)"
+   :replace "(when-not (ms? -1 wait-ms)"}
+  ;; briko.http.json/until-ms and rate-wait-ms, from the q25 mutation set
+  {:name "U1-xor-now-d" :layer :C :suite :numeric :only ["until"]
+   :file "briko/http/json.clj"
+   :find "(if (neg? (bit-and (bit-xor at now) (bit-xor at d)))"
+   :replace "(if (neg? (bit-and (bit-xor at now) (bit-xor now d)))"}
+  {:name "U2-sign-of-now" :layer :C :suite :numeric :only ["until"]
+   :file "briko/http/json.clj"
+   :find "(if (neg? at) Long/MIN_VALUE Long/MAX_VALUE)"
+   :replace "(if (neg? now) Long/MIN_VALUE Long/MAX_VALUE)"}
+  {:name "U3-checked-sub" :layer :C :suite :numeric :only ["until"]
+   :file "briko/http/json.clj"
+   :find "d (unchecked-subtract at now)]"
+   :replace "d (- at now)]"}
+  {:name "U4-pos-test" :layer :C :suite :numeric :only ["until"]
+   :file "briko/http/json.clj"
+   :find "(if (neg? (bit-and (bit-xor at now) (bit-xor at d)))"
+   :replace "(if (pos? (bit-and (bit-xor at now) (bit-xor at d)))"}
+  {:name "U5-swap-bounds" :layer :C :suite :numeric :only ["until"]
+   :file "briko/http/json.clj"
+   :find "(if (neg? at) Long/MIN_VALUE Long/MAX_VALUE)"
+   :replace "(if (neg? at) Long/MAX_VALUE Long/MIN_VALUE)"}
+  {:name "U6-bit-or" :layer :C :suite :numeric :only ["until"]
+   :file "briko/http/json.clj"
+   :find "(if (neg? (bit-and (bit-xor at now) (bit-xor at d)))"
+   :replace "(if (neg? (bit-or (bit-xor at now) (bit-xor at d)))"}
+  ;; briko.finder's position check, from the q26 mutation set
+  {:name "V1-contains" :layer :C :suite :finder :boxes [:long]
+   :file "briko/finder.clj"
+   :find "(every? #(and (int? %) (< -1 (long %) (count candidates))) positions)"
+   :replace "(every? #(and (int? %) (contains? candidates %)) positions)"}
+  {:name "V2-get" :layer :C :suite :finder :boxes [:long]
+   :file "briko/finder.clj"
+   :find "(every? #(and (int? %) (< -1 (long %) (count candidates))) positions)"
+   :replace "(every? #(and (int? %) (some? (get candidates %))) positions)"}
+  ;; layer B: the state models of briko.lru and briko.mcp.cancel
+  {:name "L1-trim-most-recent" :layer :B :model :lru
+   :file "briko/lru.clj"
+   :find "(let [[_ k] (first (:order state))]"
+   :replace "(let [[_ k] (last (:order state))]"}
+  {:name "K1-child-ignores-parent" :layer :B :model :cancel
+   :file "briko/mcp/cancel.clj"
+   :find "(earlier (some-> (:parent t) cause) (deadline-cause t))"
+   :replace "(earlier nil (deadline-cause t))"}]}

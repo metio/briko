@@ -1,0 +1,5 @@
+[{:layer :B, :root "mut-L1-trim-most-recent", :key [:lru {:bound 1, :ks 3}], :verdict :violated, :invariant :each-drop-reported-once, :distinct 19}
+ {:layer :B, :root "mut-L1-trim-most-recent", :key [:lru {:bound 2, :ks 3, :ttl 5, :ttl-from :access}], :verdict :violated, :invariant :each-drop-reported-once, :distinct 127}
+ {:layer :B, :root "mut-L1-trim-most-recent", :key [:lru {:bound 2, :ks 3, :ttl 5}], :verdict :violated, :invariant :each-drop-reported-once, :distinct 127}
+ {:layer :B, :root "mut-L1-trim-most-recent", :key [:lru {:bound 2, :ks 3}], :verdict :violated, :invariant :each-drop-reported-once, :distinct 253}
+ {:layer :B, :root "mut-L1-trim-most-recent", :key [:lru {:bound 2, :ks 4}], :verdict :violated, :invariant :each-drop-reported-once, :distinct 481}]

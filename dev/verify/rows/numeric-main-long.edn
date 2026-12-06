@@ -1,0 +1,32 @@
+[{:target "backoff/delays", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-1, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"} {:goal :gap-3, :class :overflow, :status "unsat"} {:goal :gap-4, :class :overflow, :status "unsat"} {:goal :gap-5, :class :overflow, :status "unsat"} {:goal :prop-6, :class :property, :status "unsat"}]}
+ {:target "backoff/jittered-2", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"} {:goal :gap-3, :class :overflow, :status "unsat"} {:goal :gap-5, :class :foreign-refusal, :status "unsat"} {:goal :gap-6, :class :overflow, :status "unsat"} {:goal :gap-8, :class :foreign-refusal, :status "unsat"} {:goal :gap-9, :class :foreign-refusal, :status "unsat"} {:goal :gap-10, :class :overflow, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"} {:goal :prop-4, :class :property, :status "unsat"} {:goal :prop-7, :class :property, :status "unsat"} {:goal :prop-11, :class :property, :status "unsat"}]}
+ {:target "backoff/jittered-3", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"} {:goal :gap-3, :class :overflow, :status "unsat"} {:goal :gap-5, :class :foreign-refusal, :status "unsat"} {:goal :gap-6, :class :overflow, :status "unsat"} {:goal :gap-8, :class :foreign-refusal, :status "unsat"} {:goal :gap-9, :class :foreign-refusal, :status "unsat"} {:goal :gap-10, :class :overflow, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"} {:goal :prop-4, :class :property, :status "unsat"} {:goal :prop-7, :class :property, :status "unsat"} {:goal :prop-11, :class :property, :status "unsat"}]}
+ {:target "backoff/next-delay", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"} {:goal :prop-3, :class :property, :status "unsat"}]}
+ {:target "backoff/next-delay-nostable", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"}]}
+ {:target "backoff/policy", :box :long, :rows []}
+ {:target "clock.fake/advance!", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-1, :class :overflow, :status "unsat"} {:goal :gap-3, :class :overflow, :status "unsat"}]}
+ {:target "clock.fake/advance-ns!", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"}]}
+ {:target "clock.fake/clock", :box :long, :rows []}
+ {:target "clock.fake/set-wall!", :box :long, :rows []}
+ {:target "clock.fake/sleeps", :box :long, :rows []}
+ {:target "clock/deadline", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"}]}
+ {:target "clock/elapsed-ms", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"}]}
+ {:target "clock/expired?", :box :long, :rows []}
+ {:target "clock/mono-ns", :box :long, :rows []}
+ {:target "clock/remaining-ms", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"} {:goal :prop-3, :class :property, :status "unsat"}]}
+ {:target "clock/remaining-ns", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"}]}
+ {:target "clock/sleep!", :box :long, :rows [{:goal :gap-0, :class :foreign-refusal, :status "unsat"} {:goal :gap-1, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"} {:goal :gap-4, :class :overflow, :status "unsat"} {:goal :gap-5, :class :overflow, :status "unsat"}]}
+ {:target "clock/wait-ms", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-2, :class :overflow, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"} {:goal :prop-3, :class :property, :status "unsat"}]}
+ {:target "clock/wall-ms", :box :long, :rows []}
+ {:target "http.json/rate-wait-ms-date", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"}]}
+ {:target "http.json/rate-wait-ms-reset", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"}]}
+ {:target "http.json/rate-wait-ms-reset-sym", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"}]}
+ {:target "http.json/rate-wait-ms-seconds", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"}]}
+ {:target "http.json/until-ms", :box :long, :rows [{:goal :prop-0, :class :property, :status "unsat"} {:goal :prop-1, :class :property, :status "unsat"} {:goal :prop-2, :class :property, :status "unsat"}]}
+ {:target "loopback/length-refusal-100", :box :long, :rows []}
+ {:target "loopback/length-refusal-18", :box :long, :rows []}
+ {:target "lru/cache", :box :long, :rows []}
+ {:target "lru/put!", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-1, :class :overflow, :status "unsat"} {:goal :gap-3, :class :overflow, :status "unsat"} {:goal :gap-5, :class :overflow, :status "unsat"} {:goal :gap-6, :class :overflow, :status "unsat"} {:goal :gap-8, :class :overflow, :status "unsat"}]}
+ {:target "random/below", :box :long, :rows []}
+ {:target "text/bytes-text", :box :long, :rows [{:goal :unx-1, :class :unexplored, :status "sat"}]}
+ {:target "text/duration-text", :box :long, :rows [{:goal :unx-0, :class :unexplored, :status "sat"}]}]

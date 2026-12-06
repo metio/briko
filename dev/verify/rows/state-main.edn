@@ -1,0 +1,10 @@
+[{:layer :B, :root "main", :key [:cancel {:child-deadline 1, :parent-deadline 2}], :verdict :clean, :invariant nil, :distinct 69}
+ {:layer :B, :root "main", :key [:cancel {:child-deadline 2}], :verdict :clean, :invariant nil, :distinct 143}
+ {:layer :B, :root "main", :key [:cancel {:child-deadline 3, :max-t 8, :advances [1 2]}], :verdict :clean, :invariant nil, :distinct 775}
+ {:layer :B, :root "main", :key [:cancel {:child-deadline nil, :parent-deadline 2}], :verdict :clean, :invariant nil, :distinct 93}
+ {:layer :B, :root "main", :key [:cancel {:child-deadline nil}], :verdict :clean, :invariant nil, :distinct 181}
+ {:layer :B, :root "main", :key [:lru {:bound 1, :ks 3}], :verdict :clean, :invariant nil, :distinct 55}
+ {:layer :B, :root "main", :key [:lru {:bound 2, :ks 3, :ttl 5, :ttl-from :access}], :verdict :clean, :invariant nil, :distinct 1009}
+ {:layer :B, :root "main", :key [:lru {:bound 2, :ks 3, :ttl 5}], :verdict :clean, :invariant nil, :distinct 1489}
+ {:layer :B, :root "main", :key [:lru {:bound 2, :ks 3}], :verdict :clean, :invariant nil, :distinct 1903}
+ {:layer :B, :root "main", :key [:lru {:bound 2, :ks 4}], :verdict :clean, :invariant nil, :distinct 3769}]

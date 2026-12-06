@@ -1,0 +1,46 @@
+;; SPDX-FileCopyrightText: The briko Authors
+;; SPDX-License-Identifier: 0BSD
+
+;; The registry of layer C for pruvo: the source roots, the suites that
+;; check them, and the recorded rows each recall run is compared with.
+;; Relative paths are read against this directory. The mutant roots are
+;; written by the tests, or by `bb verify:record roots`, under
+;; target/verify/mutants before `bb pruvo recall` can read them.
+{:roots {"main" "../../src"
+         "mut-M1-state-bound" "../../target/verify/mutants/M1-state-bound"
+         "mut-M2-min-to-max" "../../target/verify/mutants/M2-min-to-max"
+         "mut-M4-cap-off-by-one" "../../target/verify/mutants/M4-cap-off-by-one"
+         "mut-M5-quot-99" "../../target/verify/mutants/M5-quot-99"
+         "mut-M7-cut-le" "../../target/verify/mutants/M7-cut-le"
+         "mut-M8-wait-from-minus1" "../../target/verify/mutants/M8-wait-from-minus1"
+         "mut-U1-xor-now-d" "../../target/verify/mutants/U1-xor-now-d"
+         "mut-U2-sign-of-now" "../../target/verify/mutants/U2-sign-of-now"
+         "mut-U3-checked-sub" "../../target/verify/mutants/U3-checked-sub"
+         "mut-U4-pos-test" "../../target/verify/mutants/U4-pos-test"
+         "mut-U5-swap-bounds" "../../target/verify/mutants/U5-swap-bounds"
+         "mut-U6-bit-or" "../../target/verify/mutants/U6-bit-or"
+         "mut-V1-contains" "../../target/verify/mutants/V1-contains"
+         "mut-V2-get" "../../target/verify/mutants/V2-get"}
+ :suites {:numeric {:run briko.verify.numeric/run-suite :paths ["src"]}
+          :finder {:run briko.verify.finder/run-suite :paths ["src"]}}
+ :recall [{:suite :numeric :root "main" :box :long :recorded "rows/numeric-main-long.edn"}
+          {:suite :finder :root "main" :recorded "rows/finder-main.edn"}
+          {:suite :numeric :root "mut-M1-state-bound" :only ["backoff/next-delay"] :recorded "rows/numeric-mut-M1-state-bound.edn"}
+          {:suite :numeric :root "mut-M2-min-to-max" :only ["backoff/next-delay"] :recorded "rows/numeric-mut-M2-min-to-max.edn"}
+          {:suite :numeric :root "mut-M4-cap-off-by-one" :only ["backoff/next-delay"] :recorded "rows/numeric-mut-M4-cap-off-by-one.edn"}
+          {:suite :numeric :root "mut-M5-quot-99" :only ["backoff/jittered"] :recorded "rows/numeric-mut-M5-quot-99.edn"}
+          {:suite :numeric :root "mut-M7-cut-le" :only ["backoff/jittered"] :recorded "rows/numeric-mut-M7-cut-le.edn"}
+          {:suite :numeric :root "mut-M8-wait-from-minus1" :only ["backoff/jittered"] :recorded "rows/numeric-mut-M8-wait-from-minus1.edn"}
+          {:suite :numeric :root "mut-U1-xor-now-d" :only ["until"] :recorded "rows/numeric-mut-U1-xor-now-d.edn"}
+          {:suite :numeric :root "mut-U2-sign-of-now" :only ["until"] :recorded "rows/numeric-mut-U2-sign-of-now.edn"}
+          {:suite :numeric :root "mut-U3-checked-sub" :only ["until"] :recorded "rows/numeric-mut-U3-checked-sub.edn"}
+          {:suite :numeric :root "mut-U4-pos-test" :only ["until"] :recorded "rows/numeric-mut-U4-pos-test.edn"}
+          {:suite :numeric :root "mut-U5-swap-bounds" :only ["until"] :recorded "rows/numeric-mut-U5-swap-bounds.edn"}
+          {:suite :numeric :root "mut-U6-bit-or" :only ["until"] :recorded "rows/numeric-mut-U6-bit-or.edn"}
+          {:suite :finder :root "mut-V1-contains" :boxes [:long] :recorded "rows/finder-mut-V1-contains.edn"}
+          {:suite :finder :root "mut-V2-get" :boxes [:long] :recorded "rows/finder-mut-V2-get.edn"}]
+ :check [{:suite :numeric :box :long} {:suite :finder}]
+ :main-root "main"
+ :solver :cvc5
+ :runtime :bb
+ :out-dir "../../target/verify"}
