@@ -46,6 +46,9 @@ jobs:
       - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
         with:
           registries: github:metio/toolchains
+      - uses: metio/ci/clojure-deps@86451245486886ac2363adfef523b9cab45c16f8 # 2026.12.6053235
+        with:
+          prepare: clojure -P -M:dev
       - run: bb reflection
   lint:
     runs-on: ubuntu-latest
@@ -79,6 +82,9 @@ jobs:
       - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
         with:
           registries: github:metio/toolchains
+      - uses: metio/ci/clojure-deps@86451245486886ac2363adfef523b9cab45c16f8 # 2026.12.6053235
+        with:
+          prepare: clojure -P -M:verify
       - env:
           PRUVO_REQUIRE_SOLVER: "1"
           RUNTIME: ${{ matrix.runtime }}

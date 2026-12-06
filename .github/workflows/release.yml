@@ -32,6 +32,10 @@ jobs:
         if: steps.gate.outputs.needed == 'true'
         with:
           registries: github:metio/toolchains
+      - uses: metio/ci/clojure-deps@86451245486886ac2363adfef523b9cab45c16f8 # 2026.12.6053235
+        if: steps.gate.outputs.needed == 'true'
+        with:
+          prepare: clojure -P -M:test
       - name: Run the test suite on the JVM and under babashka before releasing
         if: steps.gate.outputs.needed == 'true'
         run: bb test
