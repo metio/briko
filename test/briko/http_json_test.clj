@@ -84,6 +84,7 @@
                 {:items :values}
                 {:page-param "page"}
                 {:max-pages 3}
+                {:links :ignore}
                 {:retry-pauses-ms [-1]}
                 {:retry-pauses-ms (vec (repeat 11 0))}
                 {:retry-pauses-ms '(1)}
@@ -326,6 +327,27 @@
   (let [t (answering {:headers {"Link" (str "<" base "/items?page=1>; rel=\"first\"")} :body (page-body 0 2)})]
     (is (= [0 1] (hjson/get-pages (str base "/items") {:transport t :page-param "page"})))
     (is (= 1 (count (fake/calls t))))))
+
+(deftest links-ignore-counts-pages-past-a-next-link-on-another-origin
+  (let [elsewhere "<http://forge.example:443/items?page=2>; rel=\"next\""
+        t (fake/transport [[[:get (str base "/items?page=1")] {:headers {"Link" elsewhere} :body (page-body 0 2)}]
+                           [[:get (str base "/items?page=2")] {:headers {"Link" elsewhere} :body (page-body 2 4)}]
+                           [[:get (str base "/items?page=3")] {:headers {"Link" elsewhere} :body (page-body 4 5)}]])]
+    (is (= [0 1 2 3 4] (hjson/get-pages (str base "/items") {:transport t :page-param "page" :links :ignore})))
+    (is (= 3 (count (fake/calls t))))))
+
+(deftest links-ignore-without-a-page-param-reads-the-first-page
+  (let [t (answering {:headers {"Link" (str "<" base "/items?page=2>; rel=\"next\"")} :body (page-body 0 2)})]
+    (is (= [0 1] (hjson/get-pages (str base "/items") {:transport t :links :ignore})))
+    (is (= 1 (count (fake/calls t))))))
+
+(deftest links-takes-follow-or-ignore
+  (doseq [links [nil :skip "ignore" true]]
+    (is (= ::hjson/invalid-options (refusal #(hjson/get-pages (str base "/items") {:transport (answering {:body "[]"}) :links links})))
+        (pr-str links)))
+  (let [t (answering {:headers {"Link" "<https://evil.example/items?page=2>; rel=\"next\""} :body "[1]"})]
+    (is (= ::hjson/link-refused (refusal #(hjson/get-pages (str base "/items") {:transport t :links :follow})))
+        "the default still refuses a next link on another origin")))
 
 (deftest pages-are-counted-until-a-short-page
   (let [t (fake/transport [[[:get (str base "/repos?per_page=3&page=1")] {:body (page-body 0 3)}]
