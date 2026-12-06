@@ -299,6 +299,19 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (composite/fingerprint scheme (:public-key k))  ;; => "3f1c…", 64 hex digits
 ```
 
+- `briko.composite.signers` reads and writes the lines of an allowed-signers style file that grant a composite public key to one principal for an exact list of context strings: `<principal> namespaces="<ctx>,<ctx>" mldsa87-p384 <base64> [comment]`, and the public key line `mldsa87-p384 <base64> [comment]`. The caller passes its own set of context strings to every function that judges a line, so applications sharing the format grant only their own contexts. The principal is one plain name (letters, digits and `._@+-`), each namespace is listed exactly and must belong to the caller's set, the base64 must be the canonical text of a 2689-byte key, and a key named on two lines grants nothing on either. A broken line is reported as `{:error … :reason …}` and leaves the other lines standing; OpenSSH lines, comments and blank lines are left to their own readers, and `briko.sshsig` skips the composite lines. `verify` and `find-signer` check a composite signature against the keys a file grants to a principal for one context.
+
+```clojure
+(require '[briko.composite.signers :as signers])
+
+(def contexts #{"my-app-event" "my-app-anchor"})
+(signers/signers-line "alice" ["my-app-event"] (:public-key k) contexts)
+;; => "alice namespaces=\"my-app-event\" mldsa87-p384 …"
+(def s (signers/read-signers (slurp "/path/to/signers") contexts))  ;; => {:signers [...] :errors [...]}
+(signers/keys-for s "alice" "my-app-event")                          ;; => [<2689 bytes>]
+(signers/verify s "alice" "my-app-event" message-bytes sig)          ;; => true
+```
+
 - `briko.ssh-sign` signs bytes through `ssh-keygen -Y sign` and verifies them: in process through `briko.sshsig` where it can, through `ssh-keygen -Y verify` for the key types it cannot judge. A verdict is true, false, or nil when neither could judge. The signing namespace is always an explicit argument. `generate-key!` makes an Ed25519 (or ECDSA or RSA) key pair through `ssh-keygen` in an existing directory, refusing a name at which anything exists, a symbolic link included: ssh-keygen writes into a private directory inside it and each file is hard-linked to its name, so the private key is owner-only from the start and nothing planted meanwhile is replaced or written through. The comment is empty and the passphrase empty unless given; a passphrase reaches ssh-keygen on stdin, never on its command line. `with-temporary-key` hands a throwaway key pair to a function and removes it afterwards, also when the JVM exits or SIGTERM, SIGINT or SIGHUP ends it while the function runs; only a death that runs no shutdown hook, such as SIGKILL, leaves the key behind. Every function takes a `briko.process/Runner` as `:runner`.
 
 ```clojure
