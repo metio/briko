@@ -43,7 +43,7 @@
 
 (def refusal-types
   "Every :type a refusal carries."
-  #{::invalid-width ::invalid-columns ::invalid-sgr ::invalid-options ::invalid-number ::too-long})
+  #{::invalid-width ::invalid-columns ::invalid-sgr ::invalid-options ::invalid-number ::too-long ::too-deep})
 
 (defn- refuse!
   "Throws an ex-info with message whose data is data with :type type."
@@ -56,12 +56,37 @@
   (contains? refusal-types (:type (ex-data e))))
 
 (defn- check-width!
-  "width when it is a non-negative int, else a ::invalid-width refusal
-   naming the argument."
-  [argument width]
-  (when-not (and (int? width) (<= 0 (long width) Integer/MAX_VALUE))
-    (refuse! ::invalid-width (str argument " must be an int from 0 to Integer/MAX_VALUE") {:argument argument}))
-  (long width))
+  "width when it is an int from 0 to most (Integer/MAX_VALUE when not
+   given), else a ::invalid-width refusal naming the argument."
+  ([argument width] (check-width! argument width Integer/MAX_VALUE))
+  ([argument width most]
+   (when-not (and (int? width) (<= 0 (long width) (long most)))
+     (refuse! ::invalid-width (str argument " must be an int from 0 to "
+                                   (if (= Integer/MAX_VALUE most) "Integer/MAX_VALUE" most))
+              {:argument argument}))
+   (long width)))
+
+(def max-data-depth
+  "The deepest nesting of collections this namespace walks or prints: the
+   largest max-depth `printable-data` takes, and the *print-level* at
+   which a value given where text is expected is printed. Each of those
+   walks recurses, and at this depth it stays well within a default
+   thread stack, on the JVM and under babashka."
+  256)
+
+(defn- text-of
+  "x when it is a string, else x printed with str under a *print-level*
+   of `max-data-depth`, so on the JVM deeper collections print as #.
+   Refuses with ::too-deep a value whose printing still runs out of
+   stack: nested Java collections, which print themselves without
+   *print-level*, and under babashka, whose str ignores it, any value
+   nested that deep."
+  ^String [x]
+  (if (string? x)
+    x
+    (try (binding [*print-level* max-data-depth] (str x))
+         (catch StackOverflowError _
+           (refuse! ::too-deep "the value nests too deep to print" {})))))
 
 ;; Escape sequences
 
@@ -101,9 +126,10 @@
    in their 7-bit and 8-bit forms. A control string or OSC whose terminator
    is missing is removed up to the next ESC or the end of s, and the
    unfinished start of a sequence right before another one goes with it. Any other text, a lone ESC
-   included, stays, and stripping twice gives what stripping once gives. Takes anything and prints it with str."
+   included, stays, and stripping twice gives what stripping once gives. Takes anything and prints it with str
+   under a *print-level* of `max-data-depth`, and refuses with ::too-deep a value that nests too deep to print."
   [s]
-  (let [s (str s)]
+  (let [s (text-of s)]
     (if (or (str/index-of s "\u001b") (re-find #"[\x{90}-\x{9F}]" s))
       (str/replace s escape-sequence "")
       s)))
@@ -161,7 +187,7 @@
    is seen as one. A backslash in s stays as it is, so a literal `\\u200B`
    in s prints the same as an escaped zero-width space. Applying it twice
    gives the same string as applying it once. Takes anything and prints it
-   with str."
+   with str as `strip-escapes` does."
   [s]
   (-> (strip-escapes s)
       (str/replace line-space " ")
@@ -390,18 +416,22 @@
   "data with every string in it, map keys included, made `printable` and
    `cut`, so a structure built from untrusted text can be printed in any
    format without escape sequences, hidden code points or unbounded text.
-   width-of maps the map key a string sits under (the nearest key above
-   it, nil at the top and for a key itself) to its width in columns.
+   width-of, a function or a map, maps the map key a string sits under
+   (the nearest key above it, nil at the top and for a key itself) to its
+   width in columns.
    Keywords, numbers, instants and other values pass through, and records
    keep their type. A collection nested deeper than max-depth levels,
    and a sequence that is not counted (a lazy one) and holds more than
    `max-sequence-items` items, are replaced by their printed form, with
    print length and level bounded, made printable and cut, so neither
    deep nor endless data stops the walk.
-   Refuses a max-depth that is not an int from 0, and a width width-of
-   gives that is not one, with ::invalid-width."
+   Refuses a max-depth that is not an int from 0 to `max-data-depth`, a
+   width-of that is neither a function nor a map, and a width width-of
+   gives that is not an int from 0, with ::invalid-width."
   [data width-of max-depth]
-  (let [max-depth (check-width! "max-depth" max-depth)
+  (when-not (or (fn? width-of) (map? width-of))
+    (refuse! ::invalid-width "width-of must be a function or a map" {:argument "width-of"}))
+  (let [max-depth (check-width! "max-depth" max-depth max-data-depth)
         fit (fn [k s] (cut (printable s) (check-width! "width-of" (width-of k))))]
     (letfn [(walk [k depth v]
               (cond
@@ -433,11 +463,12 @@
    caller's decision. Refuses an sgr that is not one to sixteen numbers of
    at most three digits separated by semicolons with ::invalid-sgr, so no
    other sequence can be written through it. Takes any text and prints it
-   with str."
+   with str as `strip-escapes` does, refusing a value that nests too deep
+   to print with ::too-deep."
   [text sgr]
   (when-not (and (string? sgr) (re-matches #"\d{1,3}(?:;\d{1,3}){0,15}" sgr))
     (refuse! ::invalid-sgr "sgr must be numbers separated by semicolons, such as \"1;31\"" {}))
-  (str "\u001b[" sgr "m" text "\u001b[0m"))
+  (str "\u001b[" sgr "m" (text-of text) "\u001b[0m"))
 
 ;; Excerpts
 

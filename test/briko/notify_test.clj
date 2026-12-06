@@ -207,7 +207,17 @@
           :body "{\"text\":\"a\"}"}
          (notify/webhook-request "https://hooks.example.org/x" (notify/slack "a"))))
   (is (= ::notify/invalid-options (refusal #(notify/webhook-request "" {}))))
-  (is (= ::notify/invalid-options (refusal #(notify/webhook-request nil {})))))
+  (is (= ::notify/invalid-options (refusal #(notify/webhook-request nil {}))))
+  (testing "a body briko.json refuses reaches the caller with briko.json's refusal"
+    (doseq [[body t] [[{:a (Object.)} :briko.json/not-encodable]
+                      [{:a 1 "a" 2} :briko.json/duplicate-key]
+                      [(reduce (fn [x _] [x]) 1 (range 1000)) :briko.json/too-deep]]]
+      (is (= t (try (notify/webhook-request "https://hooks.example.org/x" body) nil
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+          (str t))
+      (is (= t (try (notify/matrix-send-request "https://matrix.example.org" "!r:x" "t1" body) nil
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+          (str "matrix " t)))))
 
 (deftest post-sends-through-the-transport
   (let [url "https://matrix.example.org/_matrix/client/v3/rooms/%21r/send/m.room.message/t1"

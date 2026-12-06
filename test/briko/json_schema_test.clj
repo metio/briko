@@ -130,6 +130,81 @@
   (is (= ::js/invalid-arguments (:type (refusal #(js/compile {} {:other 1})))))
   (is (= #{::js/invalid-schema ::js/invalid-arguments} js/refusal-types)))
 
+(defn- deep-vec
+  "A vector nested n deep around leaf."
+  [n leaf]
+  (reduce (fn [acc _] [acc]) leaf (range n)))
+
+(defn- on-a-new-thread
+  "What (f) returns on a fresh thread with the default stack, the :type
+   of a refusal, or the class of anything else it throws,
+   StackOverflowError included."
+  [f]
+  (deref (future (try (f)
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))
+                      (catch StackOverflowError t (class t))
+                      (catch Exception t (class t))))
+         60000 ::timeout))
+
+(defn- items
+  "A schema of n nested items keywords."
+  [n]
+  (reduce (fn [acc _] {"items" acc}) {} (range n)))
+
+(deftest a-max-depth-past-the-stack-bound-is-refused
+  (doseq [bad [(inc js/max-depth-limit) 1000 Integer/MAX_VALUE]]
+    (is (= ::js/invalid-arguments (on-a-new-thread #(js/compile (items (min bad 2000)) {:max-depth bad :max-subschemas Integer/MAX_VALUE})))
+        (str ":max-depth " bad)))
+  (testing "negative control: a schema as deep as the largest :max-depth compiles"
+    (is (map? (on-a-new-thread #(js/compile (items js/max-depth-limit) {:max-depth js/max-depth-limit}))))))
+
+(deftest validation-through-references-stays-within-the-stack
+  (let [tree {"$defs" {"a" {"items" {"$ref" "#/$defs/a"}}} "$ref" "#/$defs/a"}
+        chain (fn [kw] {"$defs" {"a" {kw (if (= kw "allOf") [{"$ref" "#/$defs/a"}] {"$ref" "#/$defs/a"})}} "$ref" "#/$defs/a"})]
+    (doseq [n [1000 100000]]
+      (is (= ["$ref"] (mapv :keyword (on-a-new-thread #(js/errors (js/compile tree {:max-depth js/max-depth-limit}) (deep-vec n 1)))))
+          (str n " levels of value")))
+    (doseq [kw ["not" "allOf"]]
+      (is (vector? (on-a-new-thread #(js/errors (js/compile (chain kw) {:max-depth js/max-depth-limit}) 1))) kw))
+    (testing "a walk past the subschema bound fails $ref"
+      (let [deep-def (fn [inner] (reduce (fn [x _] {"allOf" [x]}) inner (range 62)))
+            defs (into {} (for [i (range 65)]
+                            [(str "a" i) (deep-def (if (< i 64) {"$ref" (str "#/$defs/a" (inc i))} false))]))
+            v (js/compile {"$defs" defs "$ref" "#/$defs/a0"} {:max-depth js/max-depth-limit :max-subschemas 1000000})]
+        (is (= ["$ref"] (mapv :keyword (on-a-new-thread #(js/errors v 1)))))))
+    (testing "negative control: a value within the bounds is validated"
+      (is (= [] (js/errors (js/compile tree) (deep-vec 20 1)))))))
+
+(deftest a-value-too-deep-to-compare-fails-the-comparing-keyword
+  (doseq [n [1000 100000]]
+    (is (= ["enum"] (mapv :keyword (on-a-new-thread #(js/errors (js/compile {:enum [1]}) (deep-vec n 1))))))
+    (is (= ["const"] (mapv :keyword (on-a-new-thread #(js/errors (js/compile {:const [1]}) (deep-vec n 1))))))
+    (is (= ["uniqueItems"] (mapv :keyword (on-a-new-thread #(js/errors (js/compile {:uniqueItems true}) [(deep-vec n 1) 2]))))))
+  (testing "negative control: values within the bound are compared"
+    (is (= [] (keywords-of {:const (deep-vec 100 1)} (deep-vec 100 1))))
+    (is (= ["uniqueItems"] (keywords-of {:uniqueItems true} [(deep-vec 100 1) (deep-vec 100 1)])))
+    (is (= [] (keywords-of {:uniqueItems true} [(deep-vec 100 1) (deep-vec 100 2)])))))
+
+(deftest every-clojure-number-is-compared-exactly
+  (is (js/valid? (js/compile {:type "number"}) 1/3))
+  (is (= ["type"] (keywords-of {:type "integer"} 1/3)))
+  (is (= [] (keywords-of {:minimum 1/3 :maximum 0.5} 1/3)))
+  (is (= ["minimum"] (keywords-of {:minimum 1/3} 0.3333333333333333)) "1/3 is above its nearest double")
+  (is (= ["exclusiveMaximum"] (keywords-of {:exclusiveMaximum 1/2} 0.5)))
+  (is (= [] (keywords-of {:multipleOf 1/3} 2)))
+  (is (= [] (keywords-of {:multipleOf 0.1} 3/10)))
+  (is (= ["multipleOf"] (keywords-of {:multipleOf 1/3} 0.5)))
+  (is (= ["multipleOf"] (keywords-of {:multipleOf 1/7} 1/3)))
+  (testing "negative control: decimals keep their exact comparison"
+    (is (= [] (keywords-of {:multipleOf 0.1} 0.3)))
+    (is (= ["maximum"] (keywords-of {:maximum 9223372036854775807} 9223372036854775808N)))))
+
+(deftest a-numeric-keyword-is-a-finite-number
+  (doseq [k [:minimum :maximum :exclusiveMinimum :exclusiveMaximum :multipleOf]
+          bad [##Inf ##-Inf ##NaN]]
+    (is (= ::js/invalid-schema (:type (refusal #(js/compile {k bad})))) (str k " " bad)))
+  (is (= ["type"] (keywords-of {:minimum 0} ##Inf)) "a value that is not finite fails type"))
+
 (deftest errors-are-bounded
   (is (= 16 (count (js/errors (js/compile {:items {:type "string"}}) (vec (range 100))))))
   (is (= 3 (count (js/errors (js/compile {:items {:type "string"}} {:max-errors 3}) (vec (range 100)))))))

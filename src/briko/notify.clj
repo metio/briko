@@ -26,7 +26,10 @@
    tests use briko.http.fake.
 
    Every refusal is an ex-info whose data carries a stable :type, one of
-   `refusal-types`. No refusal carries the message or a token."
+   `refusal-types`, except that a refusal of briko.json/write-string for
+   a request body (a :briko.json/too-deep, :briko.json/not-encodable or
+   :briko.json/duplicate-key refusal) reaches the caller as it is. No
+   refusal carries the message or a token."
   (:require [briko.http :as http]
             [briko.json :as json]
             [clojure.string :as str])
@@ -382,14 +385,19 @@
     (str sb)))
 
 (defn- json-body
-  "body as JSON text with hidden code points escaped."
+  "body as JSON text with hidden code points escaped; a refusal of
+   briko.json/write-string reaches the caller as it is."
   [body]
   (json/write-string body))
 
 (defn webhook-request
   "The request map that POSTs body as JSON to url:
    {:method :post :url url :headers {\"Content-Type\" \"application/json\"}
-    :body <JSON text>}. url is checked when it is sent."
+    :body <JSON text>}. url is checked when it is sent. Refuses a blank
+   url with ::invalid-options; a body briko.json/write-string refuses (too
+   deep, not encodable as JSON, or with map keys that print to the same
+   name) is refused with that refusal of briko.json, which reaches the
+   caller as it is."
   [url body]
   (when-not (non-blank? url)
     (refuse! ::invalid-options "the URL must be a non-blank string" {:option :url}))
@@ -431,7 +439,9 @@
    room-id is the room's id as Matrix writes it, starting with !, never
    pre-encoded; txn-id and room-id are 1 to 255 bytes without spaces or
    control characters. Options: :token, sent as a Bearer Authorization
-   header."
+   header. Refuses what it cannot send with ::invalid-options; content
+   briko.json/write-string refuses is refused with that refusal of
+   briko.json, which reaches the caller as it is."
   ([homeserver room-id txn-id content] (matrix-send-request homeserver room-id txn-id content nil))
   ([homeserver room-id txn-id content opts]
    (check-options! opts #{:token})

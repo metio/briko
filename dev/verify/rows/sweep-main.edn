@@ -16,4 +16,10 @@
  {:layer :A, :root "main", :key ["briko.clock/remaining-ns" 1], :verdict :clean, :classes []}
  {:layer :A, :root "main", :key ["briko.clock/sleep!" 2], :verdict :clean, :classes []}
  {:layer :A, :root "main", :key ["briko.clock/wait-ms" 2], :verdict :clean, :classes []}
- {:layer :A, :root "main", :key ["briko.clock/wall-ms" 1], :verdict :clean, :classes []}]
+ {:layer :A, :root "main", :key ["briko.clock/wall-ms" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.json-schema/compile" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.json-schema/errors" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.json-schema/valid?" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.notify/webhook-request" 2], :verdict :violated, :classes [:foreign-type]}
+ {:layer :A, :root "main", :key ["briko.text/paint" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.text/printable-data" 3], :verdict :violated, :classes [:untyped-ex-info]}]
