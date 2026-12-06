@@ -2,8 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.verify.sweep-test
-  "Layer A: the refusal sweep of briko.backoff, briko.clock and their
-   fakes keeps its recorded verdicts over src."
+  "Layer A: the refusal sweep of the functions briko.verify.layers
+   records keeps its recorded verdicts over src."
   (:require [babashka.fs :as fs]
             [briko.verify.harness :as h]
             [briko.verify.layers :as layers]
@@ -15,7 +15,7 @@
   (let [recorded (h/read-rows (fs/path h/rows-dir "sweep-main.edn"))
         fresh (layers/sweep-rows "main" (h/src))
         rep (pl/compare-rows recorded fresh)]
-    (is (= 19 (count recorded)))
+    (is (= 25 (count recorded)))
     (is (= (count recorded) (count fresh) (:recorded-matched rep)))
     (doseq [d (:diffs rep)]
       (testing (pr-str (:key d))

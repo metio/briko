@@ -345,7 +345,7 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
                         (completion/feature {:prompts {"review" {"code" (fn [typed _ _] [(str typed "()")])}}})]})
 ```
 
-- `briko.json-schema` validates JSON values against JSON Schema 2020-12 for the keywords it lists (types, enums, object, array, string and number bounds, `allOf`/`anyOf`/`oneOf`/`not`, local `$defs` references), and refuses at `compile` a schema naming any other keyword, dialect or a remote `$ref`, so every schema it takes is validated completely. Depth, subschema count and the number of errors are bounded.
+- `briko.json-schema` validates JSON values against JSON Schema 2020-12 for the keywords it lists (types, enums, object, array, string and number bounds, `allOf`/`anyOf`/`oneOf`/`not`, local `$defs` references), and refuses at `compile` a schema naming any other keyword, dialect or a remote `$ref`, so every schema it takes is validated completely. Depth, subschema count and the number of errors are bounded, and `:max-depth` is at most `max-depth-limit` (64), so no schema or value walks past a default thread stack. Numbers compare exactly, ratios included.
 
 ```clojure
 (require '[briko.json-schema :as json-schema])
@@ -775,7 +775,7 @@ reuse lint     # licence headers
 
 - Layer C executes the backoff, clock, random, text, loopback, http.json and lru functions and `briko.finder`'s picks from source over every 64-bit input (`briko.verify.numeric`, `briko.verify.finder`).
 - Layer B explores the states of `briko.lru` and `briko.mcp.cancel` through their public calls (`briko.verify.lru`, `briko.verify.cancel`).
-- Layer A calls `briko.backoff`, `briko.clock` and their fakes with boundary values (`briko.verify.sweep`).
+- Layer A calls `briko.backoff`, `briko.clock` and their fakes, the functions that walk deep data (`briko.json-schema`'s `compile`, `valid?` and `errors`, `briko.text`'s `paint` and `printable-data`) and `briko.notify/webhook-request` with boundary values (`briko.verify.sweep`).
 
 The verdicts are recorded in `dev/verify/rows`, and `dev/verify/mutants.edn` holds one-line edits of `src` that each layer must catch.
 
