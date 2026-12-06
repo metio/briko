@@ -55,7 +55,10 @@
    pages 1, 2, … until a page is empty or shorter than the first, whose
    length is the size the server pages by, since a server may cap the
    size asked for without saying so. Without either, the first page is
-   the list. A list longer than :max-pages pages is refused with
+   the list. {:links :ignore} walks by :page-param even when the server
+   sends a Link header, for a server whose links name an address the
+   client does not reach it at, such as a forge behind an SSH tunnel whose
+   links carry its external URL. A list longer than :max-pages pages is refused with
    ::too-many-pages instead of being cut short."
   (:require [briko.clock :as clock]
             [briko.http :as http]
@@ -108,6 +111,8 @@
    - :page-param, the name of the page number query parameter for a
      server that sends no Link header, or nil to read one page: nil.
    - :max-pages, the most pages to read: 100.
+   - :links, :follow to follow the Link header's next URL, or :ignore to
+     walk by :page-param alone, never reading the header: :follow.
 
    `post-json` also takes:
 
@@ -120,6 +125,7 @@
    :items identity
    :page-param nil
    :max-pages 100
+   :links :follow
    :idempotent? false})
 
 (defn- sleep-length?
@@ -138,11 +144,12 @@
    :items [ifn? "a function"]
    :page-param [(fn [x] (or (nil? x) (and (string? x) (not (str/blank? x))))) "nil or a non-blank string"]
    :max-pages [(fn [x] (and (int? x) (pos? (long x)))) "a positive int"]
+   :links [#{:follow :ignore} ":follow or :ignore"]
    :idempotent? [boolean? "a boolean"]})
 
 (def ^:private page-options
   "The options only `get-pages` takes."
-  #{:items :page-param :max-pages})
+  #{:items :page-param :max-pages :links})
 
 (defn- split-options
   "opts split into [the options of this namespace merged over `defaults`,
@@ -396,15 +403,17 @@
 
 (defn get-pages
   "Every item of the paginated list at url, in order, as a vector. opts
-   are those of `get-json` plus :items, :page-param and :max-pages (see
-   `defaults`). :query applies to the first request and to every page
-   :page-param counts; a next link is followed as the server wrote it.
+   are those of `get-json` plus :items, :page-param, :max-pages and
+   :links (see `defaults`). :query applies to the first request and to
+   every page :page-param counts; a next link is followed as the server
+   wrote it, unless :links is :ignore.
    Refuses as `get-json` does, a page whose items are not sequential
    with ::decode, and the cases the namespace docstring names."
   ([url] (get-pages url nil))
   ([url opts]
    (let [[own http-opts] (split-options opts :get-pages)
-         {:keys [items page-param max-pages]} own
+         {:keys [items page-param max-pages links]} own
+         follow? (= :follow links)
          query (:query http-opts)
          page-opts (fn [page] (cond-> http-opts
                                 page-param (assoc :query (assoc query page-param page))))]
@@ -420,11 +429,11 @@
                           {:url (http/redacted-url request-url) :page page}))
              size (or size (count xs))
              acc (into acc xs)
-             target (next-link (:headers resp))
+             target (when follow? (next-link (:headers resp)))
              more? (and (seq xs)
                         (or target
                             (and page-param
-                                 (nil? (get-in resp [:headers "link"]))
+                                 (or (not follow?) (nil? (get-in resp [:headers "link"])))
                                  (<= (long size) (count xs)))))]
          (cond
            (not more?) acc
