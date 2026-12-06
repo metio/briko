@@ -131,10 +131,9 @@
   (is (= #{::js/invalid-schema ::js/invalid-arguments} js/refusal-types)))
 
 (defn- deep-vec
-  "A vector nested n deep around leaf, each level hashed as it is built,
-   so hashing the whole later does not recurse n deep."
+  "A vector nested n deep around leaf."
   [n leaf]
-  (reduce (fn [acc _] #_{:clj-kondo/ignore [:unused-value]} (doto [acc] hash)) leaf (range n)))
+  (reduce (fn [acc _] [acc]) leaf (range n)))
 
 (defn- on-a-new-thread
   "What (f) returns on a fresh thread with the default stack, the :type
@@ -143,7 +142,8 @@
   [f]
   (deref (future (try (f)
                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))
-                      (catch Throwable t (class t))))
+                      (catch StackOverflowError t (class t))
+                      (catch Exception t (class t))))
          60000 ::timeout))
 
 (defn- items

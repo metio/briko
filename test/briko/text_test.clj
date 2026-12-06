@@ -214,10 +214,9 @@
          text/refusal-types)))
 
 (defn- deep-vec
-  "A vector nested n deep around leaf, each level hashed as it is built,
-   so hashing the whole later does not recurse n deep."
+  "A vector nested n deep around leaf."
   [n leaf]
-  (reduce (fn [acc _] #_{:clj-kondo/ignore [:unused-value]} (doto [acc] hash)) leaf (range n)))
+  (reduce (fn [acc _] [acc]) leaf (range n)))
 
 (defn- on-a-new-thread
   "What (f) returns on a fresh thread with the default stack, :string for
@@ -226,7 +225,8 @@
   [f]
   (deref (future (try (let [v (f)] (if (string? v) :string v))
                       (catch clojure.lang.ExceptionInfo e (refusal (fn [] (throw e))))
-                      (catch Throwable t (class t))))
+                      (catch StackOverflowError t (class t))
+                      (catch Exception t (class t))))
          60000 ::timeout))
 
 (deftest printable-data-refuses-a-max-depth-past-the-stack-bound
@@ -243,7 +243,7 @@
           n [2000 10000 100000]]
     (is (contains? #{:string ::text/too-deep} (on-a-new-thread #(f (deep-vec n 1))))
         (str label " of " n " levels")))
-  (let [java-nest (reduce (fn [x _] (java.util.ArrayList. [x])) 1 (range 100000))]
+  (let [java-nest (reduce (fn [x _] (java.util.ArrayList. ^java.util.Collection (vector x))) 1 (range 100000))]
     (is (= ::text/too-deep (on-a-new-thread #(text/paint java-nest "1")))
         "nested Java collections print themselves past any print level"))
   (testing "negative control: shallow values print as str prints them"
