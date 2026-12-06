@@ -1,0 +1,5 @@
+[{:layer :B, :root "mut-K1-child-ignores-parent", :key [:cancel {:child-deadline 1, :parent-deadline 2}], :verdict :violated, :invariant :child-follows-parent, :distinct 1}
+ {:layer :B, :root "mut-K1-child-ignores-parent", :key [:cancel {:child-deadline 2}], :verdict :violated, :invariant :child-follows-parent, :distinct 1}
+ {:layer :B, :root "mut-K1-child-ignores-parent", :key [:cancel {:child-deadline 3, :max-t 8, :advances [1 2]}], :verdict :violated, :invariant :child-follows-parent, :distinct 1}
+ {:layer :B, :root "mut-K1-child-ignores-parent", :key [:cancel {:child-deadline nil, :parent-deadline 2}], :verdict :violated, :invariant :child-follows-parent, :distinct 1}
+ {:layer :B, :root "mut-K1-child-ignores-parent", :key [:cancel {:child-deadline nil}], :verdict :violated, :invariant :child-follows-parent, :distinct 1}]

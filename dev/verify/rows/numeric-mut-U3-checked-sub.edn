@@ -1,0 +1,1 @@
+[{:target "http.json/until-ms", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "sat"} {:goal :prop-1, :class :property, :status "unsat"} {:goal :prop-2, :class :property, :status "unsat"} {:goal :prop-3, :class :property, :status "unsat"}]}]

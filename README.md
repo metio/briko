@@ -769,6 +769,25 @@ bb reflection  # load every namespace on the JVM and fail on a reflection warnin
 reuse lint     # licence headers
 ```
 
+### Verification harness
+
+`dev/verify` checks claims about briko's functions with [pruvo](https://github.com/metio/pruvo) and the cvc5 SMT solver that `.breto.edn` installs. pruvo evaluates code at run time, which a native image refuses, so the harness lives outside `src`, behind the `:verify` alias and its own bb tasks, and no consumer resolves it.
+
+- Layer C executes the backoff, clock, random, text, loopback, http.json and lru functions and `briko.finder`'s picks from source over every 64-bit input (`briko.verify.numeric`, `briko.verify.finder`).
+- Layer B explores the states of `briko.lru` and `briko.mcp.cancel` through their public calls (`briko.verify.lru`, `briko.verify.cancel`).
+- Layer A calls `briko.backoff`, `briko.clock` and their fakes with boundary values (`briko.verify.sweep`).
+
+The verdicts are recorded in `dev/verify/rows`, and `dev/verify/mutants.edn` holds one-line edits of `src` that each layer must catch.
+
+```shell
+bb verify          # the harness on the JVM (kaocha) and under babashka
+bb verify:bb briko.verify.numeric-test
+bb verify:record   # record the rows anew after a change meant to change a verdict
+bb pruvo recall dev/verify/registry.edn   # pruvo's own recall, after bb verify:record roots
+```
+
+The tests skip without cvc5, and fail instead with `PRUVO_REQUIRE_SOLVER=1`, as CI's Harness jobs run them. `BRIKO_VERIFY_SRC=target/verify/mutants/U3-checked-sub bb verify:bb` runs the checks of `src` against a mutant root written by `bb verify:record roots`, and they fail.
+
 ## License
 
 [0BSD](LICENSES/0BSD.txt).

@@ -1,0 +1,2 @@
+[{:target "backoff/next-delay", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-1, :class :overflow, :status "unsat"} {:goal :gap-3, :class :overflow, :status "unsat"} {:goal :gap-4, :class :overflow, :status "unsat"} {:goal :prop-2, :class :property, :status "sat"} {:goal :prop-5, :class :property, :status "sat"}]}
+ {:target "backoff/next-delay-nostable", :box :long, :rows [{:goal :gap-0, :class :overflow, :status "unsat"} {:goal :gap-1, :class :overflow, :status "unsat"} {:goal :prop-2, :class :property, :status "sat"}]}]

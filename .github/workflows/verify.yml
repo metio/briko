@@ -60,10 +60,33 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: breto run ci-lint
+  harness:
+    # The verification harness in dev/verify: briko's targets checked by
+    # the pruvo engine with the cvc5 solver .breto.edn installs, on the JVM
+    # and under babashka. PRUVO_REQUIRE_SOLVER turns a missing solver into
+    # a failure instead of a skip.
+    name: Harness (${{ matrix.runtime }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [jvm, bb]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        with:
+          registries: github:metio/toolchains
+      - env:
+          PRUVO_REQUIRE_SOLVER: "1"
+          RUNTIME: ${{ matrix.runtime }}
+        run: bb "verify:${RUNTIME}"
   verify:
     # The single required check: new jobs only need to be listed here.
     name: Verify
-    needs: [clojure, babashka, reflection, lint]
+    needs: [clojure, babashka, reflection, lint, harness]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

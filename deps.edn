@@ -32,6 +32,18 @@
                      cheshire/cheshire {:mvn/version "6.2.1"}
                      com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}
                      org.bouncycastle/bcprov-jdk18on {:mvn/version "1.87"}}}
+;; The verification harness in dev/verify: briko's targets for the pruvo
+  ;; engine, their recorded verdicts and mutants, and the clojure.test
+  ;; tests over them. pruvo evaluates code at run time, which a native
+  ;; image refuses, so the harness stays out of src and out of every
+  ;; consumer's classpath.
+  :verify {:extra-paths ["dev/verify/src" "dev/verify/test"]
+           :extra-deps {io.github.metio/pruvo {:git/tag "2026.12.5232751"
+                                               :git/sha "745d1fd5b6d439eebb7bd2e9524632b405a24811"}
+                        lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                        cheshire/cheshire {:mvn/version "6.2.1"}
+                        com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}}
+           :main-opts ["-m" "kaocha.runner" "--config-file" "dev/verify/tests.edn"]}
   :eastwood {:extra-paths ["test"]
              :extra-deps {jonase/eastwood {:mvn/version "1.4.3"}
                           org.clojure/test.check {:mvn/version "1.1.3"}

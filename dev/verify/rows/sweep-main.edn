@@ -1,0 +1,19 @@
+[{:layer :A, :root "main", :key ["briko.backoff/delays" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.backoff/jittered" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.backoff/jittered" 3], :verdict :violated, :classes [:foreign-type]}
+ {:layer :A, :root "main", :key ["briko.backoff/next-delay" 3], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.backoff/policy" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock.fake/advance!" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock.fake/advance-ns!" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock.fake/clock" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock.fake/set-wall!" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock.fake/sleeps" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/deadline" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/elapsed-ms" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/expired?" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/mono-ns" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/remaining-ms" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/remaining-ns" 1], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/sleep!" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/wait-ms" 2], :verdict :clean, :classes []}
+ {:layer :A, :root "main", :key ["briko.clock/wall-ms" 1], :verdict :clean, :classes []}]
