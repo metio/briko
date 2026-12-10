@@ -460,9 +460,9 @@
   "The permission string mode less what the permission string allowed
    leaves out."
   [mode allowed]
-  (apply str (map (fn [m a] (if (= \- a) \- m)) mode allowed)))
+  (str/join (map (fn [m a] (if (= \- a) \- m)) mode allowed)))
 
-(defmacro ^:private without-descriptors
+(defmacro ^:private with-no-descriptors
   "Runs body as on a system without /proc/self/fd, such as macOS."
   [dir & body]
   `(with-redefs-fn {#'briko.fs/descriptor-dir (str ~dir "/no-proc/self/fd")}
@@ -478,7 +478,7 @@
           created (str dir "/created")
           private (str dir "/private")]
       (is (not= "rw-rw-r--" (narrowed "rw-rw-r--" allowed)) "the umask removes group write, as 022 and 077 do")
-      (without-descriptors dir
+      (with-no-descriptors dir
         (is (= f (bfs/atomic-write! f "x" {:mode "rw-rw-r--" :on-narrowed on-narrowed})))
         (is (= tool (bfs/atomic-write! tool "#!/bin/sh\n" {:mode "rwxrwxr-x" :on-narrowed on-narrowed})))
         (is (= created (bfs/atomic-create! created "c" {:mode "rw-rw-r--" :on-narrowed on-narrowed})))
@@ -500,7 +500,7 @@
 
 (deftest without-descriptors-and-without-on-narrowed-a-narrowed-mode-is-refused
   (with-temp-dir [dir]
-    (without-descriptors dir
+    (with-no-descriptors dir
       (is (= ::bfs/not-posix (refusal #(bfs/atomic-write! (str dir "/w") "x" {:mode "rw-rw-rw-"}))))
       (is (= ::bfs/not-posix (refusal #(bfs/atomic-create! (str dir "/c") "x" {:mode "rw-rw-rw-"})))))
     (is (= [] (names dir)))))
@@ -525,9 +525,9 @@
     (let [told (atom [])
           f (str dir "/f")]
       (spit f "old")
-      (without-descriptors dir
+      (with-no-descriptors dir
         (is (= ::bfs/failed (refusal #(bfs/atomic-write! f "new" {:mode "rw-rw-rw-" :ops (fake/failing :move 1)
-                                                                   :on-narrowed (fn [m] (swap! told conj m))}))))
+                                                                  :on-narrowed (fn [m] (swap! told conj m))}))))
         (is (= ::bfs/failed (refusal #(bfs/atomic-create! (str dir "/c") "new"
                                                           {:mode "rw-rw-rw-" :ops (fake/failing :link 1)
                                                            :on-narrowed (fn [m] (swap! told conj m))})))))
