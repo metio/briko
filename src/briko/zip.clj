@@ -94,8 +94,10 @@
      by / starts with one of these strings, such as \"__MACOSX/\" for the
      resource forks macOS adds. Its name is still checked. Default none.
    - :ops, for `unpack!`, the briko.fs/FileOps that write each file:
-     briko.fs/real-ops."
-  (merge (select-keys tar/defaults [:strip :types :max-entries :max-bytes :max-entry-bytes :max-path-bytes])
+     briko.fs/real-ops.
+   - :on-narrowed, for `unpack!`, as in briko.tar/defaults: nil."
+  (merge (select-keys tar/defaults [:strip :types :max-entries :max-bytes :max-entry-bytes :max-path-bytes
+                                    :on-narrowed])
          {:max-ratio 100
           :skip-prefixes []
           :ops bfs/real-ops}))
@@ -148,6 +150,8 @@
       (refuse! ::invalid-options ":skip-prefixes must be a collection of non-blank strings" {:option :skip-prefixes}))
     (when-not (protocol/implements? bfs/FileOps ops)
       (refuse! ::invalid-options ":ops must implement briko.fs/FileOps" {:option :ops}))
+    (when-not (or (nil? (:on-narrowed opts)) (fn? (:on-narrowed opts)))
+      (refuse! ::invalid-options ":on-narrowed must be nil or a function" {:option :on-narrowed}))
     opts))
 
 ;; Reading the archive at positions
@@ -739,7 +743,8 @@
    read and write (and enter a directory), as briko.tar/permissions gives
    them, or the umask's when the archive records none. Owner, times,
    setuid, setgid and sticky bits are not restored. Nothing is forced to
-   disk.
+   disk. A mode the umask narrowed where /proc/self/fd is missing (macOS)
+   is refused unless :on-narrowed keeps it narrower (see `defaults`).
 
    Refuses as `reduce-entries` does, with ::invalid-input for a dest that
    is no directory, with ::failed when an entry cannot be written, and
@@ -751,7 +756,7 @@
    `reduce-entries`, and :ops."
   ([archive dest] (unpack! archive dest nil))
   ([archive dest opts]
-   (let [{:keys [ops] :as opts} (options opts)]
+   (let [{:keys [ops on-narrowed] :as opts} (options opts)]
      (when-not (and (or (and (string? dest) (not (str/blank? dest))) (instance? Path dest) (instance? java.io.File dest))
                     (Files/isDirectory (fs/path dest) follow))
        (refuse! ::invalid-input (str "the destination " dest " is no directory") {}))
@@ -764,7 +769,7 @@
                                            {:replace-file? true :fsync? false :ops ops})
             :file (bfs/atomic-write! (bfs/create-parents-within! dest path)
                                      (fn [channel] (write-stream! ops in channel))
-                                     (cond-> {:fsync? false :ops ops}
+                                     (cond-> {:fsync? false :ops ops :on-narrowed on-narrowed}
                                        mode (assoc :mode (tar/permissions mode false)))))
           (catch IOException e
             (refuse! ::failed (str "the entry " (shown name) " cannot be unpacked: " (ex-message e))

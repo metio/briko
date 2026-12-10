@@ -13,7 +13,7 @@
   (:import (java.io IOException)
            (java.nio ByteBuffer)
            (java.nio.file CopyOption Files LinkOption StandardCopyOption StandardOpenOption)
-           (java.nio.file.attribute PosixFilePermission PosixFilePermissions)
+           (java.nio.file.attribute FileAttribute PosixFilePermission PosixFilePermissions)
            (java.nio.channels FileChannel)
            (java.util.concurrent CountDownLatch)))
 
@@ -442,6 +442,106 @@
           (is (string? (bfs/atomic-write! (str dir "/p") "x" {:mode "rw-------"})))
           (is (= "rw-------" (bfs/permissions (str dir "/p")))))))
     (is (= ["p"] (names dir)))))
+
+;; Without /proc/self/fd
+
+(defn- umask-allows
+  "The permissions the umask lets a new file in dir have, read from a
+   file created rwxrwxrwx."
+  [dir]
+  (let [p (fs/path dir ".umask-probe")]
+    (Files/createFile p (into-array FileAttribute [(PosixFilePermissions/asFileAttribute
+                                                    (PosixFilePermissions/fromString "rwxrwxrwx"))]))
+    (try
+      (bfs/permissions (str p))
+      (finally (Files/delete p)))))
+
+(defn- narrowed
+  "The permission string mode less what the permission string allowed
+   leaves out."
+  [mode allowed]
+  (apply str (map (fn [m a] (if (= \- a) \- m)) mode allowed)))
+
+(defmacro ^:private without-descriptors
+  "Runs body as on a system without /proc/self/fd, such as macOS."
+  [dir & body]
+  `(with-redefs-fn {#'briko.fs/descriptor-dir (str ~dir "/no-proc/self/fd")}
+     (fn [] ~@body)))
+
+(deftest without-descriptors-on-narrowed-keeps-the-mode-the-umask-allowed
+  (with-temp-dir [dir]
+    (let [allowed (umask-allows dir)
+          told (atom [])
+          on-narrowed #(swap! told conj %)
+          f (str dir "/f")
+          tool (str dir "/tool")
+          created (str dir "/created")
+          private (str dir "/private")]
+      (is (not= "rw-rw-r--" (narrowed "rw-rw-r--" allowed)) "the umask removes group write, as 022 and 077 do")
+      (without-descriptors dir
+        (is (= f (bfs/atomic-write! f "x" {:mode "rw-rw-r--" :on-narrowed on-narrowed})))
+        (is (= tool (bfs/atomic-write! tool "#!/bin/sh\n" {:mode "rwxrwxr-x" :on-narrowed on-narrowed})))
+        (is (= created (bfs/atomic-create! created "c" {:mode "rw-rw-r--" :on-narrowed on-narrowed})))
+        (is (= private (bfs/atomic-write! private "p" {:mode "rw-------" :on-narrowed on-narrowed}))))
+      (is (= (narrowed "rw-rw-r--" allowed) (bfs/permissions f)))
+      (is (= "x" (slurp f)))
+      (testing "the umask leaves the owner's execute bit, so a tool stays runnable"
+        (is (= (narrowed "rwxrwxr-x" allowed) (bfs/permissions tool)))
+        (is (= "rwx" (subs (bfs/permissions tool) 0 3)))
+        (is (Files/isExecutable (fs/path tool))))
+      (is (= (narrowed "rw-rw-r--" allowed) (bfs/permissions created)))
+      (testing "each narrowed file is told once, with the mode asked for and the mode it got; a mode the umask leaves alone is not"
+        (is (= [{:file f :requested "rw-rw-r--" :granted (narrowed "rw-rw-r--" allowed)}
+                {:file tool :requested "rwxrwxr-x" :granted (narrowed "rwxrwxr-x" allowed)}
+                {:file created :requested "rw-rw-r--" :granted (narrowed "rw-rw-r--" allowed)}]
+               @told)))
+      (is (= "rw-------" (bfs/permissions private)))
+      (is (= ["created" "f" "private" "tool"] (names dir))))))
+
+(deftest without-descriptors-and-without-on-narrowed-a-narrowed-mode-is-refused
+  (with-temp-dir [dir]
+    (without-descriptors dir
+      (is (= ::bfs/not-posix (refusal #(bfs/atomic-write! (str dir "/w") "x" {:mode "rw-rw-rw-"}))))
+      (is (= ::bfs/not-posix (refusal #(bfs/atomic-create! (str dir "/c") "x" {:mode "rw-rw-rw-"})))))
+    (is (= [] (names dir)))))
+
+(deftest with-descriptors-on-narrowed-is-never-called-and-the-mode-is-exact
+  (with-temp-dir [dir]
+    (let [told (atom [])
+          f (str dir "/f")]
+      (bfs/atomic-write! f "x" {:mode "rw-rw-rw-" :on-narrowed #(swap! told conj %)})
+      (is (= "rw-rw-rw-" (bfs/permissions f)))
+      (is (= [] @told))
+      (testing "a staged file that cannot be found among the descriptors is refused, not narrowed"
+        (with-redefs-fn {#'briko.fs/descriptor-path (constantly nil)}
+          (fn []
+            (is (= ::bfs/not-posix
+                   (refusal #(bfs/atomic-write! (str dir "/g") "x" {:mode "rw-rw-rw-" :on-narrowed (fn [_] (swap! told conj :g))}))))))
+        (is (= [] @told))
+        (is (= ["f"] (names dir)))))))
+
+(deftest on-narrowed-is-told-only-of-a-file-that-is-in-place
+  (with-temp-dir [dir]
+    (let [told (atom [])
+          f (str dir "/f")]
+      (spit f "old")
+      (without-descriptors dir
+        (is (= ::bfs/failed (refusal #(bfs/atomic-write! f "new" {:mode "rw-rw-rw-" :ops (fake/failing :move 1)
+                                                                   :on-narrowed (fn [m] (swap! told conj m))}))))
+        (is (= ::bfs/failed (refusal #(bfs/atomic-create! (str dir "/c") "new"
+                                                          {:mode "rw-rw-rw-" :ops (fake/failing :link 1)
+                                                           :on-narrowed (fn [m] (swap! told conj m))})))))
+      (is (= [] @told))
+      (is (= "old" (slurp f)))
+      (is (= ["f"] (names dir))))))
+
+(deftest on-narrowed-must-be-a-function
+  (with-temp-dir [dir]
+    (doseq [bad ["warn" :warn 1 {}]]
+      (is (= ::bfs/invalid-options (refusal #(bfs/atomic-write! (str dir "/f") "x" {:on-narrowed bad}))) (pr-str bad))
+      (is (= ::bfs/invalid-options (refusal #(bfs/atomic-create! (str dir "/f") "x" {:on-narrowed bad}))) (pr-str bad)))
+    (is (= ::bfs/invalid-options (refusal #(bfs/write-private! (str dir "/f") "x" {:on-narrowed identity}))))
+    (is (= [] (names dir)))))
 
 (deftest the-chmod-never-follows-a-link-planted-at-the-staged-name
   (with-temp-dir [dir]

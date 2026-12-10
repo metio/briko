@@ -374,13 +374,41 @@
       (is (= "file over link" (slurp (str dir "/out/g"))))
       (is (fs/directory? (str dir "/out/h"))))))
 
+(deftest without-descriptors-on-narrowed-keeps-the-umask-mode-of-members
+  ;; As on macOS: no /proc/self/fd to add back what the umask removed.
+  (with-temp-dir [dir]
+    (let [archive (t/archive {:name "r/shared" :data "s" :mode 0664}
+                             {:name "r/bin/tool" :data "#!/bin/sh\n" :mode 0775}
+                             {:name "r/own" :data "o" :mode 0600}
+                             {:name "r/hard" :flag \1 :link "r/shared"})
+          told (atom [])
+          out (str dir "/out/r")]
+      (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")}
+        (fn []
+          (testing "without :on-narrowed the member is refused"
+            (is (= ::bfs/not-posix (refusal #(unpack-bytes! dir archive)))))
+          (fs/delete-tree (str dir "/out"))
+          (is (= {:entries 4 :bytes 12} (unpack-bytes! dir archive {:on-narrowed #(swap! told conj %)})))))
+      (let [shared (bfs/permissions (str out "/shared"))
+            tool (bfs/permissions (str out "/bin/tool"))]
+        (is (not= "rw-rw-r--" shared) "the umask removes group write, as 022 and 077 do")
+        (is (= "rw-" (subs shared 0 3)))
+        (is (= "rwx" (subs tool 0 3)) "the owner can still run the tool")
+        (is (= "rw-------" (bfs/permissions (str out "/own"))))
+        (is (= shared (bfs/permissions (str out "/hard"))) "the hard link copies the mode its file got")
+        (is (= [{:file (str out "/shared") :requested "rw-rw-r--" :granted shared}
+                {:file (str out "/bin/tool") :requested "rwxrwxr-x" :granted tool}]
+               @told))
+        (is (not-any? bfs/staged? (map str (fs/glob out "**" {:hidden true}))))))))
+
 (deftest unpack-checks-its-arguments
   (with-temp-dir [dir]
     (fs/write-bytes (str dir "/a.tar") (t/archive {:name "x"}))
     (is (= ::tar/invalid-input (refusal #(tar/unpack! (str dir "/none.tar") dir))))
     (is (= ::tar/invalid-input (refusal #(tar/unpack! (str dir "/a.tar") (str dir "/none")))))
     (is (= ::tar/invalid-input (refusal #(tar/unpack! nil dir))))
-    (is (= ::tar/invalid-options (refusal #(tar/unpack! (str dir "/a.tar") dir {:strip "1"}))))))
+    (is (= ::tar/invalid-options (refusal #(tar/unpack! (str dir "/a.tar") dir {:strip "1"}))))
+    (is (= ::tar/invalid-options (refusal #(tar/unpack! (str dir "/a.tar") dir {:on-narrowed :warn}))))))
 
 (deftest readable-recognises-tar-archives
   (with-temp-dir [dir]

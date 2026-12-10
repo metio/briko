@@ -81,6 +81,33 @@
        (is (= "rwxr-xr-x" (bfs/permissions (str out "/pkg/bin/tool"))))
        (is (= "rw-r--r--" (bfs/permissions (str out "/pkg/README"))) "the owner can always write")))))
 
+(deftest without-descriptors-on-narrowed-keeps-the-umask-mode-of-entries
+  ;; As on macOS: no /proc/self/fd to add back what the umask removed.
+  (z/in-temp-dir
+   (fn [dir]
+     (let [archive (str dir "/a.zip")
+           out (str dir "/out")
+           told (atom [])]
+       (fs/write-bytes archive (z/archive [{:name "pkg/shared" :data "s" :mode 0100664}
+                                           {:name "pkg/bin/tool" :data "tool" :mode 0100775}
+                                           {:name "pkg/plain" :data "no mode"}]))
+       (fs/create-dirs out)
+       (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")}
+         (fn []
+           (testing "without :on-narrowed the entry is refused"
+             (is (= ::bfs/not-posix (refusal #(zip/unpack! archive out)))))
+           (fs/delete-tree out)
+           (fs/create-dirs out)
+           (is (= {:entries 3 :bytes 12} (zip/unpack! archive out {:on-narrowed #(swap! told conj %)})))))
+       (let [shared (bfs/permissions (str out "/pkg/shared"))
+             tool (bfs/permissions (str out "/pkg/bin/tool"))]
+         (is (not= "rw-rw-r--" shared) "the umask removes group write, as 022 and 077 do")
+         (is (= "rwx" (subs tool 0 3)) "the owner can still run the tool")
+         (is (= [{:file (str out "/pkg/shared") :requested "rw-rw-r--" :granted shared}
+                 {:file (str out "/pkg/bin/tool") :requested "rwxrwxr-x" :granted tool}]
+                @told)))
+       (is (= ::zip/invalid-options (refusal #(zip/unpack! archive out {:on-narrowed "warn"}))))))))
+
 (deftest strip-drops-leading-components
   (let [bs (z/archive [{:name "top/" :mode 040755} {:name "top/a" :data "a"} {:name "top/sub/b" :data "b"}])]
     (is (= [["a" :file nil "a"] ["sub/b" :file nil "b"]] (summary bs {:strip 1})))
