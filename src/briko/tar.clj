@@ -75,14 +75,20 @@
      per compressed byte read, as briko.compress/decoding-input counts
      them: nil, off, since the other caps bound what is read whatever the
      ratio. The key is shared with briko.zip, so one limits map serves
-     both."
+     both.
+   - :on-narrowed, for `unpack!` only, briko.fs's option of that name for
+     every file it writes: nil, a member whose mode holds permissions the
+     umask removed is refused where /proc/self/fd is missing (macOS). A
+     function keeps the umask's narrower mode and is told each such file.
+     Shared with briko.zip."
   {:strip 0
    :types entry-types
    :max-entries 20000
    :max-bytes (* 64 1024 1024)
    :max-entry-bytes (* 16 1024 1024)
    :max-path-bytes 4096
-   :max-ratio nil})
+   :max-ratio nil
+   :on-narrowed nil})
 
 (def refusal-types
   "Every :type a refusal of this namespace carries."
@@ -132,6 +138,8 @@
         (refuse! ::invalid-options (str k " must be a positive integer") {:option k})))
     (when-not (or (nil? (:max-ratio opts)) (pos-int? (:max-ratio opts)))
       (refuse! ::invalid-options ":max-ratio must be nil or a positive integer" {:option :max-ratio}))
+    (when-not (or (nil? (:on-narrowed opts)) (fn? (:on-narrowed opts)))
+      (refuse! ::invalid-options ":on-narrowed must be nil or a function" {:option :on-narrowed}))
     opts))
 
 ;; Reading the stream
@@ -724,7 +732,7 @@
 (defn- unpack-hardlink!
   "Copies the regular file the hard link entry names, unpacked before it,
    to target with its permissions."
-  [dest target {:keys [name link]}]
+  [dest target {:keys [name link]} on-narrowed]
   (let [source (fs/path (bfs/resolve-within dest link))]
     (when-not (Files/isRegularFile source no-follow)
       (refuse! ::corrupt (str "the hard link " (pr-str name) " points at " (pr-str link)
@@ -738,7 +746,7 @@
                              (loop [at 0]
                                (when (< at size)
                                  (recur (+ at (.transferTo from at (- size at) channel))))))))
-                       {:mode (bfs/permissions source) :fsync? false})))
+                       {:mode (bfs/permissions source) :fsync? false :on-narrowed on-narrowed})))
 
 (defn unpack!
   "Unpacks the tar archive at the path archive, plain or gzip-compressed,
@@ -754,7 +762,10 @@
    must be a regular file unpacked before it. Permissions are the
    member's rwx bits, with the owner always able to read and write (and
    enter a directory); owner, group, times, setuid, setgid and sticky bits
-   are not restored. Nothing is forced to disk.
+   are not restored. Nothing is forced to disk. Where the umask removed
+   permissions a member asks for and /proc/self/fd is missing to add them
+   back (macOS), the member is refused unless :on-narrowed is given, which
+   keeps the narrower mode (see `defaults`).
 
    Refuses as `reduce-entries` does, with ::corrupt for a hard link to no
    earlier file, with ::invalid-input for an archive that cannot be
@@ -765,7 +776,8 @@
    `reduce-entries`."
   ([archive dest] (unpack! archive dest nil))
   ([archive dest opts]
-   (let [source (path-of archive "the archive")]
+   (let [source (path-of archive "the archive")
+         on-narrowed (:on-narrowed opts)]
      (when-not (Files/isDirectory (path-of dest "the destination") (make-array LinkOption 0))
        (refuse! ::invalid-input (str "the destination " dest " is no directory") {}))
      (with-open [^InputStream in (try
@@ -779,9 +791,10 @@
             (try
               (case type
                 :dir (unpack-dir! target mode)
-                :file (bfs/atomic-write! target (file-content entry) {:mode (permissions mode false) :fsync? false})
+                :file (bfs/atomic-write! target (file-content entry)
+                                         {:mode (permissions mode false) :fsync? false :on-narrowed on-narrowed})
                 :symlink (bfs/replace-symlink! target link {:replace-file? true :fsync? false})
-                :hardlink (unpack-hardlink! dest target entry))
+                :hardlink (unpack-hardlink! dest target entry on-narrowed))
               (catch IOException e
                 (refuse! ::failed (str "the entry " (pr-str name) " cannot be unpacked: " (ex-message e))
                          {:entry name} e)))

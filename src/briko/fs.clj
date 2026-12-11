@@ -145,6 +145,15 @@
      the followed file must lie in: nil, anywhere.
    - :replace-file?, for `replace-symlink!` only, whether a regular file
      at the path may be replaced by the link: false.
+   - :on-narrowed, for `atomic-write!` and `atomic-create!`, what happens
+     when :mode holds permissions the umask removed and the open file
+     cannot be reached through /proc/self/fd to add them, as on macOS:
+     nil, the write is refused with ::not-posix. A function keeps the
+     narrower mode the umask allowed and is called once the file is in
+     place with {:file path :requested mode :granted mode}, both modes as
+     strings such as \"rw-rw-r--\". The mode is never widened through a
+     chmod by name, which a link planted at the staged name would
+     redirect. Where /proc/self/fd exists the function is never called.
    - :ops, the FileOps that perform the writing steps: `real-ops`. A test
      passes a fake from `briko.fs.fake` to make a step fail."
   {:fsync? true
@@ -153,6 +162,7 @@
    :symlink :replace
    :root nil
    :replace-file? false
+   :on-narrowed nil
    :ops real-ops})
 
 (def max-links
@@ -192,6 +202,8 @@
         (refuse! ::invalid-options (str k " must be true or false") {:option k})))
     (when-not (protocol/implements? FileOps (:ops opts))
       (refuse! ::invalid-options ":ops must implement briko.fs/FileOps" {:option :ops}))
+    (when-not (or (nil? (:on-narrowed opts)) (fn? (:on-narrowed opts)))
+      (refuse! ::invalid-options ":on-narrowed must be nil or a function" {:option :on-narrowed}))
     opts))
 
 (defn- path-of
@@ -280,14 +292,25 @@
     (refuse! ::invalid-options ":mode must be nil, :keep, a permission string or a set of PosixFilePermission"
              {:option :mode})))
 
+(def ^:private descriptor-dir
+  "The directory that lists this process's open descriptors as entries a
+   chmod follows to the open file itself. Linux has it; macOS has no
+   /proc."
+  "/proc/self/fd")
+
+(defn- descriptors?
+  "Whether this system lists open descriptors in `descriptor-dir`."
+  []
+  (Files/isDirectory (fs/path descriptor-dir) follow))
+
 (defn- descriptor-path
   "The /proc/self/fd entry of an open channel on the file at p, found as
    the entry that is the same file as p, or nil when there is none: no
    /proc, or p no longer names the file the channel has open. A chmod of
    that entry changes the open file itself, whatever p names by then."
   [^Path p]
-  (let [fds (fs/path "/proc/self/fd")]
-    (when (Files/isDirectory fds follow)
+  (let [fds (fs/path descriptor-dir)]
+    (when (descriptors?)
       (some (fn [entry]
               (try
                 (when (Files/isSameFile entry p) entry)
@@ -416,15 +439,19 @@
   (= "java.nio.file.AtomicMoveNotSupportedException" (.getName (class e))))
 
 (defn- write-temp!
-  "Creates the temporary file beside target and writes content to it,
-   returning its path. Retries a name that already exists, which only a
-   planted file can cause.
+  "Creates the temporary file beside target and writes content to it.
+   Retries a name that already exists, which only a planted file can
+   cause.
 
    With perms the file is created with them less what the umask removes,
    so it never grants more than perms while it is written; the umask's
    removals are added back once the content is in and before the force,
-   so the mode is on disk with the data."
-  ^Path [ops ^Path dir ^Path target content ^Set perms fsync?]
+   so the mode is on disk with the data. With narrow? and no
+   `descriptor-dir` to add them through, they stay removed.
+
+   Returns {:temp path}, with :narrowed {:requested mode :granted mode}
+   when the file kept a narrower mode than perms."
+  [ops ^Path dir ^Path target content ^Set perms fsync? narrow?]
   (loop [attempt 0]
     (let [temp (.resolve dir ^String (temp-name (str (.getFileName target))))
           channel (try
@@ -435,22 +462,26 @@
                       nil))]
       (if-not channel
         (recur (inc attempt))
-        (do
-          (try
-            (with-open [^FileChannel channel channel]
-              (when perms (check-within! temp perms))
-              (if (fn? content)
-                (content channel)
-                (-write! ops channel (bytes-of content)))
-              (when (and perms (not= (set perms) (set (permissions-of temp))))
-                (set-mode! temp perms))
-              (when fsync? (-force! ops channel)))
-            ;; Whatever was thrown, the file this call created is removed first.
-            #_{:splint/disable [lint/catch-throwable]}
-            (catch Throwable e
-              (Files/deleteIfExists temp)
-              (throw e)))
-          temp)))))
+        (try
+          (with-open [^FileChannel channel channel]
+            (when perms (check-within! temp perms))
+            (if (fn? content)
+              (content channel)
+              (-write! ops channel (bytes-of content)))
+            (let [granted (when perms (permissions-of temp))
+                  narrowed (when (and perms (not= (set perms) (set granted)))
+                             (if (and narrow? (not (descriptors?)))
+                               {:requested (PosixFilePermissions/toString perms)
+                                :granted (PosixFilePermissions/toString granted)}
+                               (set-mode! temp perms)))]
+              (when fsync? (-force! ops channel))
+              (cond-> {:temp temp}
+                narrowed (assoc :narrowed narrowed))))
+          ;; Whatever was thrown, the file this call created is removed first.
+          #_{:splint/disable [lint/catch-throwable]}
+          (catch Throwable e
+            (Files/deleteIfExists temp)
+            (throw e)))))))
 
 (defn- follow-links
   "The path of the file the chain of symbolic links at p ends at: its
@@ -536,12 +567,14 @@
    ::failed when writing or renaming fails. In every case, and when a
    content function throws, the temporary file is removed and the file at
    path is untouched. A content function's own exception is rethrown as
-   it is. Options :fsync?, :private?, :mode, :symlink, :root and :ops
-   (see `defaults`)."
+   it is. With :on-narrowed, a :mode the umask narrowed on a system
+   without /proc/self/fd is kept narrower instead of refused. Options
+   :fsync?, :private?, :mode, :symlink, :root, :on-narrowed and :ops (see
+   `defaults`)."
   ([path content] (atomic-write! path content nil))
   ([path content opts]
-   (let [{:keys [fsync? private? mode symlink root ops] :as opts}
-         (options opts #{:fsync? :private? :mode :symlink :root :ops} #{:fsync? :private?})
+   (let [{:keys [fsync? private? mode symlink root on-narrowed ops] :as opts}
+         (options opts #{:fsync? :private? :mode :symlink :root :on-narrowed :ops} #{:fsync? :private?})
          perms (check-write-options! opts)
          given (path-of path)]
      (when-not (or (fn? content) (string? content) (bytes? content))
@@ -554,10 +587,11 @@
                    private? (PosixFilePermissions/fromString private-file)
                    (= :keep mode) (when (Files/isRegularFile target no-follow) (permissions-of target))
                    :else perms)
-           temp (try
-                  (write-temp! ops dir target content perms fsync?)
-                  (catch IOException e
-                    (refuse! ::failed (str target " cannot be written: " (io-message e)) {:file (str target)} e)))]
+           {:keys [temp narrowed]}
+           (try
+             (write-temp! ops dir target content perms fsync? (some? on-narrowed))
+             (catch IOException e
+               (refuse! ::failed (str target " cannot be written: " (io-message e)) {:file (str target)} e)))]
        (try
          (-move! ops temp target)
          ;; Whatever was thrown, the file this call created is removed first.
@@ -580,6 +614,7 @@
              (refuse! ::failed (str "the directory of " target " cannot be forced to disk, so the new file"
                                     " is in place but may not survive a crash: " (io-message e))
                       {:file (str target)} e))))
+       (when narrowed (on-narrowed (assoc narrowed :file (str target))))
        (str target)))))
 
 ;; Creating once
@@ -607,12 +642,12 @@
    when the file system cannot keep the mode, and ::failed when writing or
    linking fails, an IOException of a content function included. In every
    case the staged file is removed. Any other exception of a content
-   function is rethrown as it is. Options :fsync?, :mode
+   function is rethrown as it is. Options :fsync?, :mode, :on-narrowed
    and :ops (see `defaults`); :mode :keep is refused, there being nothing
    to keep."
   ([path content] (atomic-create! path content nil))
   ([path content opts]
-   (let [{:keys [fsync? mode ops]} (options opts #{:fsync? :mode :ops} #{:fsync?})
+   (let [{:keys [fsync? mode on-narrowed ops]} (options opts #{:fsync? :mode :on-narrowed :ops} #{:fsync?})
          _ (when (= :keep mode)
              (refuse! ::invalid-options ":mode :keep needs a file to keep the mode of" {:option :mode}))
          perms (or (mode-of mode) (PosixFilePermissions/fromString private-file))
@@ -626,10 +661,11 @@
      ;; that cannot be installed.
      (when (Files/exists target no-follow)
        (refuse! ::exists (str target " already exists") {:file (str target)}))
-     (let [temp (try
-                  (write-temp! ops dir target content perms fsync?)
-                  (catch IOException e
-                    (refuse! ::failed (str target " cannot be written: " (io-message e)) {:file (str target)} e)))]
+     (let [{:keys [temp narrowed]}
+           (try
+             (write-temp! ops dir target content perms fsync? (some? on-narrowed))
+             (catch IOException e
+               (refuse! ::failed (str target " cannot be written: " (io-message e)) {:file (str target)} e)))]
        (try
          (-link! ops target temp)
          (catch FileAlreadyExistsException e
@@ -648,6 +684,7 @@
              (refuse! ::failed (str "the directory of " target " cannot be forced to disk, so the new file"
                                     " is in place but may not survive a crash: " (io-message e))
                       {:file (str target)} e))))
+       (when narrowed (on-narrowed (assoc narrowed :file (str target))))
        (str target)))))
 
 ;; Containment below a root
