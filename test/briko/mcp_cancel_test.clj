@@ -187,6 +187,30 @@
     (is (empty? (inflight/running reg)))
     (deliver stuck :late)))
 
+(deftest a-cancelled-request-is-still-abandoned-at-its-deadline
+  ;; The token keeps its first reason, so a handler that ignores its
+  ;; cancellation never sees :deadline; the registry abandons it all the
+  ;; same and frees its slot.
+  (doseq [[why cancel!] [["user" (fn [reg _] (inflight/cancel! reg [nil 1] "user"))]
+                         [:closed (fn [_ parent] (cancel/cancel! parent :closed))]]]
+    (testing (pr-str why)
+      (let [c (cfake/clock)
+            parent (cancel/token {:clock c})
+            reg (inflight/registry {:deadline-ms 5 :clock c :max-requests 1})
+            stuck (promise)
+            o (inflight/start! reg [nil 1] (fn [_] @stuck) {:parent parent})]
+        (is (true? (cancel! reg parent)))
+        (is (= ::timeout (deref o 100 ::timeout)) "negative control: before the deadline it waits for the handler")
+        (is (= #{[nil 1]} (inflight/running reg)))
+        (cfake/advance! c 5)
+        (is (= {:outcome :cancelled :reason why} (deref o 2000 ::timeout)))
+        (is (empty? (inflight/running reg)))
+        (let [next-start (inflight/start! reg [nil 2] (constantly 2) nil)]
+          (is (not= :busy next-start) "the slot is free")
+          (when-not (keyword? next-start)
+            (is (= {:outcome :done :value 2} (deref next-start 2000 ::timeout)))))
+        (deliver stuck :late)))))
+
 (deftest a-value-returned-after-the-deadline-is-a-deadline-outcome
   ;; The handler sees its deadline pass and returns before the watcher
   ;; wakes; the value it returns is late all the same.
