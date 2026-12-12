@@ -138,7 +138,9 @@
    `{:outcome :done :value v}`, `{:outcome :failed :error e}` for a
    Throwable f threw, `{:outcome :cancelled :reason r}` when the token
    was cancelled by `cancel!` or its parent, or `{:outcome :deadline}`
-   when the deadline passed before f returned a value. f and :on-outcome
+   when the deadline passed before f returned a value. A request
+   cancelled before its deadline is abandoned at the deadline when f has
+   not returned by then, with the :cancelled outcome. f and :on-outcome
    run on threads of their own with the dynamic bindings of the thread
    that called `start!`. The key is freed before
    :on-outcome is called, so a client that reuses the id once it read
@@ -168,21 +170,26 @@
       @admitted
       ;; f returning after its deadline, such as a handler that noticed
       ;; the deadline before this watcher woke, is a deadline outcome.
+      ;; The watcher abandons f once the deadline passed whatever reason
+      ;; the token keeps: a token cancelled first never reads :deadline,
+      ;; and a handler that ignores its cancellation would otherwise hold
+      ;; its slot for good. The wait is at least 1 ms, since remaining-ms
+      ;; is 0 from the deadline on.
       (let [result (spawn! #(let [v (f t)] (if (= :deadline (cancel/reason t)) ::deadline v)))
             outcome (promise)]
         (spawn! (fn []
                   (let [v (loop []
                             (let [ms (cancel/remaining-ms t)
-                                  v (deref result (min 50 (long (or ms 50))) ::waiting)]
+                                  v (deref result (max 1 (min 50 (long (or ms 50)))) ::waiting)]
                               (cond
                                 (not= ::waiting v) v
-                                (= :deadline (cancel/reason t)) ::deadline
+                                (or (= :deadline (cancel/reason t)) (some-> (cancel/remaining-ms t) zero?)) ::deadline
                                 :else (recur))))]
                     (swap! running #(if (identical? t (get % key)) (dissoc % key) %))
                     (let [o (cond
-                              (= ::deadline v) (do (cancel/cancel! t :deadline) {:outcome :deadline})
                               (and (cancel/cancelled? t) (not= :deadline (cancel/reason t)))
                               {:outcome :cancelled :reason (cancel/reason t)}
+                              (= ::deadline v) (do (cancel/cancel! t :deadline) {:outcome :deadline})
                               (instance? Throwable v) {:outcome :failed :error v}
                               :else {:outcome :done :value v})]
                       (try (when on-outcome (on-outcome o))
