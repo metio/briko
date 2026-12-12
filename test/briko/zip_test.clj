@@ -81,18 +81,37 @@
        (is (= "rwxr-xr-x" (bfs/permissions (str out "/pkg/bin/tool"))))
        (is (= "rw-r--r--" (bfs/permissions (str out "/pkg/README"))) "the owner can always write")))))
 
-(deftest without-descriptors-on-narrowed-keeps-the-umask-mode-of-entries
-  ;; As on macOS: no /proc/self/fd to add back what the umask removed.
+(deftest without-descriptors-the-entries-get-exactly-their-mode
+  ;; As on macOS: no /proc/self/fd, so the mode is set by name in a
+  ;; directory no other user can change.
   (z/in-temp-dir
    (fn [dir]
      (let [archive (str dir "/a.zip")
            out (str dir "/out")
            told (atom [])]
        (fs/write-bytes archive (z/archive [{:name "pkg/shared" :data "s" :mode 0100664}
+                                           {:name "pkg/bin/tool" :data "tool" :mode 0100775}]))
+       (fs/create-dirs out)
+       (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")}
+         (fn []
+           (is (= {:entries 2 :bytes 5} (zip/unpack! archive out {:on-narrowed #(swap! told conj %)})))))
+       (is (= "rw-rw-r--" (bfs/permissions (str out "/pkg/shared"))))
+       (is (= "rwxrwxr-x" (bfs/permissions (str out "/pkg/bin/tool"))))
+       (is (= [] @told) "nothing was narrowed")))))
+
+(deftest without-a-safe-restore-on-narrowed-keeps-the-umask-mode-of-entries
+  ;; As on macOS with every directory on the way open to other users.
+  (z/in-temp-dir
+   (fn [dir]
+     (let [archive (str dir "/a.zip")
+           out (str (fs/real-path dir) "/out")
+           told (atom [])]
+       (fs/write-bytes archive (z/archive [{:name "pkg/shared" :data "s" :mode 0100664}
                                            {:name "pkg/bin/tool" :data "tool" :mode 0100775}
                                            {:name "pkg/plain" :data "no mode"}]))
        (fs/create-dirs out)
-       (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")}
+       (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")
+                        #'briko.fs/staging-dir (constantly nil)}
          (fn []
            (testing "without :on-narrowed the entry is refused"
              (is (= ::bfs/not-posix (refusal #(zip/unpack! archive out)))))

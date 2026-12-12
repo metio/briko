@@ -743,8 +743,9 @@
    read and write (and enter a directory), as briko.tar/permissions gives
    them, or the umask's when the archive records none. Owner, times,
    setuid, setgid and sticky bits are not restored. Nothing is forced to
-   disk. A mode the umask narrowed where /proc/self/fd is missing (macOS)
-   is refused unless :on-narrowed keeps it narrower (see `defaults`).
+   disk. A mode the umask narrowed that cannot be restored safely (see
+   briko.fs/defaults) is refused unless :on-narrowed keeps it narrower
+   (see `defaults`).
 
    Refuses as `reduce-entries` does, with ::invalid-input for a dest that
    is no directory, with ::failed when an entry cannot be written, and

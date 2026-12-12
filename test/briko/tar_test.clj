@@ -374,16 +374,43 @@
       (is (= "file over link" (slurp (str dir "/out/g"))))
       (is (fs/directory? (str dir "/out/h"))))))
 
-(deftest without-descriptors-on-narrowed-keeps-the-umask-mode-of-members
-  ;; As on macOS: no /proc/self/fd to add back what the umask removed.
+(deftest without-descriptors-the-members-get-exactly-their-mode
+  ;; As GraalVM's macOS archive under umask 022: group-writable
+  ;; directories holding group-writable files and tools, on a system
+  ;; without /proc/self/fd.
+  (with-temp-dir [dir]
+    (let [archive (t/archive {:name "r/" :flag \5 :mode 0775}
+                             {:name "r/lib/" :flag \5 :mode 0775}
+                             {:name "r/lib/shared" :data "s" :mode 0664}
+                             {:name "r/lib/bin/tool" :data "#!/bin/sh\n" :mode 0775}
+                             {:name "r/own" :data "o" :mode 0600}
+                             {:name "r/hard" :flag \1 :link "r/lib/shared"})
+          told (atom [])
+          out (str dir "/out/r")]
+      (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")}
+        (fn []
+          (unpack-bytes! dir archive {:on-narrowed #(swap! told conj %)})))
+      (is (= "rwxrwxr-x" (bfs/permissions (str out "/lib"))))
+      (is (= "rw-rw-r--" (bfs/permissions (str out "/lib/shared"))))
+      (is (= "rwxrwxr-x" (bfs/permissions (str out "/lib/bin/tool"))))
+      (is (= "rw-------" (bfs/permissions (str out "/own"))))
+      (is (= "rw-rw-r--" (bfs/permissions (str out "/hard"))))
+      (is (= "s" (slurp (str out "/lib/shared"))))
+      (is (= [] @told) "nothing was narrowed")
+      (is (not-any? bfs/staged? (map str (fs/glob (str dir "/out") "**" {:hidden true})))))))
+
+(deftest without-a-safe-restore-on-narrowed-keeps-the-umask-mode-of-members
+  ;; As on macOS with every directory on the way open to other users:
+  ;; nowhere to add back safely what the umask removed.
   (with-temp-dir [dir]
     (let [archive (t/archive {:name "r/shared" :data "s" :mode 0664}
                              {:name "r/bin/tool" :data "#!/bin/sh\n" :mode 0775}
                              {:name "r/own" :data "o" :mode 0600}
                              {:name "r/hard" :flag \1 :link "r/shared"})
           told (atom [])
-          out (str dir "/out/r")]
-      (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")}
+          out (str (fs/real-path dir) "/out/r")]
+      (with-redefs-fn {#'briko.fs/descriptor-dir (str dir "/no-proc/self/fd")
+                       #'briko.fs/staging-dir (constantly nil)}
         (fn []
           (testing "without :on-narrowed the member is refused"
             (is (= ::bfs/not-posix (refusal #(unpack-bytes! dir archive)))))

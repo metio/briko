@@ -78,9 +78,10 @@
      both.
    - :on-narrowed, for `unpack!` only, briko.fs's option of that name for
      every file it writes: nil, a member whose mode holds permissions the
-     umask removed is refused where /proc/self/fd is missing (macOS). A
-     function keeps the umask's narrower mode and is told each such file.
-     Shared with briko.zip."
+     umask removed is refused where they cannot be added back safely:
+     without /proc/self/fd (macOS) and with every directory on the way
+     open to other users. A function keeps the umask's narrower mode and
+     is told each such file. Shared with briko.zip."
   {:strip 0
    :types entry-types
    :max-entries 20000
@@ -762,10 +763,10 @@
    must be a regular file unpacked before it. Permissions are the
    member's rwx bits, with the owner always able to read and write (and
    enter a directory); owner, group, times, setuid, setgid and sticky bits
-   are not restored. Nothing is forced to disk. Where the umask removed
-   permissions a member asks for and /proc/self/fd is missing to add them
-   back (macOS), the member is refused unless :on-narrowed is given, which
-   keeps the narrower mode (see `defaults`).
+   are not restored. Nothing is forced to disk. Permissions the umask
+   removed are added back as briko.fs/atomic-write! does; where that
+   cannot be done safely, the member is refused unless :on-narrowed is
+   given, which keeps the narrower mode (see `defaults`).
 
    Refuses as `reduce-entries` does, with ::corrupt for a hard link to no
    earlier file, with ::invalid-input for an archive that cannot be
