@@ -356,6 +356,53 @@
     (is (= ::tar/corrupt (refusal #(unpack-bytes! dir (t/archive {:name "s" :flag \2 :link "x"}
                                                                  {:name "h" :flag \1 :link "s"})))))))
 
+(deftest hard-links-count-their-file-against-max-bytes
+  (let [limit (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:type :limit]))))
+        too-large {:type ::tar/too-large :limit :max-bytes}]
+    (is (= too-large (limit #(tar/entries (t/archive {:name "a" :data "abcd"}
+                                                     {:name "h1" :flag \1 :link "a"}
+                                                     {:name "h2" :flag \1 :link "a"})
+                                          {:max-bytes 10}))))
+    (is (= 3 (count (tar/entries (t/archive {:name "a" :data "abcd"}
+                                            {:name "h1" :flag \1 :link "a"}
+                                            {:name "h2" :flag \1 :link "a"})
+                                 {:max-bytes 12}))))
+    (testing "a link to a link counts the file the first one copied"
+      (is (= too-large (limit #(tar/entries (t/archive {:name "a" :data "abcd"}
+                                                       {:name "h1" :flag \1 :link "a"}
+                                                       {:name "h2" :flag \1 :link "h1"})
+                                            {:max-bytes 10})))))
+    (testing "a link counts the file at its path when the link is read, not an earlier one"
+      (is (= too-large (limit #(tar/entries (t/archive {:name "a" :data "a"}
+                                                       {:name "a" :data "abcdefgh"}
+                                                       {:name "h" :flag \1 :link "a"})
+                                            {:max-bytes 16})))))
+    (testing "a small archive of one file and ten links to it is refused at the default cap"
+      (with-temp-dir [dir]
+        (let [bomb (t/gzip (apply t/archive {:name "big" :data (byte-array (:max-entry-bytes tar/defaults))}
+                                  (for [i (range 10)] {:name (str "link" i) :flag \1 :link "big"})))]
+          (is (< (alength bomb) (* 64 1024)))
+          (is (= too-large (limit #(unpack-bytes! dir bomb))))
+          (is (<= (reduce + (map fs/size (filter fs/regular-file? (fs/glob (str dir "/out") "**"))))
+                  (:max-bytes tar/defaults))))))))
+
+(deftest hard-links-name-only-files-read-before-them
+  (doseq [members [[{:name "h" :flag \1 :link "missing"}]
+                   [{:name "h" :flag \1 :link "h"}]
+                   [{:name "d/" :flag \5} {:name "h" :flag \1 :link "d"}]
+                   [{:name "s" :flag \2 :link "x"} {:name "h" :flag \1 :link "s"}]
+                   [{:name "a" :data "a"} {:name "a" :flag \5} {:name "h" :flag \1 :link "a"}]
+                   [{:name "a" :data "a"} {:name "a" :flag \2 :link "x"} {:name "h" :flag \1 :link "a"}]]]
+    (testing (pr-str members)
+      (is (= ::tar/corrupt (refusal #(tar/entries (apply t/archive members)))))))
+  (testing "a file that was in dest before the unpack"
+    (with-temp-dir [dir]
+      (fs/create-dirs (str dir "/out"))
+      (spit (str dir "/out/secret.txt") "pre-existing secret\n")
+      (is (= ::tar/corrupt (refusal #(unpack-bytes! dir (t/archive {:name "public/copy.txt" :flag \1
+                                                                    :link "secret.txt"})))))
+      (is (not (fs/exists? (str dir "/out/public/copy.txt")))))))
+
 (deftest a-later-member-replaces-an-earlier-one-without-following-it
   (with-temp-dir [dir]
     (let [victim (str dir "/victim")]
