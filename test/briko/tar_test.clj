@@ -346,7 +346,9 @@
 
 (deftest a-hard-link-through-a-symlinked-parent-or-to-no-file-is-refused
   (with-temp-dir [dir]
-    (is (= ::bfs/through-symlink
+    ;; l/secret is no path the archive held a file at, so the reader
+    ;; refuses the link before unpack! would meet the symbolic link l
+    (is (= ::tar/corrupt
            (refusal #(unpack-bytes! dir (t/archive {:name "d" :flag \5} {:name "d/secret" :data "s"}
                                                    {:name "l" :flag \2 :link "d"}
                                                    {:name "leak" :flag \1 :link "l/secret"})))))
@@ -402,6 +404,20 @@
       (is (= ::tar/corrupt (refusal #(unpack-bytes! dir (t/archive {:name "public/copy.txt" :flag \1
                                                                     :link "secret.txt"})))))
       (is (not (fs/exists? (str dir "/out/public/copy.txt")))))))
+
+(deftest a-hard-link-copies-no-more-than-its-file-was-counted-at
+  (with-temp-dir [dir]
+    (let [out (str dir "/out")
+          archive (t/archive {:name "a" :data "a"} {:name "A" :data "abcdefgh"} {:name "h" :flag \1 :link "a"})]
+      (fs/create-dirs out)
+      (spit (str out "/probe") "")
+      (if (fs/exists? (str out "/PROBE"))
+        (testing "where the file system folds case, A replaces a, and the link to a is refused"
+          (is (= ::tar/corrupt (refusal #(unpack-bytes! dir archive))))
+          (is (not (fs/exists? (str out "/h")))))
+        (testing "where it does not, a and A are two files"
+          (is (= {:entries 3 :bytes 9} (unpack-bytes! dir archive)))
+          (is (= "a" (slurp (str out "/h")))))))))
 
 (deftest a-later-member-replaces-an-earlier-one-without-following-it
   (with-temp-dir [dir]

@@ -17,7 +17,7 @@
    path, no `..`, no NUL, nothing longer than :max-path-bytes. A symbolic link may only point
    inside the archive's root, by a target whose `..` components all come
    first and climb no higher than the root; a hard link only at a file
-   unpacked before it. Device files, FIFOs and every entry type the reader
+   the archive holds before it. Device files, FIFOs and every entry type the reader
    does not know are refused rather than skipped, as are the types the
    caller leaves out of :types. While unpacking, no entry is written
    through a symbolic link or a file on its way, so a link the archive
@@ -67,7 +67,8 @@
    - :max-entries, how many headers the archive may hold, metadata headers
      and sparse extension blocks included: 20000.
    - :max-bytes, the sum of the sizes all headers declare, a sparse file
-     counted at its full size: 64 MiB.
+     counted at its full size and a hard link at the size of the file it
+     names, which it copies: 64 MiB.
    - :max-entry-bytes, the largest size one member may declare: 16 MiB.
    - :max-path-bytes, the longest member name or link target in UTF-8
      bytes: 4096, Linux's PATH_MAX.
@@ -550,7 +551,8 @@
    path it unpacks to after :strip, :type (one of `entry-types`), :mode
    the permission bits including setuid, setgid and sticky, :size in
    bytes, :in an InputStream over its data, valid only during the call,
-   and for links :link, the target (a hard link's after :strip). A sparse
+   and for links :link, the target (a hard link's after :strip). A hard
+   link also has :link-size, the size of the file it names. A sparse
    file also has :sparse, its [offset length] chunks in order, and :in
    then yields only the stored chunks, one after another, while :size is
    the full size. f need not read :in; what it leaves is skipped.
@@ -561,7 +563,8 @@
    :max-entry-bytes and :max-path-bytes (see `defaults`).
 
    Refuses with ::corrupt (a bad checksum or field, a malformed pax
-   record or sparse map), ::truncated (the archive ends before its
+   record or sparse map, a hard link to no file the archive holds before
+   it), ::truncated (the archive ends before its
    end-of-archive marker), ::too-large (a cap is passed; :limit names it),
    ::unsupported-type (a device, a FIFO, an unknown header type, a pax
    sparse file, or a type outside :types) and ::escapes (a name or link
@@ -578,10 +581,14 @@
                  (when (> bytes (long max-bytes))
                    (refuse! ::too-large (str "the archive declares more than " max-bytes " bytes")
                             {:limit :max-bytes})))]
+    ;; files maps the path of every file yielded so far, a hard link's
+    ;; included, to its size: a hard link may name only one of them, and
+    ;; counts its size, since it copies the file whatever it declares.
     (loop [acc init
            overrides {}
            headers 0
-           total 0]
+           total 0
+           files {}]
       (when-not (read-block! in buf)
         (truncated!))
       (if (zero-block? buf)
@@ -605,7 +612,7 @@
                 (let [records (pax-records (read-data! in size))]
                   (when (some #(str/starts-with? % "GNU.sparse.") (keys records))
                     (refuse! ::unsupported-type "the archive holds a pax sparse file, which is not unpacked" {}))
-                  (recur acc (if (= \x (:flag h)) (merge overrides records) overrides) headers (+ total size))))
+                  (recur acc (if (= \x (:flag h)) (merge overrides records) overrides) headers (+ total size) files)))
 
             (\L \K)
             (do (when (> size (inc (long max-path-bytes)))
@@ -616,7 +623,7 @@
                          (if (= \L (:flag h))
                            (cond-> overrides (not (contains? overrides "path")) (assoc "path" text))
                            (cond-> overrides (not (contains? overrides "linkpath")) (assoc "linkpath" text)))
-                         headers (+ total size))))
+                         headers (+ total size) files)))
 
             (let [sparse? (= \S (:flag h))
                   ;; the full size is read before extension blocks reuse buf
@@ -644,15 +651,28 @@
                                           " is larger than " max-entry-bytes " bytes")
                          {:limit :max-entry-bytes :entry (get overrides "path" (:name h))}))
               (let [entry (member h overrides opts)
+                    link-size (when (= :hardlink (:type entry))
+                                (or (get files (:link entry))
+                                    (refuse! ::corrupt (str "the hard link " (pr-str (:name entry)) " points at "
+                                                            (pr-str (:link entry)) ", which is no file read before it")
+                                             {:entry (:name entry)})))
+                    total (+ total (long (or link-size 0)))
+                    _ (when link-size (count! headers total))
+                    files (case (:type entry)
+                            nil files
+                            :file (assoc files (:path entry) full)
+                            :hardlink (assoc files (:path entry) link-size)
+                            (dissoc files (:path entry)))
                     remaining (volatile! size)
                     acc (if entry
                           (f acc (cond-> (assoc entry :size full :in (bounded in remaining))
-                                   sparse? (assoc :sparse chunks)))
+                                   sparse? (assoc :sparse chunks)
+                                   link-size (assoc :link-size link-size)))
                           acc)]
                 (skip! in (+ (long @remaining) (padding size)))
                 (if (reduced? acc)
                   @acc
-                  (recur acc {} headers total))))))))))
+                  (recur acc {} headers total files))))))))))
 
 (defn entries
   "The members of the tar archive in, an InputStream or a byte array, as
@@ -732,12 +752,18 @@
 
 (defn- unpack-hardlink!
   "Copies the regular file the hard link entry names, unpacked before it,
-   to target with its permissions."
-  [dest target {:keys [name link]} on-narrowed]
+   to target with its permissions. The file may be no larger than the
+   :link-size the reader counted for it: on a file system that folds case
+   or normalizes names, two names of the archive can share one file."
+  [dest target {:keys [name link link-size]} on-narrowed]
   (let [source (fs/path (bfs/resolve-within dest link))]
     (when-not (Files/isRegularFile source no-follow)
       (refuse! ::corrupt (str "the hard link " (pr-str name) " points at " (pr-str link)
                               ", which is no file unpacked before it")
+               {:entry name}))
+    (when (> (Files/size source) (long link-size))
+      (refuse! ::corrupt (str "the hard link " (pr-str name) " points at " (pr-str link)
+                              ", which a later member of another name replaced")
                {:entry name}))
     (bfs/atomic-write! target
                        (fn [^FileChannel channel]
