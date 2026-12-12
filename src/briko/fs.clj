@@ -13,7 +13,10 @@
    When the file system cannot rename atomically, the write is refused;
    it never falls back to a copy that a reader could see half done. With
    :mode the staged file carries its final permissions before the rename,
-   so the path never shows the file with the umask's mode. With
+   so the path never shows the file with the umask's mode; where those
+   need a chmod by name (no /proc/self/fd, as on macOS) and the directory
+   is open to other users, the file is staged in the nearest directory
+   above it that is not, and renamed from there. With
    `:symlink :follow` a symbolic link at the path is followed and the file
    it ends at is replaced, so the link stays.
 
@@ -146,14 +149,17 @@
    - :replace-file?, for `replace-symlink!` only, whether a regular file
      at the path may be replaced by the link: false.
    - :on-narrowed, for `atomic-write!` and `atomic-create!`, what happens
-     when :mode holds permissions the umask removed and the open file
-     cannot be reached through /proc/self/fd to add them, as on macOS:
-     nil, the write is refused with ::not-posix. A function keeps the
-     narrower mode the umask allowed and is called once the file is in
-     place with {:file path :requested mode :granted mode}, both modes as
-     strings such as \"rw-rw-r--\". The mode is never widened through a
-     chmod by name, which a link planted at the staged name would
-     redirect. Where /proc/self/fd exists the function is never called.
+     when :mode holds permissions the umask removed and they cannot be
+     added back safely: nil, the write is refused with ::not-posix. A
+     function keeps the narrower mode the umask allowed and is called
+     once the file is in place with {:file path :requested mode :granted
+     mode}, both modes as strings such as \"rw-rw-r--\". Where
+     /proc/self/fd exists the permissions are added through the open
+     file. Without it, as on macOS, the file is staged in a directory no
+     other user can change, beside the path or in a directory above it,
+     and its mode set there by name, where no planted link can redirect
+     the chmod; only when every directory on the way is open to other
+     users is the function called.
    - :ops, the FileOps that perform the writing steps: `real-ops`. A test
      passes a fake from `briko.fs.fake` to make a step fail."
   {:fsync? true
@@ -338,6 +344,84 @@
                                   ": the file system keeps " (PosixFilePermissions/toString actual))
                  {:file (str p)})))))
 
+(declare real-user)
+
+(defn- unix-attributes
+  "The numeric owner, mode bits and device of p, not following a link, as
+   {:uid :mode :dev}, or nil when nothing is there or the runtime reads no
+   unix attributes."
+  [^Path p]
+  (try
+    (let [^java.util.Map m (Files/readAttributes p "unix:uid,mode,dev" ^"[Ljava.nio.file.LinkOption;" no-follow)]
+      {:uid (long (.get m "uid")) :mode (long (.get m "mode")) :dev (.get m "dev")})
+    (catch UnsupportedOperationException _ nil)
+    (catch IllegalArgumentException _ nil)
+    (catch IOException _ nil)))
+
+(defn- held-by?
+  "Whether the file p, with the unix attributes attrs, belongs to root or
+   to user: by uid where the user's is known, else by name."
+  [^Path p attrs user]
+  (or (zero? (long (:uid attrs)))
+      (if (:uid user)
+        (= (:uid attrs) (:uid user))
+        (and (some? (:name user))
+             (= (:name user) (try (str (Files/getOwner p no-follow)) (catch IOException _ nil)))))))
+
+(defn- staging-dir
+  "The directory to stage a file for dir in when its mode has to be set
+   by name, or nil when there is none.
+
+   It is the deepest directory on the real path of dir, on dir's device,
+   that this process may write, such that no other user can change what a
+   name below it leads to: every directory from the root down to it
+   belongs to root or the current user and grants neither group nor
+   others write, or carries the sticky bit, under which only the owner of
+   an entry may rename or remove it. A chmod by name of a file this
+   process created there reaches that file and no link or other file put
+   in its place. Access control lists are not read."
+  ^Path [^Path dir]
+  (when-let [^Path real (try (.toRealPath dir follow) (catch IOException _ nil))]
+    (let [user (real-user)
+          dev (:dev (unix-attributes real))
+          prefixes (reductions (fn [^Path p i] (.resolve p (.getName real (int i))))
+                               (.getRoot real)
+                               (range (.getNameCount real)))]
+      (loop [[^Path p & more] prefixes
+             best nil]
+        (let [{:keys [mode] :as attrs} (when p (unix-attributes p))]
+          (if-not (and attrs
+                       (= 0040000 (bit-and (long mode) 0170000))
+                       (held-by? p attrs user)
+                       (or (zero? (bit-and (long mode) 0022)) (pos? (bit-and (long mode) 01000))))
+            best
+            (let [best (if (and (some? dev) (= dev (:dev attrs)) (Files/isWritable p)) p best)]
+              (if more (recur more best) best))))))))
+
+(defn- set-mode-by-name!
+  "Gives the staged file at p, in a directory `staging-dir` chose,
+   exactly the permissions perms by a chmod by name, which there reaches
+   the file this process created."
+  [^Path p ^Set perms]
+  (when-not (Files/isRegularFile p no-follow)
+    (refuse! ::failed (str p " is no longer the file staged there") {:file (str p)}))
+  (try
+    (Files/setPosixFilePermissions p perms)
+    (catch UnsupportedOperationException e (unsupported-attrs! p e)))
+  (let [actual (permissions-of p)]
+    (when-not (= (set perms) (set actual))
+      (refuse! ::not-posix (str p " cannot be given " (PosixFilePermissions/toString perms)
+                                ": the file system keeps " (some-> actual PosixFilePermissions/toString))
+               {:file (str p)}))))
+
+(defn- restore-mode!
+  "Gives the staged file at p exactly the permissions perms, the way
+   `stage!` chose: :descriptor or :name."
+  [how ^Path p ^Set perms]
+  (case how
+    :descriptor (set-mode! p perms)
+    :name (set-mode-by-name! p perms)))
+
 ;; Writing through a channel
 
 (defn- open-new
@@ -428,7 +512,9 @@
   "Whether path names a file or link `atomic-write!` or
    `replace-symlink!` is still preparing, or left behind when the process
    died before the rename. A caller that lists a directory it writes into
-   skips these, and may delete those older than any write can take."
+   skips these, and may delete those older than any write can take. A
+   file whose mode is set by name (see :on-narrowed in `defaults`) can be
+   staged in a directory above the one it is written to."
   [path]
   (boolean (re-matches #"\..+\.briko-[0-9a-f]{32}\.tmp" (str (.getFileName (fs/path path))))))
 
@@ -438,20 +524,11 @@
   [e]
   (= "java.nio.file.AtomicMoveNotSupportedException" (.getName (class e))))
 
-(defn- write-temp!
-  "Creates the temporary file beside target and writes content to it.
-   Retries a name that already exists, which only a planted file can
-   cause.
-
-   With perms the file is created with them less what the umask removes,
-   so it never grants more than perms while it is written; the umask's
-   removals are added back once the content is in and before the force,
-   so the mode is on disk with the data. With narrow? and no
-   `descriptor-dir` to add them through, they stay removed.
-
-   Returns {:temp path}, with :narrowed {:requested mode :granted mode}
-   when the file kept a narrower mode than perms."
-  [ops ^Path dir ^Path target content ^Set perms fsync? narrow?]
+(defn- open-temp
+  "A new temporary file for target in dir, created with perms less what
+   the umask removes, as [path channel]. Retries a name that already
+   exists, which only a planted file can cause."
+  [^Path dir ^Path target ^Set perms]
   (loop [attempt 0]
     (let [temp (.resolve dir ^String (temp-name (str (.getFileName target))))
           channel (try
@@ -460,28 +537,97 @@
                       (when (>= attempt 3)
                         (refuse! ::failed (str "no free temporary name beside " target) {:file (str target)} e))
                       nil))]
-      (if-not channel
-        (recur (inc attempt))
-        (try
-          (with-open [^FileChannel channel channel]
-            (when perms (check-within! temp perms))
-            (if (fn? content)
-              (content channel)
-              (-write! ops channel (bytes-of content)))
-            (let [granted (when perms (permissions-of temp))
-                  narrowed (when (and perms (not= (set perms) (set granted)))
-                             (if (and narrow? (not (descriptors?)))
-                               {:requested (PosixFilePermissions/toString perms)
-                                :granted (PosixFilePermissions/toString granted)}
-                               (set-mode! temp perms)))]
-              (when fsync? (-force! ops channel))
-              (cond-> {:temp temp}
-                narrowed (assoc :narrowed narrowed))))
-          ;; Whatever was thrown, the file this call created is removed first.
-          #_{:splint/disable [lint/catch-throwable]}
-          (catch Throwable e
-            (Files/deleteIfExists temp)
-            (throw e)))))))
+      (if channel
+        [temp channel]
+        (recur (inc attempt))))))
+
+(defn- stage!
+  "Creates the temporary file for target and says how its mode is made
+   exactly perms once the content is in: {:temp path :channel channel
+   :restore how}. :restore is nil when the umask removed nothing from
+   perms, :descriptor where `descriptor-dir` reaches the open file, and
+   otherwise :name, with the file staged in the directory `staging-dir`
+   names, beside target or in a directory above it. Without such a
+   directory it is :narrow with narrow?, keeping the umask's mode, and
+   refused without. A refusal removes the file."
+  [^Path dir ^Path target ^Set perms narrow?]
+  (let [[^Path temp ^FileChannel channel] (open-temp dir target perms)
+        discard! (fn []
+                   (.close channel)
+                   (Files/deleteIfExists temp))]
+    (try
+      (when perms (check-within! temp perms))
+      (cond
+        (or (nil? perms) (= (set perms) (set (permissions-of temp))))
+        {:temp temp :channel channel}
+
+        (descriptors?)
+        {:temp temp :channel channel :restore :descriptor}
+
+        :else
+        (let [stage (staging-dir dir)]
+          (cond
+            (and stage (= stage (try (.toRealPath dir follow) (catch IOException _ nil))))
+            {:temp (.resolve stage (.getFileName temp)) :channel channel :restore :name}
+
+            stage
+            (do (discard!)
+                (let [[^Path temp ^FileChannel channel] (open-temp stage target perms)]
+                  (try
+                    (check-within! temp perms)
+                    {:temp temp :channel channel :restore :name}
+                    #_{:splint/disable [lint/catch-throwable]}
+                    (catch Throwable e
+                      (.close channel)
+                      (Files/deleteIfExists temp)
+                      (throw e)))))
+
+            narrow?
+            {:temp temp :channel channel :restore :narrow}
+
+            :else
+            (refuse! ::not-posix (str temp " cannot be given " (PosixFilePermissions/toString perms)
+                                      ": the umask removed some of them, the open file cannot be reached"
+                                      " through /proc/self/fd to add them, and no directory on the way to "
+                                      dir " is closed to other users, where a chmod by name would be safe")
+                     {:file (str temp)}))))
+      ;; Whatever was thrown, the file this call created is removed first.
+      #_{:splint/disable [lint/catch-throwable]}
+      (catch Throwable e
+        (discard!)
+        (throw e)))))
+
+(defn- write-temp!
+  "Creates the temporary file for target and writes content to it.
+
+   With perms the file is created with them less what the umask removes,
+   so it never grants more than perms while it is written; the umask's
+   removals are added back once the content is in and before the force,
+   so the mode is on disk with the data (see `stage!` for where and how).
+
+   Returns {:temp path}, which may lie in a directory above target's,
+   with :narrowed {:requested mode :granted mode} when the file kept a
+   narrower mode than perms."
+  [ops ^Path dir ^Path target content ^Set perms fsync? narrow?]
+  (let [{:keys [^Path temp ^FileChannel channel restore]} (stage! dir target perms narrow?)]
+    (try
+      (with-open [channel channel]
+        (if (fn? content)
+          (content channel)
+          (-write! ops channel (bytes-of content)))
+        (let [narrowed (when (= :narrow restore)
+                         {:requested (PosixFilePermissions/toString perms)
+                          :granted (PosixFilePermissions/toString (permissions-of temp))})]
+          (when (#{:descriptor :name} restore)
+            (restore-mode! restore temp perms))
+          (when fsync? (-force! ops channel))
+          (cond-> {:temp temp}
+            narrowed (assoc :narrowed narrowed))))
+      ;; Whatever was thrown, the file this call created is removed first.
+      #_{:splint/disable [lint/catch-throwable]}
+      (catch Throwable e
+        (Files/deleteIfExists temp)
+        (throw e)))))
 
 (defn- follow-links
   "The path of the file the chain of symbolic links at p ends at: its
@@ -567,8 +713,9 @@
    ::failed when writing or renaming fails. In every case, and when a
    content function throws, the temporary file is removed and the file at
    path is untouched. A content function's own exception is rethrown as
-   it is. With :on-narrowed, a :mode the umask narrowed on a system
-   without /proc/self/fd is kept narrower instead of refused. Options
+   it is. With :on-narrowed, a :mode the umask narrowed is kept narrower
+   instead of refused where it cannot be restored safely (see
+   `defaults`). Options
    :fsync?, :private?, :mode, :symlink, :root, :on-narrowed and :ops (see
    `defaults`)."
   ([path content] (atomic-write! path content nil))

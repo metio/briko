@@ -372,7 +372,7 @@
     (testing "negative control: the watcher sees a mode that is wrong"
       (let [f (str dir "/control")]
         (bfs/atomic-write! f "x" {:mode "rw-rw-r--"})
-        (with-redefs-fn {#'briko.fs/set-mode! (fn [_ _] nil)}
+        (with-redefs-fn {#'briko.fs/restore-mode! (fn [_ _ _] nil)}
           (fn []
             (is (contains? (watch-modes f 50 #(bfs/atomic-write! f "x" {:mode "rw-rw-r--" :fsync? false}))
                            "rw-r--r--"))))))))
@@ -427,15 +427,16 @@
     (with-redefs-fn {#'briko.fs/attrs (fn [_] (throw (UnsupportedOperationException. "no posix")))}
       (fn [] (is (= ::bfs/not-posix (refusal #(bfs/atomic-write! (str dir "/f") "new" {:mode "rwxr-xr-x"}))))))
     ;; a file system that accepts the chmod and keeps another mode, as
-    ;; set-mode! reports it after reading the mode back
-    (with-redefs-fn {#'briko.fs/set-mode! (fn [p _] (throw (ex-info "kept" {:type ::bfs/not-posix :file (str p)})))}
+    ;; restore-mode! reports it after reading the mode back
+    (with-redefs-fn {#'briko.fs/restore-mode! (fn [_ p _] (throw (ex-info "kept" {:type ::bfs/not-posix :file (str p)})))}
       (fn [] (is (= ::bfs/not-posix (refusal #(bfs/atomic-write! (str dir "/f") "new" {:mode "rw-rw-rw-"}))))))
     (is (= "old" (slurp (str dir "/f"))))
     (is (= ["f"] (names dir)))))
 
-(deftest without-proc-a-mode-the-umask-narrows-is-refused
+(deftest a-staged-file-missing-among-the-descriptors-is-refused
   (with-temp-dir [dir]
-    (with-redefs-fn {#'briko.fs/descriptor-path (constantly nil)}
+    (with-redefs-fn {#'briko.fs/descriptors? (constantly true)
+                     #'briko.fs/descriptor-path (constantly nil)}
       (fn []
         (is (= ::bfs/not-posix (refusal #(bfs/atomic-write! (str dir "/w") "x" {:mode "rw-rw-rw-"}))))
         (testing "a mode the umask leaves alone needs no chmod"
@@ -468,7 +469,15 @@
   `(with-redefs-fn {#'briko.fs/descriptor-dir (str ~dir "/no-proc/self/fd")}
      (fn [] ~@body)))
 
-(deftest without-descriptors-on-narrowed-keeps-the-mode-the-umask-allowed
+(defmacro ^:private with-no-safe-restore
+  "Runs body as on a system without /proc/self/fd where every directory
+   on the way to dir is open to other users."
+  [dir & body]
+  `(with-redefs-fn {#'briko.fs/descriptor-dir (str ~dir "/no-proc/self/fd")
+                    #'briko.fs/staging-dir (constantly nil)}
+     (fn [] ~@body)))
+
+(deftest without-a-safe-restore-on-narrowed-keeps-the-mode-the-umask-allowed
   (with-temp-dir [dir]
     (let [allowed (umask-allows dir)
           told (atom [])
@@ -478,7 +487,7 @@
           created (str dir "/created")
           private (str dir "/private")]
       (is (not= "rw-rw-r--" (narrowed "rw-rw-r--" allowed)) "the umask removes group write, as 022 and 077 do")
-      (with-no-descriptors dir
+      (with-no-safe-restore dir
         (is (= f (bfs/atomic-write! f "x" {:mode "rw-rw-r--" :on-narrowed on-narrowed})))
         (is (= tool (bfs/atomic-write! tool "#!/bin/sh\n" {:mode "rwxrwxr-x" :on-narrowed on-narrowed})))
         (is (= created (bfs/atomic-create! created "c" {:mode "rw-rw-r--" :on-narrowed on-narrowed})))
@@ -498,9 +507,9 @@
       (is (= "rw-------" (bfs/permissions private)))
       (is (= ["created" "f" "private" "tool"] (names dir))))))
 
-(deftest without-descriptors-and-without-on-narrowed-a-narrowed-mode-is-refused
+(deftest without-a-safe-restore-and-without-on-narrowed-a-narrowed-mode-is-refused
   (with-temp-dir [dir]
-    (with-no-descriptors dir
+    (with-no-safe-restore dir
       (is (= ::bfs/not-posix (refusal #(bfs/atomic-write! (str dir "/w") "x" {:mode "rw-rw-rw-"}))))
       (is (= ::bfs/not-posix (refusal #(bfs/atomic-create! (str dir "/c") "x" {:mode "rw-rw-rw-"})))))
     (is (= [] (names dir)))))
@@ -513,7 +522,8 @@
       (is (= "rw-rw-rw-" (bfs/permissions f)))
       (is (= [] @told))
       (testing "a staged file that cannot be found among the descriptors is refused, not narrowed"
-        (with-redefs-fn {#'briko.fs/descriptor-path (constantly nil)}
+        (with-redefs-fn {#'briko.fs/descriptors? (constantly true)
+                         #'briko.fs/descriptor-path (constantly nil)}
           (fn []
             (is (= ::bfs/not-posix
                    (refusal #(bfs/atomic-write! (str dir "/g") "x" {:mode "rw-rw-rw-" :on-narrowed (fn [_] (swap! told conj :g))}))))))
@@ -525,7 +535,7 @@
     (let [told (atom [])
           f (str dir "/f")]
       (spit f "old")
-      (with-no-descriptors dir
+      (with-no-safe-restore dir
         (is (= ::bfs/failed (refusal #(bfs/atomic-write! f "new" {:mode "rw-rw-rw-" :ops (fake/failing :move 1)
                                                                   :on-narrowed (fn [m] (swap! told conj m))}))))
         (is (= ::bfs/failed (refusal #(bfs/atomic-create! (str dir "/c") "new"
@@ -542,6 +552,107 @@
       (is (= ::bfs/invalid-options (refusal #(bfs/atomic-create! (str dir "/f") "x" {:on-narrowed bad}))) (pr-str bad)))
     (is (= ::bfs/invalid-options (refusal #(bfs/write-private! (str dir "/f") "x" {:on-narrowed identity}))))
     (is (= [] (names dir)))))
+
+;; Without /proc/self/fd: the mode set by name where no other user reaches
+
+(defn- chmod!
+  "Gives the file or directory p the mode bits mode, the sticky bit
+   among them."
+  [p mode]
+  (Files/setAttribute (fs/path p) "unix:mode" (int mode) (make-array LinkOption 0)))
+
+(deftest without-descriptors-the-mode-is-exact-in-a-directory-closed-to-others
+  (with-temp-dir [dir]
+    (let [told (atom [])
+          on-narrowed #(swap! told conj %)
+          f (str dir "/f")
+          tool (str dir "/tool")
+          created (str dir "/created")]
+      (is (not= "rw-rw-r--" (narrowed "rw-rw-r--" (umask-allows dir))) "the umask removes group write, as 022 and 077 do")
+      (with-no-descriptors dir
+        (is (= f (bfs/atomic-write! f "x" {:mode "rw-rw-r--"})))
+        (is (= tool (bfs/atomic-write! tool "#!/bin/sh\n" {:mode "rwxrwxr-x" :on-narrowed on-narrowed})))
+        (is (= created (bfs/atomic-create! created "c" {:mode "rw-rw-r--" :on-narrowed on-narrowed}))))
+      (is (= "rw-rw-r--" (bfs/permissions f)))
+      (is (= "rwxrwxr-x" (bfs/permissions tool)))
+      (is (= "rw-rw-r--" (bfs/permissions created)))
+      (is (= "x" (slurp f)))
+      (is (= "c" (slurp created)))
+      (is (= [] @told) "nothing was narrowed")
+      (is (= ["created" "f" "tool"] (names dir))))))
+
+(deftest without-descriptors-a-file-in-a-shared-directory-is-staged-above-it
+  ;; As in GraalVM's macOS archive: group-writable files in a
+  ;; group-writable directory. Another member of the group could plant a
+  ;; link at a staged name there, so the file is staged in the nearest
+  ;; directory above that nobody else can change, and renamed down.
+  (with-temp-dir [dir]
+    (let [real (str (fs/real-path dir))
+          shared (str dir "/shared")
+          f (str shared "/f")
+          created (str shared "/created")
+          seen (atom [])
+          from (atom [])
+          ops (fake/scripted (fn [step [a b] _]
+                               (case step
+                                 :move (swap! from conj (str (fs/parent a)))
+                                 :link (swap! from conj (str (fs/parent b)))
+                                 nil)))
+          content (fn [^FileChannel channel]
+                    (swap! seen conj {:shared (filterv bfs/staged? (names shared))
+                                      :above (count (filter bfs/staged? (names dir)))})
+                    (.write channel (ByteBuffer/wrap (.getBytes "x"))))]
+      (fs/create-dirs shared)
+      (chmod! shared 0775)
+      (with-no-descriptors dir
+        (bfs/atomic-write! f content {:mode "rw-rw-r--" :ops ops})
+        (bfs/atomic-create! created content {:mode "rw-rw-r--" :ops ops}))
+      (is (= [{:shared [] :above 1} {:shared [] :above 1}] @seen) "staged above the shared directory, never in it")
+      (is (= [real real] @from))
+      (is (= "rw-rw-r--" (bfs/permissions f)))
+      (is (= "rw-rw-r--" (bfs/permissions created)))
+      (is (= "x" (slurp f)))
+      (is (= ["created" "f"] (names shared)))
+      (is (= ["shared"] (names dir)))
+      (testing "negative control: taken for closed, the shared directory holds the staged file"
+        (reset! seen [])
+        (with-no-descriptors dir
+          (with-redefs-fn {#'briko.fs/staging-dir (fn [_] (fs/real-path shared))}
+            (fn [] (bfs/atomic-write! f content {:mode "rw-rw-r--"}))))
+        (is (= 1 (count (:shared (first @seen)))))))))
+
+(deftest a-link-planted-where-the-mode-is-set-by-name-is-refused
+  (with-temp-dir [dir]
+    (let [staged (str dir "/staged")
+          victim (str dir "/victim")]
+      (bfs/atomic-write! victim "secret" {:mode "rw-------"})
+      (fs/create-sym-link staged victim)
+      (is (= ::bfs/failed (refusal #(#'briko.fs/set-mode-by-name! (fs/path staged)
+                                                                  (PosixFilePermissions/fromString "rw-rw-rw-")))))
+      (is (= "rw-------" (bfs/permissions victim))))))
+
+(deftest the-staging-directory-is-the-deepest-one-closed-to-others
+  (with-temp-dir [dir]
+    (let [real (str (fs/real-path dir))
+          stage #(some-> (#'briko.fs/staging-dir (fs/path %)) str)]
+      (doseq [d ["closed/deeper" "group/below" "open/below" "sticky/mine"]]
+        (fs/create-dirs (str dir "/" d)))
+      (chmod! (str dir "/group") 0775)
+      (chmod! (str dir "/open") 0777)
+      (chmod! (str dir "/sticky") 01777)
+      (is (= real (stage dir)))
+      (is (= (str real "/closed/deeper") (stage (str dir "/closed/deeper"))))
+      (testing "a directory others may write is passed over, and so is everything below it"
+        (is (= real (stage (str dir "/group"))))
+        (is (= real (stage (str dir "/group/below"))))
+        (is (= real (stage (str dir "/open/below")))))
+      (testing "under the sticky bit only an entry's owner may rename or remove it"
+        (is (= (str real "/sticky") (stage (str dir "/sticky"))))
+        (is (= (str real "/sticky/mine") (stage (str dir "/sticky/mine")))))
+      (testing "the directories of another user are passed over"
+        (with-redefs-fn {#'briko.fs/real-user (constantly {:uid -1 :name "nobody-at-all"})}
+          (fn [] (is (not (str/starts-with? (str (stage dir)) real))))))
+      (is (nil? (stage (str dir "/missing")))))))
 
 (deftest the-chmod-never-follows-a-link-planted-at-the-staged-name
   (with-temp-dir [dir]
@@ -575,7 +686,7 @@
       (is (= "target" (str (fs/read-link link))))
       (is (= "new" (slurp target)))
       (testing "with no link at the path it is a plain write"
-        (is (= (str dir "/plain") (bfs/atomic-write! (str dir "/plain") "p" {:symlink :follow})))))))
+        (is (= (str (fs/real-path dir) "/plain") (bfs/atomic-write! (str dir "/plain") "p" {:symlink :follow})))))))
 
 (deftest following-a-chain-stages-beside-the-file-it-ends-at
   (with-temp-dir [dir]
