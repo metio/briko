@@ -306,12 +306,13 @@
   whitespace: [[name value-or-nil] ...] and the rest of the line. An
   option whose name cannot be read (`=x`) keeps its whole text as the
   name, so it counts as an unknown option, which refuses the line as
-  OpenSSH does."
+  OpenSSH does. A value is read only in both quotes (`k=\"v\"`); any other
+  text after `=` makes the whole option text the name as well."
   [^String s]
   (loop [i 0, quoted? false]
     (if (or (= i (count s)) (and (not quoted?) (Character/isWhitespace (.charAt s i))))
       [(vec (for [opt (re-seq #"(?:[^,\"]|\"[^\"]*\")+" (subs s 0 i))
-                  :let [[_ k v] (re-matches #"([^=]+)(?:=\"?(.*?)\"?)?" opt)]]
+                  :let [[_ k v] (re-matches #"([^=]+)(?:=\"([^\"]*)\")?" opt)]]
               (if k [(str/lower-case k) v] [opt nil])))
        (str/triml (subs s i))]
       (recur (inc i) (if (= \" (.charAt s i)) (not quoted?) quoted?)))))
@@ -331,7 +332,13 @@
                               (read-options rest*))
             [ktype b64] (str/split after #"\s+" 3)
             blob (when (and (key-type? ktype) b64 (re-matches #"AAAA[A-Za-z0-9+/=]+" b64))
-                   (try (.decode (Base64/getDecoder) ^String b64) (catch Exception _ nil)))]
+                   (try (.decode (Base64/getDecoder) ^String b64) (catch Exception _ nil)))
+            ;; OpenSSH rejects a key whose type token differs from the type
+            ;; the blob itself names
+            blob (when (and blob
+                            (= ktype (try (String. ^bytes (first (ssh-string blob 0)) "UTF-8")
+                                          (catch Exception _ nil))))
+                   blob)]
         (when blob
           {:principals (vec (remove str/blank? (str/split principals #",")))
            :options options
@@ -352,13 +359,16 @@
   "What one parsed line says about `public-key` signing for `namespace`:
   :grants, :refuses, or ::unsupported. A cert-authority line accepts only
   certificates, never a direct signature by the CA key, and OpenSSH
-  rejects a line with an option it does not know."
+  rejects a line with an option it does not know, an option given twice,
+  a valued option without its value, or a flag option given one."
   [{:keys [options blob]} ^bytes public-key namespace]
   (let [names (set (map first options))
         ns-pats (some (fn [[k v]] (when (= "namespaces" k) v)) options)]
     (cond
       (or (not= (seq public-key) (seq blob))
           (seq (remove #{"namespaces" "cert-authority" "valid-before" "valid-after"} names))
+          (not= (count names) (count options))
+          (some (fn [[k v]] (if (= "cert-authority" k) (some? v) (nil? v))) options)
           (names "cert-authority")
           (and ns-pats (not (pattern-list-allows? ns-pats namespace))))
       :refuses
@@ -374,7 +384,12 @@
                        :let [parsed (parse-signer-line l)]
                        :when (and parsed
                                   (or (nil? principal)
-                                      (some #{principal} (:principals parsed))))]
+                                      (and (some #{principal} (:principals parsed))
+                                           ;; a matching negated entry refuses the
+                                           ;; line, as match_pattern_list does
+                                           (not-any? #(and (str/starts-with? % "!")
+                                                           (pattern-matches? (subs % 1) principal))
+                                                     (:principals parsed)))))]
                    [parsed (grant parsed public-key namespace)])
         granting (keep (fn [[p v]] (when (= :grants v) p)) verdicts)]
     (cond

@@ -90,4 +90,22 @@
    :ssh-keygen true}
   {:line
    "bob,alice ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILX/7YGUHL/6IeiOkHNRdsHqwCRFdh9TZeBRAod+5ODM",
-   :ssh-keygen true}]}
+   :ssh-keygen true}
+  {:line
+   "alice namespaces ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILX/7YGUHL/6IeiOkHNRdsHqwCRFdh9TZeBRAod+5ODM",
+   :ssh-keygen false}
+  {:line
+   "alice namespaces=\"briko-test\",namespaces=\"other\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILX/7YGUHL/6IeiOkHNRdsHqwCRFdh9TZeBRAod+5ODM",
+   :ssh-keygen false}
+  {:line
+   "alice namespaces=briko-test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILX/7YGUHL/6IeiOkHNRdsHqwCRFdh9TZeBRAod+5ODM",
+   :ssh-keygen false}
+  {:line
+   "alice cert-authority=\"x\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILX/7YGUHL/6IeiOkHNRdsHqwCRFdh9TZeBRAod+5ODM",
+   :ssh-keygen false}
+  {:line
+   "alice ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAILX/7YGUHL/6IeiOkHNRdsHqwCRFdh9TZeBRAod+5ODM",
+   :ssh-keygen false}
+  {:line
+   "alice,!alice ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILX/7YGUHL/6IeiOkHNRdsHqwCRFdh9TZeBRAod+5ODM",
+   :ssh-keygen false}]}
