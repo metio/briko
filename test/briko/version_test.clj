@@ -127,7 +127,11 @@
   (testing "nothing readable gives nil"
     (doseq [s ["" "no version" "42" "1." ".1" "v1-2" "1..2"]]
       (is (nil? (version/numeric s)) s)))
+  (testing "a part up to Long/MAX_VALUE fits"
+    (is (= [1 Long/MAX_VALUE] (version/numeric "1.9223372036854775807")))
+    (is (= [1000000000000000000 0] (version/numeric "1000000000000000000.0"))))
   (testing "a part beyond a long gives nil instead of an exception"
+    (is (nil? (version/numeric "1.9223372036854775808")))
     (is (nil? (version/numeric "1.9999999999999999999")))
     (is (nil? (version/numeric (str "tool " (str/join (repeat 40 "9")) ".1")))))
   (testing "text longer than the bound gives nil"

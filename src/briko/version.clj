@@ -186,9 +186,9 @@
     (refuse! ::invalid-version "numeric reads a string" {}))
   (when (<= (.length ^String s) (long max-numeric-chars))
     (when-let [m (re-find #"[0-9]+(?:\.[0-9]+)+" s)]
-      (let [parts (str/split m #"\.")]
-        (when (every? #(<= (count (str/replace % #"^0+(?=.)" "")) 18) parts)
-          (mapv parse-long parts))))))
+      (let [ns (mapv parse-long (str/split m #"\."))]
+        ;; parse-long answers nil for a run of digits beyond a long
+        (when (every? some? ns) ns)))))
 
 (defn next-version
   "version with its last digit run incremented, keeping its width
