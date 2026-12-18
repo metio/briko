@@ -91,6 +91,15 @@
   (is (= ::backoff/invalid-options (refusal #(backoff/next-delay {:factor 0} nil 0))))
   (is (backoff/refusal? (ex-info "x" {:type ::backoff/invalid-options}))))
 
+(deftest a-checked-policy-changed-afterwards-is-checked-again
+  (let [p (backoff/policy nil)]
+    (doseq [bad [{:max-ms 5} {:factor 0} {:first-ms -1} {:jitter 300} {:stable-ms 0}]]
+      (let [changed (merge p bad)]
+        (is (= ::backoff/invalid-options (refusal #(backoff/next-delay changed nil 0))) (pr-str bad))
+        (is (= ::backoff/invalid-options (refusal #(doall (take 3 (backoff/delays changed))))) (pr-str bad))
+        (is (= ::backoff/invalid-options (refusal #(backoff/jittered changed 1000))) (pr-str bad))))
+    (is (= {:wait-ms 1000 :state 2000} (backoff/next-delay p nil 0)))))
+
 ;; Supervising
 
 (deftest supervise-restarts-with-the-waits-and-records-each-run

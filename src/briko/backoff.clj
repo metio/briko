@@ -101,9 +101,11 @@
     (assoc p ::checked true)))
 
 (defn- checked
-  "p when `policy` built it, else the policy of p as options."
+  "The policy of p, checked on every call: a policy is a plain map, and
+   an assoc keeps its ::checked marker while changing the values the
+   marker vouched for."
   [p]
-  (if (::checked p) p (policy p)))
+  (policy p))
 
 (defn next-delay
   "After a run that lasted ran-ms: {:wait-ms :state}, the wait before the
