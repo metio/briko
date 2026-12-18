@@ -219,3 +219,26 @@
     (is (= [1] (lru/lookup cache :a)))
     (fake/advance! c 1)
     (is (nil? (lru/lookup cache :a)))))
+
+(deftest a-late-lookup-never-moves-an-access-expiry-backwards
+  ;; Lookup A reads the clock at 10 and commits only after lookup B,
+  ;; which read 90; the entry must still live until 190.
+  (let [fc (fake/clock {:mono-ns (* 1000000 10)})
+        pause (atom false)
+        cache (atom nil)
+        wrapper (reify clock/Clock
+                  (-wall-ms [_] (clock/wall-ms fc))
+                  (-sleep-ms [_ ms] (clock/sleep! fc ms))
+                  (-mono-ns [_]
+                    (let [read (clock/mono-ns fc)]
+                      (when (compare-and-set! pause true false)
+                        (fake/advance! fc 80)
+                        (is (= [:v] (deref (future (lru/lookup @cache :k)) 10000 :timeout))))
+                      read)))
+        c (lru/cache 4 {:ttl-ms 100 :ttl-from :access :clock wrapper})]
+    (reset! cache c)
+    (lru/put! c :k :v)
+    (reset! pause true)
+    (is (= [:v] (lru/lookup c :k)))
+    (fake/advance! fc 30)
+    (is (= [:v] (lru/lookup c :k)) "30 ms after the last use with a ttl of 100")))
