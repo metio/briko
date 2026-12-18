@@ -125,3 +125,21 @@
     (.countDown gate)
     (is (= (mapv #(mod % 4) (range 64)) (mapv #(deref % 10000 :timeout) futures)))
     (is (= {0 1 1 1 2 1 3 1} @calls) "each key loaded once")))
+
+(deftest a-caller-arriving-after-a-failed-load-finished-loads-again
+  ;; A call made while the loader forgets itself, once its exception has
+  ;; reached the waiting threads or once it is forgotten, whichever
+  ;; comes first, must run a loader of its own.
+  (let [c (lru/cache 4)
+        release! @#'lru/release!
+        later (atom nil)
+        call! #(when-not @later
+                 (reset! later (deref (future (try [:value (lru/through c :k (constantly :again))]
+                                                   (catch Exception e [:error e])))
+                                      10000 :timeout)))]
+    (with-redefs [lru/release! (fn [cache k mine]
+                                 (when (realized? (:promise mine)) (call!))
+                                 (release! cache k mine)
+                                 (call!))]
+      (is (thrown? clojure.lang.ExceptionInfo (lru/through c :k #(throw (ex-info "boom" {}))))))
+    (is (= [:value :again] @later) "the later call ran its own loader")))

@@ -185,9 +185,11 @@
 
 (defn- touched
   "The state with the entry [v t exp life] of key `k` made the most
-   recently used, its lifetime restarted at `at` when the cache slides."
+   recently used, its lifetime restarted at `at` when the cache slides.
+   A restart never moves the expiry earlier: a thread that read the
+   clock before another thread's use may commit after it."
   [{:keys [sliding?]} state k [v _ exp life] at]
-  (store state k v (if (and sliding? life) (+ (long at) (long life)) exp) life))
+  (store state k v (if (and sliding? life) (max (long exp) (+ (long at) (long life))) exp) life))
 
 (defn lookup
   "[value] when cache `c` holds `k` and it has not expired, else nil, so
@@ -307,8 +309,11 @@
                    [:value v])
                  #_{:splint/disable [lint/catch-throwable]}
                  (catch Throwable t [:error t]))]
-    (deliver (:promise mine) result)
+    ;; Forgotten before the outcome is delivered: a caller arriving once
+    ;; it is out loads again instead of receiving an exception or a value
+    ;; that was not kept. The threads already waiting hold the promise.
     (release! c k mine)
+    (deliver (:promise mine) result)
     (outcome result)))
 
 (defn through
@@ -348,8 +353,8 @@
            ;; A loader that finished between the lookup above and the swap
            ;; stored its value already; take it instead of loading again.
            (if-let [[v] (lookup c k)]
-             (do (deliver (:promise mine) [:value v])
-                 (release! c k mine)
+             (do (release! c k mine)
+                 (deliver (:promise mine) [:value v])
                  v)
              (load! c k f (or keep? (constantly true)) ttl-ms mine))
 
