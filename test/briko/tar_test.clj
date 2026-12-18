@@ -584,3 +584,18 @@
           (is (= [[name :file "inhalt\n"]]
                  (filterv #(= :file (second %)) (summary (fs/read-all-bytes file))))))
         (finally (fs/delete-tree dir))))))
+
+(deftest sizes-that-overflow-the-running-total-are-too-large
+  (let [big (doto (byte-array 12)
+              (aset-byte 0 (unchecked-byte 0x80))
+              (aset-byte 4 (byte 0x7f)))
+        _ (doseq [i (range 5 12)] (aset-byte big i (unchecked-byte 0xff)))]
+    (testing "a member's size after an earlier member"
+      (is (= ::tar/too-large (refusal #(tar/entries (t/archive {:name "a" :data "x"}
+                                                               (t/header {:name "b" :size-field big})))))))
+    (testing "a sparse member's full size after an earlier member"
+      (let [member (t/sparse "holes" 10 [[0 "x"]])
+            head (java.util.Arrays/copyOf member 512)]
+        (System/arraycopy big 0 head 483 12)
+        (System/arraycopy (t/checksum! head) 0 member 0 512)
+        (is (= ::tar/too-large (refusal #(tar/entries (t/archive {:name "a" :data "x"} member)))))))))
