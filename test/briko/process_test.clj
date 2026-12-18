@@ -283,9 +283,15 @@
                 {:timeout-ms nil} {:timeout-ms :never} {:timeout-ms "none"}
                 {:in :terminal} {:in {:file 1}} {:in {:file ""}} {:in {:path "x"}} {:in {:file "x" :mode :r}}
                 {:out "file"} {:out :file} {:out {:file ""}} {:out {:file "x" :append true}} {:out {:file "a\u0000b"}}
-                {:out-keep :middle} {:err-keep "tail"} {:out-keep nil}
+                {:out-keep :middle} {:err-keep "tail"} {:out-keep nil} {:out-raw? 1} {:out-raw? nil}
                 {:on-start 1} {:on-start :start} {:on-start {}} {:on-start "f"}]]
     (is (= ::process/invalid-options (refusal #(process/run ["true"] opts))) (pr-str opts))))
+
+(deftest raw-stdout-comes-back-undecoded
+  (let [{:keys [exit out]} (process/run ["printf" "\\377k"] {:out-raw? true})]
+    (is (zero? exit))
+    (is (= [-1 107] (vec out))))
+  (is (= "\uFFFDk" (:out (process/run ["printf" "\\377k"])))))
 
 (deftest a-refusal-does-not-echo-the-argv
   (try
@@ -298,6 +304,7 @@
   (doseq [opts [{:out {:file "x"} :max-out-bytes 10}
                 {:out {:file "x"} :out-keep :tail}
                 {:out {:file "x"} :out-keep :head}
+                {:out :discard :out-raw? true}
                 {:inherit-err? true :err-keep :tail}
                 {:inherit-err? true :max-err-bytes 10}]]
     (is (= ::process/invalid-options (refusal #(process/run ["true"] opts))) (pr-str opts)))

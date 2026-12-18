@@ -218,7 +218,7 @@
   "The result of a run that never started, for the run options opts: exit
    127, the reason in :err and :launched? false. With stdout to a file,
    :out is nil and :out-bytes 0 and :out-error nil are added; with stdout
-   inherited or discarded, :out is nil."
+   inherited or discarded, :out is nil; with :out-raw?, :out is an empty byte array."
   [^String reason opts]
   (cond-> {:exit 127
            :out ""
@@ -228,7 +228,8 @@
            :out-truncated? false
            :err-truncated? false}
     (= :file (out-mode opts)) (assoc :out nil :out-bytes 0 :out-error nil)
-    (#{:inherit :discard} (out-mode opts)) (assoc :out nil)))
+    (#{:inherit :discard} (out-mode opts)) (assoc :out nil)
+    (and (:out-raw? opts) (= :capture (out-mode opts))) (assoc :out (byte-array 0))))
 
 (defn result
   "The result of a run that started, for the run options opts, from its
@@ -236,7 +237,7 @@
    (out) and stderr sink (err): {:exit :out :err :timed-out? :launched?
    :out-truncated? :err-truncated?}, with :out nil and :out-bytes and
    :out-error added when stdout went to a file, and :out nil when it was
-   inherited or discarded."
+   inherited or discarded. :out is a byte array with :out-raw?."
   [exit timed-out? opts out err]
   (merge {:exit exit
           :err (text (:bytes err))
@@ -245,7 +246,7 @@
           :err-truncated? (:dropped? err)}
          (case (out-mode opts)
            :file {:out nil :out-truncated? false :out-bytes (:written out) :out-error (:error out)}
-           :capture {:out (text (:bytes out)) :out-truncated? (:dropped? out)}
+           :capture {:out (if (:out-raw? opts) (:bytes out) (text (:bytes out))) :out-truncated? (:dropped? out)}
            {:out nil :out-truncated? false})))
 
 ;; Lines, for callbacks
