@@ -173,7 +173,6 @@
     (is (= ["no"] (map ex-message @failures)))
     (is (= "a\nb\nc" (text ((:finish sink)))))))
 
-
 (deftest a-run-that-returned-hands-no-more-lines
   (testing "a chunk the sink refuses, and the partial line after it"
     (let [seen (atom [])
