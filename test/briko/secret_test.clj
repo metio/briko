@@ -329,6 +329,18 @@
     (let [path (secret/materialize-file "key" {:command ["printf" "whole\\n"]} dir "key2")]
       (is (= "whole\n" (slurp path))))))
 
+(deftest materialize-file-refuses-command-output-that-is-not-utf-8
+  (with-temp-dir [dir]
+    (is (= ::secret/not-text
+           (refusal #(secret/materialize-file "key" {:command ["printf" "\\377k\\n"]} dir "n"))))
+    (is (not (fs/exists? (fs/path dir "n"))))))
+
+(deftest materialize-file-limits-command-output-in-raw-bytes
+  ;; three bytes fit in four; replacement characters would take nine
+  (with-temp-dir [dir]
+    (is (= ::secret/not-text
+           (refusal #(secret/materialize-file "key" {:command ["printf" "\\377\\377\\377"]} dir "n" {:max-bytes 4}))))))
+
 (deftest materialize-file-never-replaces-or-follows
   (with-temp-dir [dir]
     (write! dir "taken" "existing")

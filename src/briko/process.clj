@@ -200,6 +200,8 @@
    - :max-err-bytes, the stderr captured: 64 KiB.
    - :out-keep and :err-keep, which part of a stream past its limit is
      kept: :head, its first bytes, or :tail, its last ones: :head.
+   - :out-raw?, whether captured stdout comes back in :out as a byte
+     array, not decoded, for a caller that decodes it strictly: false.
    - :inherit-err?, whether stderr goes to this process's stderr instead
      of being captured, the same as :err :inherit: false.
    - :on-start, a function called with the handle {:pid :stop} once the
@@ -229,6 +231,7 @@
    :max-err-bytes 65536
    :out-keep :head
    :err-keep :head
+   :out-raw? false
    :inherit-err? false
    :on-out-line nil
    :on-err-line nil
@@ -345,6 +348,7 @@
    :max-out-bytes [(partial int-at-most? (dec Integer/MAX_VALUE)) "an int from 0 below Integer/MAX_VALUE"]
    :max-err-bytes [(partial int-at-most? (dec Integer/MAX_VALUE)) "an int from 0 below Integer/MAX_VALUE"]
    :out-keep [#{:head :tail} ":head or :tail"]
+   :out-raw? [boolean? "a boolean"]
    :err-keep [#{:head :tail} ":head or :tail"]
    :inherit-err? [boolean? "a boolean"]
    :on-start [(fn [f] (or (nil? f) (fn? f))) "nil or a function of one argument"]
@@ -355,7 +359,7 @@
 (def ^:private contradictions
   "[option given, options it rules out, why], each refused when given
    together, because the second would be silently ignored."
-  [[:out #{:max-out-bytes :out-keep} "stdout that goes elsewhere is not captured"]
+  [[:out #{:max-out-bytes :out-keep :out-raw?} "stdout that goes elsewhere is not captured"]
    [:inherit-err? #{:max-err-bytes :err-keep :err :on-err-line :on-err-text} "inherited stderr is not captured"]
    [:err #{:max-err-bytes :err-keep :on-err-line :on-err-text} "stderr that goes elsewhere is not captured"]
    [:env #{:extra-env :unset-env} "the environment is given whole"]])

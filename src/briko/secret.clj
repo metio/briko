@@ -263,7 +263,8 @@
     (read-file! what path data opts)))
 
 (defn- run-command!
-  "The whole stdout of the command spec c, after it exited 0 in time."
+  "The whole stdout of the command spec c, after it exited 0 in time,
+   decoded as strict UTF-8 and at most :max-bytes long before decoding."
   ^String [what c {:keys [timeout-ms max-bytes runner]}]
   (let [argv (argv-of what c)
         program (first argv)
@@ -272,6 +273,7 @@
         (process/run argv {:runner runner
                            :timeout-ms timeout-ms
                            :max-out-bytes (inc (long max-bytes))
+                           :out-raw? true
                            :inherit-err? true})]
     (cond
       (not launched?)
@@ -285,11 +287,11 @@
       (not (zero? (long exit)))
       (refuse! ::command-failed (str what " command " program " exited with " exit) (assoc data :exit exit))
 
-      (or out-truncated? (> (alength (.getBytes ^String out StandardCharsets/UTF_8)) (long max-bytes)))
+      (or out-truncated? (> (alength ^bytes out) (long max-bytes)))
       (refuse! ::too-large (str what " command " program " printed more than " max-bytes " bytes")
                (assoc data :limit max-bytes))
 
-      :else out)))
+      :else (decode! what out data))))
 
 (defn- non-blank!
   "The first line of value, refusing a blank one."
