@@ -125,10 +125,15 @@
     :else nil))
 
 (defn- whole?
-  "Whether number `v` has no fraction."
+  "Whether number `v` has no fraction. A BigDecimal is read from its
+   digits, so one beyond double range is judged exactly."
   [v]
-  (or (integer? v)
-      (and (number? v) (Double/isFinite (double v)) (== (double v) (math/rint (double v))))))
+  (cond
+    (integer? v) true
+    (decimal? v) (<= (.scale (.stripTrailingZeros ^BigDecimal v)) 0)
+    (ratio? v) false
+    (number? v) (and (Double/isFinite (double v)) (== (double v) (math/rint (double v))))
+    :else false))
 
 (defn- of-type?
   "Whether value `v` is of JSON Schema type `t`."
@@ -139,15 +144,35 @@
       "integer" (and (number? v) (whole? v))
       (= t actual))))
 
+(defn- exact
+  "Finite number `n` as a list of ::number, a BigDecimal without
+   trailing zeros and a BigInteger above 0 without the factors 2 and 5:
+   every value has exactly one such form, so numbers compare and hash
+   exactly by value. The factors 2 and 5 move into the decimal, which
+   holds them exactly, and the value is never expanded into a BigInteger,
+   so an exponent such as 1e100000000 costs nothing."
+  [n]
+  (let [[^BigDecimal a ^BigInteger b] (if (ratio? n)
+                                        [(BigDecimal. ^BigInteger (numerator n)) (denominator n)]
+                                        [(bigdec n) BigInteger/ONE])
+        strip (fn [[^BigDecimal a ^BigInteger b] ^BigInteger p]
+                (loop [a a b b]
+                  (let [[q r] (.divideAndRemainder b p)]
+                    (if (zero? (.signum ^BigInteger r))
+                      (recur (.divide a (BigDecimal. p)) q)
+                      [a b]))))
+        [^BigDecimal a b] (-> [a b] (strip (BigInteger/valueOf 2)) (strip (BigInteger/valueOf 5)))]
+    (list ::number (.stripTrailingZeros a) b)))
+
 (defn- normal
   "Value `v` with keyword map keys written as their names, so equality
-   between JSON values does not depend on how a map was keyed; numbers
-   are compared by value."
+   between JSON values does not depend on how a map was keyed; finite
+   numbers are compared exactly by value."
   [v]
   (cond
     (map? v) (into {} (map (fn [[k x]] [(if (keyword? k) (name k) k) (normal x)])) v)
     (sequential? v) (mapv normal v)
-    (and (number? v) (whole? v)) (bigint v)
+    (and (number? v) (or (decimal? v) (rational? v) (Double/isFinite (double v)))) (exact v)
     (number? v) (double v)
     :else v))
 
@@ -330,7 +355,11 @@
      (when-let [m (get s "minLength")] (when (< n (long m)) (fail path "minLength" (str "needs at least " m " characters"))))
      (when-let [m (get s "maxLength")] (when (> n (long m)) (fail path "maxLength" (str "takes at most " m " characters"))))
      (when-let [p (get s "pattern")]
-       (when-not (re-find (re-pattern p) v) (fail path "pattern" (str "must match the pattern " p)))))))
+       ;; java.util.regex recurses per repetition of a group, so a long
+       ;; string can exhaust the stack; such a string fails `pattern`.
+       (when-not (try (re-find (re-pattern p) v)
+                      (catch StackOverflowError _ nil))
+         (fail path "pattern" (str "must match the pattern " p)))))))
 
 (defn- fraction
   "Finite number `n` as `[numerator denominator]`, a BigDecimal over a
