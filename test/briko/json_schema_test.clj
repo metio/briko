@@ -4,6 +4,7 @@
 (ns briko.json-schema-test
   (:require [briko.json :as json]
             [briko.json-schema :as js]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -220,3 +221,23 @@
                                           (js/valid? (js/compile {:const v}) v)
                                           (not (js/valid? (js/compile {:not {:const v}}) v)))))]
     (is (true? (:pass? result)) (pr-str (:shrunk result)))))
+
+(deftest a-pattern-that-overflows-the-stack-fails-pattern
+  (let [s (js/compile {"type" "string" "pattern" "^(a|b)*$"})
+        r (on-a-new-thread #(js/errors s (str/join (repeat 100000 "ab"))))]
+    (is (vector? r))
+    (is (every? #(= "pattern" (:keyword %)) r))))
+
+(deftest const-enum-and-unique-items-compare-numbers-exactly
+  (is (seq (js/errors (js/compile {:const 1/3}) 0.3333333333333333)))
+  (is (seq (js/errors (js/compile {:enum [1e400M]}) 2e400M)))
+  (is (= [] (js/errors (js/compile {:uniqueItems true}) [1e400M 2e400M])))
+  (is (= [] (js/errors (js/compile {:enum [1e400M]}) 1e400M)))
+  (is (= [] (js/errors (js/compile {:const 1/2}) 0.5)))
+  (is (= [] (js/errors (js/compile {:const 1}) 1.0)))
+  (is (= [] (js/errors (js/compile {:const 3/20}) 0.15M)))
+  (is (seq (js/errors (js/compile {:uniqueItems true}) [1/2 0.5M 0.50M]))))
+
+(deftest a-whole-big-decimal-beyond-double-range-is-an-integer
+  (is (= [] (js/errors (js/compile {:type "integer"}) 1e400M)))
+  (is (seq (js/errors (js/compile {:type "integer"}) (+ 1e400M 0.5M)))))
