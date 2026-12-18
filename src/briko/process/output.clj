@@ -29,15 +29,17 @@
 ;; returned nor write into a file after `run` came back.
 
 (defn- locked-sink
-  "A sink of consume and finish under one lock. With so-far, the sink also
-   answers :peek, so-far called under the lock: its part of the result
-   so far, without finishing."
+  "A sink of consume and finish under one lock, which answers :open?,
+   whether it was not finished yet. With so-far, the sink also answers
+   :peek, so-far called under the lock: its part of the result so far,
+   without finishing."
   ([consume finish] (locked-sink consume finish nil))
   ([consume finish so-far]
    (let [lock (Object.)
          open (volatile! true)]
      (cond-> {:consume (fn [buf n] (locking lock (and @open (consume buf n))))
-              :finish (fn [] (locking lock (vreset! open false) (finish)))}
+              :finish (fn [] (locking lock (vreset! open false) (finish)))
+              :open? (fn [] (locking lock @open))}
        so-far (assoc :peek (fn [] (locking lock (so-far))))))))
 
 (defn- head-sink
@@ -268,18 +270,33 @@
             width (cond (< b 0x80) 1 (= 0xC0 (bit-and b 0xE0)) 2 (= 0xE0 (bit-and b 0xF0)) 3 (= 0xF0 (bit-and b 0xF8)) 4 :else 1)]
         (if (< (- n lead) width) lead n)))))
 
+(defn- taking
+  "sink's :consume, remembering a refusal, beside :taking?, which answers
+   whether sink still takes chunks: it refused none and, if it answers
+   :open?, was not finished. A callback wrapper hands nothing over once
+   :taking? answers false, so a run that returned calls none of its
+   callbacks again."
+  [sink]
+  (let [refused (volatile! false)
+        open? (:open? sink)]
+    {:consume (fn [buf n] (let [more? ((:consume sink) buf n)] (when-not more? (vreset! refused true)) more?))
+     :taking? (fn [] (and (not @refused) (or (nil? open?) (boolean (open?)))))}))
+
 (defn lines
   "sink, with every chunk also split into lines on \\n, each handed to
    on-line as a string without its line end (a \\r before the \\n is
    dropped too) on the thread reading the stream, after the sink took the
-   chunk. A last line without a newline is handed over at end of
-   file. A line longer than max-line-bytes is cut to its first
-   max-line-bytes bytes, at a whole UTF-8 character, and the rest of it
-   is dropped, so a program cannot make this process hold a line without
-   bound. A callback that throws gets no further line; failed! is called
-   once with what it threw, and the sink still reads to the end."
+   chunk; a chunk the sink no longer takes, because the run it belongs
+   to has returned, is not handed over. A last line without a newline is
+   handed over at end of file, if the sink still takes chunks then. A
+   line longer than max-line-bytes is cut to its first max-line-bytes
+   bytes, at a whole UTF-8 character, and the rest of it is dropped, so a
+   program cannot make this process hold a line without bound. A
+   callback that throws gets no further line; failed! is called once
+   with what it threw, and the sink still reads to the end."
   [sink on-line max-line-bytes failed!]
-  (let [partial (ByteArrayOutputStream.)
+  (let [taken (taking sink)
+        partial (ByteArrayOutputStream.)
         limit (long max-line-bytes)
         dead (volatile! false)
         emit! (fn []
@@ -315,10 +332,10 @@
                             (emit!)
                             (recur (inc i))))))))]
     (assoc sink
-           :consume (fn [buf n] (let [more? ((:consume sink) buf n)] (feed! buf n) more?))
+           :consume (fn [buf n] (let [more? ((:consume taken) buf n)] (when more? (feed! buf n)) more?))
            :eof (let [eof (:eof sink)]
                   (fn []
-                    (when (pos? (.size partial)) (emit!))
+                    (when (and (pos? (.size partial)) ((:taking? taken))) (emit!))
                     (when eof (eof)))))))
 
 ;; Text, for callbacks
@@ -338,13 +355,15 @@
    run it belongs to has returned, is not handed over. The bytes of a character split between two
    reads are held back until the rest of it arrives, so no string ends in
    half a character; malformed bytes become U+FFFD, and so does a
-   character left incomplete at end of file. A chunk that completes no
-   character calls nothing. At most three bytes are ever held back, so
-   memory stays bounded whatever the program writes. A callback that
-   throws gets no further text; failed! is called once with what it
-   threw, and the sink still reads to the end."
+   character left incomplete at end of file while the sink still takes
+   chunks. A chunk that completes no character calls nothing. At most
+   three bytes are ever held back, so memory stays bounded whatever the
+   program writes. A callback that throws gets no further text; failed!
+   is called once with what it threw, and the sink still reads to the
+   end."
   [sink on-text failed!]
-  (let [decoder (utf8-decoder)
+  (let [taken (taking sink)
+        decoder (utf8-decoder)
         ;; the bytes of an incomplete character, at most three
         held (volatile! (byte-array 0))
         dead (volatile! false)
@@ -373,10 +392,10 @@
                       (vreset! held rest))
                     (emit! out)))]
     (assoc sink
-           :consume (fn [buf n] (let [more? ((:consume sink) buf n)] (when more? (decode! buf n false)) more?))
+           :consume (fn [buf n] (let [more? ((:consume taken) buf n)] (when more? (decode! buf n false)) more?))
            :eof (let [eof (:eof sink)]
                   (fn []
-                    (when (and (pos? (alength ^bytes @held)) (not @dead)) (decode! (byte-array 0) 0 true))
+                    (when (and (pos? (alength ^bytes @held)) (not @dead) ((:taking? taken))) (decode! (byte-array 0) 0 true))
                     (when eof (eof)))))))
 
 (defn with-callbacks

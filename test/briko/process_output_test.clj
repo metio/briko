@@ -173,6 +173,33 @@
     (is (= ["no"] (map ex-message @failures)))
     (is (= "a\nb\nc" (text ((:finish sink)))))))
 
+(deftest a-run-that-returned-hands-no-more-lines
+  (testing "a chunk the sink refuses, and the partial line after it"
+    (let [seen (atom [])
+          open (atom true)
+          sink (po/lines {:consume (fn [_ _] @open)} #(swap! seen conj %) 100 (fn [_]))]
+      (feed sink "a\n")
+      (reset! open false)
+      (feed sink "late\npartial")
+      ((:eof sink))
+      (is (= ["a"] @seen))))
+  (testing "a partial line held when the sink was finished"
+    (let [seen (atom [])
+          sink (po/lines (po/capture-sink :head 100) #(swap! seen conj %) 100 (fn [_]))]
+      (feed sink "a\npartial")
+      ((:finish sink))
+      ((:eof sink))
+      (is (= ["a"] @seen)))))
+
+(deftest a-run-that-returned-decodes-no-held-bytes
+  (let [pieces (atom [])
+        sink (po/texts (po/capture-sink :head 100) #(swap! pieces conj %) (fn [_]))
+        e-acute (bytes-of "é")]
+    ((:consume sink) e-acute 1)
+    ((:finish sink))
+    ((:eof sink))
+    (is (= [] @pieces))))
+
 (deftest lines-match-a-split-of-the-whole-text
   (let [piece (gen/elements ["a" "é" "\n" "\r" "\r\n" "xyz" "東"])]
     (holds? 200
