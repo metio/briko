@@ -95,12 +95,16 @@
 
 (deftest signer-lines-are-read-as-openssh-reads-them
   (testing "an option without a name is kept as an unknown option, which refuses the line"
-    (is (= [["=" nil]] (:options (sshsig/parse-signer-line "alice = ssh-ed25519 AAAAC3x")))))
+    (is (= [["=" nil]] (:options (sshsig/parse-signer-line (str "alice = " (pub :alice)))))))
   (is (= ["alice"] (sshsig/principals (str "alice = " (pub :alice)))))
   (is (= ["bob" "alice"] (sshsig/principals (str "bob,alice " (pub :alice)))))
   (is (= [["namespaces" "briko-*"]] (:options (sshsig/parse-signer-line (str "alice namespaces=\"briko-*\" " (pub :alice))))))
   (testing "text in the comment never counts as an option or a key"
     (is (= [] (:options (sshsig/parse-signer-line (str alice-line " cert-authority"))))))
+  (testing "a value is read only in both quotes"
+    (is (= [["namespaces=briko-*" nil]] (:options (sshsig/parse-signer-line (str "alice namespaces=briko-* " (pub :alice)))))))
+  (testing "a key whose type token differs from the type in its blob is not read"
+    (is (nil? (sshsig/parse-signer-line (str "alice ssh-rsa " (second (str/split (pub :alice) #" ")))))))
   (doseq [l [nil "" "   " "# alice ssh-ed25519 AAAAC3x" "alice" "alice ssh-ed25519" "alice ssh-ed25519 notbase64"]]
     (is (nil? (sshsig/parse-signer-line l)) (pr-str l))))
 
