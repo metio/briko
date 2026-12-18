@@ -82,6 +82,8 @@
                        ["---\nname: +.NaN\n---\n" :typed-value]
                        ["---\nname: 0x1F\n---\n" :typed-value]
                        ["---\nname: 1e3\n---\n" :typed-value]
+                       ["---\nname: +.5\n---\n" :typed-value]
+                       ["---\nname: +.5e3\n---\n" :typed-value]
                        ["---\nname: 1_000\n---\n" :typed-value]
                        ["---\nname: 12:30:00\n---\n" :typed-value]
                        ["---\nname: 2001-12-14 21:59:43.10 -5\n---\n" :typed-value]

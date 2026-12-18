@@ -60,11 +60,11 @@
 (def ^:private typed-plain
   "Plain scalars a YAML reader might read as something other than a
    string: the booleans of YAML 1.1 and 1.2, null, infinity and NaN, and
-   anything starting with a digit (after an optional sign or point) that
+   anything starting with a digit (after an optional sign, point or both) that
    holds only characters of integers, floats, hexadecimal, octal and
    binary numbers, sexagesimals and timestamps. Text such as `0BSD`
    holds other letters and stays a string."
-  #"(?i)(true|false|yes|no|on|off|y|n|null|~|[-+]?\.(inf|nan)|[-+.]?[0-9][-+0-9._:a-fxotz ]*)")
+  #"(?i)(true|false|yes|no|on|off|y|n|null|~|[-+]?\.(inf|nan)|[-+]?\.?[0-9][-+0-9._:a-fxotz ]*)")
 
 (defn- check-value!
   "Refuses a frontmatter value outside the subset read: empty, quoted,
