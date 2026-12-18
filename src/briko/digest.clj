@@ -14,7 +14,9 @@
 
    Streams and files are digested in chunks of 64 KiB, so a digest takes
    the same memory whatever the size of its input. Text is digested as
-   its UTF-8 bytes.
+   its UTF-8 bytes; a string holding a surrogate standing alone has no
+   UTF-8 form and is refused with ::invalid-input, so no two strings
+   digest alike through a replacement character.
 
    `sha256-framed`, `sha512-framed` and their hex forms digest a list of
    parts, each written as its length in bytes and then its bytes, so no
@@ -41,9 +43,9 @@
   (:require [babashka.fs :as fs]
             [briko.text :as text])
   (:import (java.io IOException InputStream)
-           (java.nio ByteBuffer)
+           (java.nio ByteBuffer CharBuffer)
            (java.nio.channels FileChannel)
-           (java.nio.charset StandardCharsets)
+           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
            (java.nio.file Files OpenOption StandardOpenOption)
            (java.security MessageDigest)
            (java.util HexFormat)
@@ -93,6 +95,23 @@
     (refuse! ::invalid-input "hex takes a byte array" {}))
   (.formatHex (HexFormat/of) ^bytes bs))
 
+(defn- utf8-bytes
+  "The UTF-8 bytes of the string s. A surrogate standing alone has no
+   UTF-8 form, and the JDK's lenient encoder would write `?` in its place,
+   so two different strings would digest alike; such a string is refused
+   with ::invalid-input instead."
+  ^bytes [^String s]
+  (let [encoder (doto (.newEncoder StandardCharsets/UTF_8)
+                  (.onMalformedInput CodingErrorAction/REPORT)
+                  (.onUnmappableCharacter CodingErrorAction/REPORT))]
+    (try
+      (let [out (.encode encoder (CharBuffer/wrap s))
+            bs (byte-array (.remaining out))]
+        (.get out bs)
+        bs)
+      (catch CharacterCodingException _
+        (refuse! ::invalid-input "a string holding a surrogate standing alone has no UTF-8 form" {})))))
+
 (defn- digest-bytes
   "The digest in `algorithm` of `x`, a byte array or a string as UTF-8;
    `fname` names the public function in a refusal."
@@ -100,7 +119,7 @@
   (let [md (instance algorithm)]
     (cond
       (bytes? x) (.digest md ^bytes x)
-      (string? x) (.digest md (.getBytes ^String x StandardCharsets/UTF_8))
+      (string? x) (.digest md (utf8-bytes x))
       :else (refuse! ::invalid-input (str fname " takes a byte array or a string; a file goes to " fname "-file") {}))))
 
 (defn- digest-stream
@@ -286,7 +305,7 @@
    behind its length."
   [^MessageDigest md ^long width part]
   (cond
-    (string? part) (let [bs (.getBytes ^String part StandardCharsets/UTF_8)]
+    (string? part) (let [bs (utf8-bytes part)]
                      (update-length! md width (alength bs))
                      (.update md bs))
     (bytes? part) (do (update-length! md width (alength ^bytes part))
@@ -320,7 +339,8 @@
 
    Refused with ::invalid-input: parts that are not sequential (a set has
    no order to digest), a part of another shape (nil included), an option
-   other than :length-bytes 4 or 8. A part longer than its length field
+   other than :length-bytes 4 or 8, a string part holding a surrogate
+   standing alone. A part longer than its length field
    can express is refused with ::too-long, a file part that is no regular
    file with ::not-a-file, and one that cannot be read, or whose size
    changes while it is read, with ::unreadable."
@@ -374,7 +394,7 @@
   ^bytes [x what]
   (cond
     (bytes? x) x
-    (string? x) (.getBytes ^String x StandardCharsets/UTF_8)
+    (string? x) (utf8-bytes x)
     :else (refuse! ::invalid-input (str what " must be a byte array or a string") {})))
 
 (defn hmac-sha256

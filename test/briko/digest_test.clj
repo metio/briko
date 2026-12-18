@@ -263,3 +263,19 @@
                 (= one-shot
                    (digest/checksum-hex-stream algorithm (ByteArrayInputStream. bs))
                    (digest/checksum-hex-file algorithm f)))))))
+
+(deftest a-lone-surrogate-is-refused-rather-than-digested-as-a-question-mark
+  (testing "framed parts"
+    (doseq [f [digest/sha256-framed digest/sha256-hex-framed digest/sha512-framed digest/sha512-hex-framed]
+            s ["\uD800" "a\uDC00b" "\uDBFF" "x\uD800"]]
+      (is (= ::digest/invalid-input (refusal #(f [s]))) (pr-str s))))
+  (testing "string input"
+    (doseq [f [digest/sha256 digest/sha256-hex digest/sha512 digest/sha512-hex #(digest/checksum-hex :sha256 %)]]
+      (is (= ::digest/invalid-input (refusal #(f "\uD800"))))))
+  (testing "a surrogate pair is one character and digests as its four bytes"
+    (is (= (digest/sha256-hex-framed [(.getBytes "\uD83D\uDE00" "UTF-8")])
+           (digest/sha256-hex-framed ["\uD83D\uDE00"])))))
+
+(deftest a-lone-surrogate-in-an-hmac-key-or-message-is-refused
+  (is (= ::digest/invalid-input (refusal #(digest/hmac-sha256 "\uD800" "m"))))
+  (is (= ::digest/invalid-input (refusal #(digest/hmac-sha256 "k" "a\uDC00")))))
