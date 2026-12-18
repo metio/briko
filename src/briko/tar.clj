@@ -430,16 +430,24 @@
               (map (fn [at] [(number buf at 12 "sparse offset") (number buf (+ (long at) 12) 12 "sparse length")])))
         (range n)))
 
+(defn- sum
+  "a + b for sizes, which are never negative: a sum past Long/MAX_VALUE
+   is Long/MAX_VALUE, so it still exceeds every cap and is refused as
+   that cap rather than as an arithmetic overflow."
+  ^long [^long a ^long b]
+  (let [s (unchecked-add a b)]
+    (if (neg? s) Long/MAX_VALUE s)))
+
 (defn- check-sparse!
   "Refuses a sparse map whose chunks overlap, go backwards, reach past
    real-size or do not add up to the stored size."
   [chunks ^long size ^long real-size name]
   (let [stored (reduce (fn [^long end [^long offset ^long length]]
-                         (when (or (< offset end) (> (+ offset length) real-size))
+                         (when (or (< offset end) (> (sum offset length) real-size))
                            (refuse! ::corrupt (str "the sparse map of " name " is inconsistent") {:entry name}))
-                         (+ offset length))
+                         (sum offset length))
                        0 chunks)]
-    (when-not (= size (reduce + 0 (map second chunks)))
+    (when-not (= size (reduce sum 0 (map second chunks)))
       (refuse! ::corrupt (str "the sparse map of " name " does not match its size") {:entry name}))
     stored))
 
@@ -603,7 +611,7 @@
                              (refuse! ::corrupt "a pax size record is not a number" {}))
                            (:size h)))
               headers (inc headers)]
-          (count! headers (+ total size))
+          (count! headers (sum total size))
           (case (:flag h)
             (\x \g)
             (do (when (> size (long max-meta-bytes))
@@ -612,7 +620,7 @@
                 (let [records (pax-records (read-data! in size))]
                   (when (some #(str/starts-with? % "GNU.sparse.") (keys records))
                     (refuse! ::unsupported-type "the archive holds a pax sparse file, which is not unpacked" {}))
-                  (recur acc (if (= \x (:flag h)) (merge overrides records) overrides) headers (+ total size) files)))
+                  (recur acc (if (= \x (:flag h)) (merge overrides records) overrides) headers (sum total size) files)))
 
             (\L \K)
             (do (when (> size (inc (long max-path-bytes)))
@@ -623,7 +631,7 @@
                          (if (= \L (:flag h))
                            (cond-> overrides (not (contains? overrides "path")) (assoc "path" text))
                            (cond-> overrides (not (contains? overrides "linkpath")) (assoc "linkpath" text)))
-                         headers (+ total size) files)))
+                         headers (sum total size) files)))
 
             (let [sparse? (= \S (:flag h))
                   ;; the full size is read before extension blocks reuse buf
@@ -634,7 +642,7 @@
                            extended? (not (zero? (aget buf 482)))
                            n 0]
                       (if extended?
-                        (do (count! (+ headers n 1) (+ total size))
+                        (do (count! (+ headers n 1) (sum total size))
                             (when-not (read-block! in buf) (truncated!))
                             (recur (into chunks (sparse-chunks buf 0 21)) (not (zero? (aget buf 504))) (inc n)))
                         [chunks n])))
@@ -642,7 +650,7 @@
                   h (if sparse? (assoc h :flag \0) h)
                   headers (+ headers (long (or extensions 0)))
                   full (long (or real-size size))
-                  total (+ total full)]
+                  total (sum total full)]
               (when sparse?
                 (count! headers total)
                 (check-sparse! chunks size full (:name h)))
@@ -656,7 +664,7 @@
                                     (refuse! ::corrupt (str "the hard link " (pr-str (:name entry)) " points at "
                                                             (pr-str (:link entry)) ", which is no file read before it")
                                              {:entry (:name entry)})))
-                    total (+ total (long (or link-size 0)))
+                    total (sum total (long (or link-size 0)))
                     _ (when link-size (count! headers total))
                     files (case (:type entry)
                             nil files
