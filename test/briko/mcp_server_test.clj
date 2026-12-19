@@ -103,6 +103,17 @@
       (is (= {:type ::mcp/invalid-tool-arguments :reason ::mcp/unknown-parameter :tool "note" :parameter "colour"} @seen))
       (is (contains? mcp/refusal-types (:type @seen))))))
 
+(deftest missing-required-parameters-are-named-in-name-order
+  (let [seen (atom nil)
+        tool {:name "t"
+              :inputSchema {"type" "object"
+                            "properties" {"a" {"type" "string"} "b" {"type" "string"}}
+                            "required" ["b" "a"]}
+              :call (fn [_ _] {:text "ran"})}
+        server (srv [(mcp/tools [tool] {:refusal (fn [e] (reset! seen (ex-data e)) "no")})])]
+    (call server "t" {})
+    (is (= {:type ::mcp/invalid-tool-arguments :reason ::mcp/missing-parameter :tool "t" :parameter "a"} @seen))))
+
 (deftest a-schema-that-takes-more-takes-unknown-parameters
   (is (= "(\"a\" \"b\")" (get-in (call (srv [(mcp/tools [open-tool])]) "open" {"b" 1 "a" 2}) ["content" 0 "text"]))))
 

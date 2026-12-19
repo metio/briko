@@ -825,7 +825,7 @@
     (when-not open?
       (doseq [k (sort (keys args)) :when (not (contains? props k))]
         (refuse-arguments! tool-name ::unknown-parameter k (str tool-name " has no parameter " k takes))))
-    (doseq [k (field schema "required") :when (nil? (get args k))]
+    (doseq [k (sort (field schema "required")) :when (nil? (get args k))]
       (refuse-arguments! tool-name ::missing-parameter k (str tool-name " needs the parameter " k takes)))
     (doseq [k (sort (keys args))
             :let [v (get args k)
