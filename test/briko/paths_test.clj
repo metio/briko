@@ -281,6 +281,23 @@
       (is (= {:a "0123456789"} (paths/load-edn-config f {} {:edn {:expect :a}})))
       (is (= ::paths/invalid-options (refusal #(paths/load-edn-config f {} {:edn {:one-form? false}})))))))
 
+(deftest load-edn-config-keeps-the-order-of-a-list
+  (with-temp-dir [dir]
+    (let [f (str dir "/c.edn")]
+      (spit f "{:dirs (\"~/a\" \"~/b\" \"/c\")}")
+      (let [dirs (:dirs (paths/load-edn-config f {} (assoc (env {"HOME" "/h"}) :home-paths [[:dirs]])))]
+        (is (seq? dirs))
+        (is (= ["/h/a" "/h/b" "/c"] (vec dirs)))))))
+
+(deftest load-edn-config-refuses-an-expect-briko-edn-refuses
+  (with-temp-dir [dir]
+    (let [f (str dir "/c.edn")]
+      (spit f "{:a 1}")
+      (doseq [expect [[1 2] 42]]
+        (testing (pr-str expect)
+          (is (= :briko.edn/invalid-options (refusal #(paths/load-edn-config f {} {:edn {:expect expect}}))))
+          (is (= :briko.edn/invalid-options (refusal #(paths/load-edn-config (str dir "/none.edn") {} {:edn {:expect expect}})))))))))
+
 (deftest load-edn-config-refuses-a-dangling-link-and-a-directory
   (with-temp-dir [dir]
     (let [link (str dir "/link.edn")]
