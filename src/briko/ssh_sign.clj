@@ -49,7 +49,7 @@
             [briko.process :as process]
             [briko.sshsig :as sshsig]
             [clojure.string :as str])
-  (:import (java.io File)
+  (:import (java.io File FileInputStream IOException)
            (java.nio.file FileAlreadyExistsException Files LinkOption OpenOption Path StandardOpenOption)
            (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.security MessageDigest)
@@ -555,11 +555,40 @@
             (vec (remove str/blank? (str/split-lines (:out result))))
             []))))))
 
+(def ^:private max-registry-bytes
+  "The largest allowed-signers file read: far above any real registry,
+   low enough that a stream that never ends cannot exhaust memory."
+  (* 16 1024 1024))
+
 (defn- registry-text
-  "The allowed-signers file as text, or nil when there is no such file."
+  "The allowed-signers file as text, or nil when nothing exists at path.
+   Any file type is read, a FIFO or /dev/fd/N included, so that every
+   registry goes through the in-process reader, which checks the
+   security-key touch before ssh-keygen sees the signature. An unreadable
+   or oversized file is refused with ::io-failed."
   [^String path]
   (let [f (File. path)]
-    (when (.isFile f) (slurp f :encoding "UTF-8"))))
+    (when (and (.exists f) (not (.isDirectory f)))
+      (let [^bytes content
+            (try
+              (with-open [in (FileInputStream. f)]
+                (.readNBytes in (inc (long max-registry-bytes))))
+              (catch IOException e
+                (refuse! ::io-failed (str "could not read the allowed signers " path) {:path path} e)))]
+        (when (> (alength content) (long max-registry-bytes))
+          (refuse! ::io-failed (str "the allowed signers " path " exceed " max-registry-bytes " bytes")
+                   {:path path :limit max-registry-bytes}))
+        (String. content "UTF-8")))))
+
+(defn- with-registry-copy
+  "Calls f with the path of a private copy of the allowed-signers text,
+   or with path itself when there is no text, so ssh-keygen reads exactly
+   what the in-process reader judged."
+  [text ^String path f]
+  (if text
+    (with-private-directory
+      (fn [dir] (f (str (write-private! dir "allowed-signers" (.getBytes ^String text "UTF-8"))))))
+    (f path)))
 
 (defn- judged
   "The in-process verdict when briko.sshsig could judge, else nil."
@@ -597,8 +626,9 @@
    `message` for `namespace` under a key the allowed-signers file at
    `allowed-signers` (a string, File or Path) grants to `principal`: true,
    false, or nil when neither reader could judge. briko.sshsig judges in
-   process; a signature it cannot judge, or a registry that is not a
-   regular file, is handed to ssh-keygen."
+   process; a signature it cannot judge, or a path where nothing
+   exists, is handed to ssh-keygen. An unreadable registry is refused
+   with ::io-failed."
   ([allowed-signers message signature principal namespace]
    (verify-bytes allowed-signers message signature principal namespace nil))
   ([allowed-signers message signature principal namespace opts]
@@ -614,8 +644,8 @@
          ;; a missing principal never stands for any principal
          (not (non-blank? principal)) false
          (not (ssh-keygen-available? opts)) nil
-         :else (ssh-keygen-verify opts allowed-signers message (signature-bytes signature)
-                                  principal namespace))))))
+         :else (with-registry-copy text allowed-signers
+                 #(ssh-keygen-verify opts % message (signature-bytes signature) principal namespace)))))))
 
 (defn find-principals
   "The principals the allowed-signers file at `allowed-signers` names on
@@ -638,4 +668,5 @@
        (cond
          (some? in-process) in-process
          (not (ssh-keygen-available? opts)) nil
-         :else (ssh-keygen-principals opts allowed-signers message (signature-bytes signature) namespace))))))
+         :else (with-registry-copy text allowed-signers
+                 #(ssh-keygen-principals opts % message (signature-bytes signature) namespace)))))))
