@@ -62,6 +62,15 @@
       (let [body (str/split-lines (sig :alice))
             cut (str/join "\n" (concat (take 3 body) ["-----END SSH SIGNATURE-----"]))]
         (is (false? (v alice-line msg cut "alice" ns*)))))
+    (testing "bytes after the signature field, which ssh-keygen refuses as trailing data"
+      (let [blob (sshsig/unarmor (sig :alice))
+            longer (byte-array (concat blob (.getBytes "TRAILING-JUNK" "US-ASCII")))
+            armored (str "-----BEGIN SSH SIGNATURE-----\n"
+                         (.encodeToString (java.util.Base64/getMimeEncoder) longer)
+                         "\n-----END SSH SIGNATURE-----\n")]
+        (is (some? (sshsig/parse blob)))
+        (is (nil? (sshsig/parse longer)))
+        (is (false? (v alice-line msg armored "alice" ns*)))))
     (testing "a signature that is valid for someone else"
       (is (false? (v (str alice-line "\n" mallory-line) msg (sig :mallory) "alice" ns*)))
       (is (true? (v (str alice-line "\n" mallory-line) msg (sig :mallory) "mallory" ns*))))
