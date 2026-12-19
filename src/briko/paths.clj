@@ -240,7 +240,9 @@
     (string? v) (expand-home* v opts)
     (map? v) (update-vals v #(if (string? %) (expand-home* % opts) %))
     (vector? v) (mapv #(if (string? %) (expand-home* % opts) %) v)
-    (or (seq? v) (set? v)) (into (empty v) (map #(if (string? %) (expand-home* % opts) %)) v)
+    ;; into on an empty list conjes to the front, which would reverse a list.
+    (seq? v) (apply list (map #(if (string? %) (expand-home* % opts) %) v))
+    (set? v) (into (empty v) (map #(if (string? %) (expand-home* % opts) %)) v)
     :else v))
 
 (defn- expand-paths
@@ -265,6 +267,12 @@
     (refuse! ::invalid-options ":edn must be a map of briko.edn options" {:option :edn}))
   (when (contains? edn :one-form?)
     (refuse! ::invalid-options ":edn must not set :one-form?; a configuration file holds one map" {:option :edn}))
+  ;; briko.edn checks :expect, but only sees it wrapped in a function, so
+  ;; the same check runs here, with briko.edn's refusal, before the wrap.
+  (let [expect (:expect edn)]
+    (when-not (or (nil? expect) (and (ifn? expect) (not (vector? expect))))
+      (refuse! ::edn/invalid-options ":expect must be nil or a predicate other than a vector"
+               {:option :expect :value expect})))
   (when-not (and (or (nil? home-paths) (sequential? home-paths) (set? home-paths))
                  (every? #(and (vector? %) (seq %)) home-paths))
     (refuse! ::invalid-options ":home-paths must be a collection of non-empty key vectors" {:option :home-paths}))
