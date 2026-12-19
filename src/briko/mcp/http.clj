@@ -225,7 +225,9 @@
         (cond
           (= :other kind)
           (let [{:keys [response status]} (mcp/handle-line server bs {:headers headers :max-message-bytes max-bytes})]
-            (respond! r (json-response status response)))
+            (respond! r (if response
+                          (json-response status response)
+                          {:status status :headers {} :body ""})))
 
           (and sessions legacy? (not= "initialize" method) (nil? sid))
           (respond! r (json-response 400 (rpc-failure id mcp/invalid-request "invalid request: Mcp-Session-Id is required" nil)))

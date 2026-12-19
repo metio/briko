@@ -489,10 +489,114 @@
   [id]
   (or (string? id) (integer? id)))
 
+(defn- response-object?
+  "Whether a parsed message is a JSON-RPC response a client sends, to a
+   request of the server: an id and exactly one of result and error, and
+   no method. It is never answered."
+  [msg]
+  (and (map? msg)
+       (= "2.0" (get msg "jsonrpc"))
+       (contains? msg "id")
+       (not (contains? msg "method"))
+       (not= (contains? msg "result") (contains? msg "error"))))
+
+(def ^:private batching-versions
+  "The revisions whose clients may send a JSON-RPC batch. Revision
+   2025-06-18 removed batches (changelog of 2025-06-18)."
+  #{"2025-03-26" "2024-11-05"})
+
+(defn- batch-allowed?
+  "Whether a batch may arrive with `headers`: on stdio, without the
+   MCP-Protocol-Version header (revision 2025-03-26 sends none), or
+   under a header naming a batching revision."
+  [headers]
+  (or (nil? (get headers "mcp-protocol-version"))
+      (contains? batching-versions (one-header headers "mcp-protocol-version"))))
+
+(defn- handle-one
+  "handle-message for a message that is neither a batch nor a response."
+  [server msg {:keys [headers emit signal session streams?]}]
+  (if-not (map? msg)
+    {:response (error-object nil invalid-request "invalid request: not a JSON object" nil) :status 200}
+    (let [{:strs [id method params]} msg
+          notification? (and (not (contains? msg "id")) (string? method) (= "2.0" (get msg "jsonrpc")))
+          era (if (modern? msg headers) :modern :legacy)
+          reply-id (when (valid-id? id) id)]
+      (try
+        (cond
+          (not= "2.0" (get msg "jsonrpc"))
+          (rpc-error! invalid-request "invalid request: jsonrpc must be \"2.0\"" {:status 400})
+
+          (not (string? method))
+          (rpc-error! invalid-request "invalid request: method must be a string" {:status 400})
+
+          (and (not notification?) (not (valid-id? id)))
+          (rpc-error! invalid-request "invalid request: id must be a string or an integer" {:status 400})
+
+          (and (contains? msg "params") (not (map? params)))
+          (rpc-error! invalid-params "params must be an object" {:status 400})
+
+          :else
+          (let [params (or params {})
+                meta (get params "_meta")
+                request {:era era :id id :method method :headers headers
+                         :meta (if (map? meta) meta {})
+                         :session session
+                         :emit (or emit (constantly false))
+                         :signal (or signal never)
+                         :streams? (boolean streams?)
+                         ::progress (volatile! nil)}]
+            (if (= :modern era)
+              (check-modern! method params headers)
+              (when headers (check-legacy-header! headers)))
+            (cond
+              notification? (do (notify-features server method params request)
+                                {:response nil :status 202})
+              :else (let [request (reduce (fn [r f] (f r params)) request (:contexts server))]
+                      (if (= :modern era)
+                        {:response (modern server id method params request) :status 200}
+                        {:response (legacy server id method params request) :status 200})))))
+         ;; The protocol boundary: any failure, an Error included, becomes
+         ;; a JSON-RPC error answer instead of ending the session.
+        #_{:splint/disable [lint/catch-throwable]}
+        (catch Throwable e
+          (let [{::keys [code data status any-era]} (ex-data e)
+                status (if (and code (or any-era (= :modern era))) status 200)]
+            (cond
+              notification? {:response nil :status (if (= 200 status) 202 status)}
+              code {:response (error-object reply-id code (ex-message e) data) :status status}
+              :else {:response (error-object reply-id internal-error
+                                             (str "internal error: " (or (ex-message e) (.getName (class e))))
+                                             nil)
+                     :status 200})))))))
+
+(declare handle-message)
+
+(defn- handle-batch
+  "`{:response r :status s}` for the JSON-RPC batch `msgs`: r is the
+   vector of the answers to its requests in their order, nil when it
+   holds only notifications and responses, as JSON-RPC 2.0 batches are
+   answered. Each element is handled as handle-message handles a single
+   message; an element that is itself an array is refused."
+  [server msgs opts]
+  (let [answers (into [] (keep (fn [m]
+                                 (if (sequential? m)
+                                   (error-object nil invalid-request "invalid request: not a JSON object" nil)
+                                   (:response (handle-message server m opts)))))
+                      msgs)]
+    (if (seq answers)
+      {:response answers :status 200}
+      {:response nil :status 202})))
+
 (defn handle-message
   "`{:response r :status s}` for one parsed JSON-RPC message `msg`
    (string keys, as briko.json reads JSON): r is the response map, nil for
-   a notification, and s the HTTP status it calls for. `opts`:
+   a notification, and s the HTTP status it calls for. A JSON-RPC
+   response the client sends is accepted with r nil and status 202. A
+   batch, which revisions 2024-11-05 and 2025-03-26 allow, is answered
+   with r the vector of its answers, nil when none of its messages is a
+   request; under a header naming a later revision it is refused as a
+   message that is no object. `opts`:
    :headers, the HTTP request's headers as lower-case names to a string
    or a collection of strings, nil or absent on stdio; :emit, the
    function a handler sends a notification about its request through
@@ -509,60 +613,11 @@
    handler does. A request passes through every feature's :context
    function before its handler runs."
   ([server msg] (handle-message server msg nil))
-  ([server msg {:keys [headers emit signal session streams?]}]
-   (if-not (map? msg)
-     {:response (error-object nil invalid-request "invalid request: not a JSON object" nil) :status 200}
-     (let [{:strs [id method params]} msg
-           notification? (and (not (contains? msg "id")) (string? method) (= "2.0" (get msg "jsonrpc")))
-           era (if (modern? msg headers) :modern :legacy)
-           reply-id (when (valid-id? id) id)]
-       (try
-         (cond
-           (not= "2.0" (get msg "jsonrpc"))
-           (rpc-error! invalid-request "invalid request: jsonrpc must be \"2.0\"" {:status 400})
-
-           (not (string? method))
-           (rpc-error! invalid-request "invalid request: method must be a string" {:status 400})
-
-           (and (not notification?) (not (valid-id? id)))
-           (rpc-error! invalid-request "invalid request: id must be a string or an integer" {:status 400})
-
-           (and (contains? msg "params") (not (map? params)))
-           (rpc-error! invalid-params "params must be an object" {:status 400})
-
-           :else
-           (let [params (or params {})
-                 meta (get params "_meta")
-                 request {:era era :id id :method method :headers headers
-                          :meta (if (map? meta) meta {})
-                          :session session
-                          :emit (or emit (constantly false))
-                          :signal (or signal never)
-                          :streams? (boolean streams?)
-                          ::progress (volatile! nil)}]
-             (if (= :modern era)
-               (check-modern! method params headers)
-               (when headers (check-legacy-header! headers)))
-             (cond
-               notification? (do (notify-features server method params request)
-                                 {:response nil :status 202})
-               :else (let [request (reduce (fn [r f] (f r params)) request (:contexts server))]
-                       (if (= :modern era)
-                         {:response (modern server id method params request) :status 200}
-                         {:response (legacy server id method params request) :status 200})))))
-         ;; The protocol boundary: any failure, an Error included, becomes
-         ;; a JSON-RPC error answer instead of ending the session.
-         #_{:splint/disable [lint/catch-throwable]}
-         (catch Throwable e
-           (let [{::keys [code data status any-era]} (ex-data e)
-                 status (if (and code (or any-era (= :modern era))) status 200)]
-             (cond
-               notification? {:response nil :status (if (= 200 status) 202 status)}
-               code {:response (error-object reply-id code (ex-message e) data) :status status}
-               :else {:response (error-object reply-id internal-error
-                                              (str "internal error: " (or (ex-message e) (.getName (class e))))
-                                              nil)
-                      :status 200}))))))))
+  ([server msg opts]
+   (cond
+     (response-object? msg) {:response nil :status 202}
+     (and (sequential? msg) (seq msg) (batch-allowed? (:headers opts))) (handle-batch server msg opts)
+     :else (handle-one server msg opts))))
 
 (defn handle-line
   "`{:response r :status s}` for one JSON-RPC message, as a String or as
