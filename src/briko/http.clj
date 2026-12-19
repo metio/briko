@@ -1068,7 +1068,7 @@
                   (if @stopped
                     false
                     (do (try (handler line)
-                             (catch Exception _
+                             (catch Throwable _
                                ;; the exception may quote the line, so only
                                ;; the fact that it was thrown travels on
                                (throw (line-failure ::handler-error))))
