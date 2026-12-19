@@ -308,3 +308,54 @@
     (is (= ::tree/too-large (refusal #((tree/classpath-reader (.getContextClassLoader (Thread/currentThread))
                                                               {:max-file-bytes 10})
                                        "briko/skill_catalog/tree.clj"))))))
+
+;; Unreadable directories and paths equal but for case
+
+(deftest an-unreadable-directory-is-refused-as-unreadable
+  (in-temp-dir
+   (fn [dir]
+     (let [skills (demo-skills! dir)
+           refs (fs/path skills "demo" "references")]
+       (fs/set-posix-file-permissions refs "---------")
+       (try
+         (when-not (fs/readable? refs)
+           (doseq [f [#(tree/tree (fs/path skills "demo"))
+                      #(tree/skills skills)
+                      #(tree/read-tree skills)]]
+             (let [data (try (f) nil (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+               (is (= ::tree/unreadable (:type data)))
+               (is (= "references" (:path data))))))
+         (finally (fs/set-posix-file-permissions refs "rwx------")))))))
+
+(defn- case-sensitive?
+  "Whether the file system below dir tells a.md and A.md apart."
+  [dir]
+  (let [probe (fs/path dir "case-probe")]
+    (write! (str probe) "a" "x")
+    (try (not (fs/exists? (fs/path probe "A"))) (finally (fs/delete-tree probe)))))
+
+(deftest paths-equal-but-for-case-are-refused
+  (in-temp-dir
+   (fn [dir]
+     (let [skills (demo-skills! dir)]
+       (when (case-sensitive? dir)
+         (testing "two files"
+           (let [f (write! skills "demo/references/A.md" "upper")]
+             (is (= ::tree/unsafe-name (refusal #(tree/tree (fs/path skills "demo")))))
+             (is (= ::tree/unsafe-name (refusal #(tree/stage! skills (str (fs/path dir "classes")) "s"))))
+             (fs/delete f)))
+         (testing "two directories"
+           (let [f (write! skills "demo/References/c.md" "c")]
+             (is (= ::tree/unsafe-name (refusal #(tree/tree (fs/path skills "demo")))))
+             (fs/delete-tree (fs/parent f)))))
+       (is (= 4 (count (tree/tree (fs/path skills "demo")))))))))
+
+(deftest an-index-naming-paths-equal-but-for-case-is-refused
+  (doseq [bad [{:skills {"demo" ["SKILL.md" "a.md" "A.md"]}}
+               {:skills {"demo" ["SKILL.md" "skill.md"]}}
+               {:skills {"demo" ["Refs/a.md" "SKILL.md" "refs/b.md"]}}
+               {:skills {"demo" ["SKILL.md" "refs" "Refs/b.md"]}}]]
+    (is (= ::tree/invalid-index (refusal #(tree/read-index (edn/write-string bad)))) (pr-str bad))
+    (is (= ::tree/invalid-index (refusal #(tree/read-staged bad "s" (constantly (byte-array 0))))) (pr-str bad)))
+  (is (= {:skills {"demo" ["SKILL.md" "a/a.md" "a/b.md" "ab.md"]}}
+         (tree/read-index (edn/write-string {:skills {"demo" ["SKILL.md" "a/a.md" "a/b.md" "ab.md"]}})))))

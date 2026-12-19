@@ -45,8 +45,9 @@
             [briko.text :as text]
             [clojure.java.io :as io]
             [clojure.string :as str])
-  (:import (java.io File InputStream)
-           (java.nio.file Files LinkOption OpenOption Path)))
+  (:import (java.io File InputStream IOException)
+           (java.nio.file Files LinkOption OpenOption Path)
+           (java.util Locale)))
 
 (set! *warn-on-reflection* true)
 
@@ -134,9 +135,39 @@
     (refuse! ::not-a-directory (str what " " (shown dir) " is not a directory") {:path (str dir)})))
 
 (defn- children
-  "The entries of the directory `dir`, sorted by name."
-  [^Path dir]
-  (vec (sort-by #(str (.getFileName ^Path %)) (fs/list-dir dir))))
+  "The entries of the directory `dir`, sorted by name. A directory that
+   cannot be listed is refused with ::unreadable and `rel`, its path as
+   the refusal shows it."
+  [^Path dir rel]
+  (let [entries (try
+                  (fs/list-dir dir)
+                  (catch IOException e
+                    (refuse! ::unreadable (str "the directory " (shown rel) " cannot be read")
+                             {:path rel} e)))]
+    (vec (sort-by #(str (.getFileName ^Path %)) entries))))
+
+(defn- folded
+  "`s` lower-cased under the root locale, as a case-insensitive file
+   system compares names."
+  ^String [^String s]
+  #_{:splint/disable [style/prefer-clj-string]}
+  (.toLowerCase s Locale/ROOT))
+
+(defn- collision
+  "The first name of `names` that equals an earlier one but for case, or
+   nil. A case-insensitive file system, the default on macOS, stores two
+   such names as one file, so a skill holding both would lose one when
+   staged."
+  [names]
+  (loop [seen {}
+         ns (seq names)]
+    (when ns
+      (let [n (first ns)
+            k (folded n)
+            earlier (get seen k)]
+        (if (and earlier (not= n earlier))
+          n
+          (recur (assoc seen k n) (next ns)))))))
 
 (defn tree
   "Every file below the skill directory `dir` (a string, File or Path),
@@ -147,14 +178,17 @@
    ::not-a-regular-file anything that is neither a regular file nor a
    directory, ::unsafe-name a path briko.skill-manifest/valid-relative-path?
    refuses, ::too-many more than :max-entries files and directories and
-   ::too-deep a path of more than :max-depth segments (see `defaults`).
+   ::too-deep a path of more than :max-depth segments (see `defaults`),
+   ::unsafe-name two entries of one directory whose names differ only in
+   case, and ::unreadable a directory that cannot be listed.
    The walk stops at the first refusal, so a huge tree is not read to its
    end. Empty directories add no path."
   ([dir] (tree dir nil))
   ([dir opts]
    (let [{:keys [max-entries max-depth]} (options opts #{})
          root (path-of dir)
-         seen (volatile! 0)]
+         seen (volatile! 0)
+         rel-of (fn [^Path p] (str/replace (str (.relativize root p)) File/separator "/"))]
      (check-directory! root "the skill directory")
      (letfn [(walk [^Path p ^long depth]
                (into []
@@ -185,7 +219,13 @@
                             :else (refuse! ::not-a-regular-file
                                            (str "the skill file " (shown rel) " is not a regular file")
                                            {:path rel})))))
-                     (children p)))]
+                     (let [cs (children p (if (= p root) (str root) (rel-of p)))]
+                       (when-let [n (collision (map #(str (.getFileName ^Path %)) cs))]
+                         (refuse! ::unsafe-name
+                                  (str "the skill " (shown root) " holds names that differ only in case, such as "
+                                       (shown n))
+                                  {:path (rel-of (.resolve p ^String n))}))
+                       cs)))]
        (vec (sort (walk root 1)))))))
 
 (defn skills
@@ -203,7 +243,7 @@
    (let [{:keys [max-skills] :as opts} (options opts #{})
          root (path-of skills-dir)]
      (check-directory! root "the skills directory")
-     (let [entries (children root)]
+     (let [entries (children root (str root))]
        (when (> (count entries) (long max-skills))
          (refuse! ::too-many (str "the skills directory holds more than " max-skills " entries")
                   {:path (str root)}))
@@ -321,6 +361,12 @@
           (invalid-index! (str "names a path under " n " deeper than " max-depth " segments") {:path n})))
       (when-not (= (count paths) (count (distinct paths)))
         (invalid-index! (str "names a file of " n " twice") {:path n}))
+      (when (collision (distinct (mapcat (fn [p]
+                                           (let [segs (str/split p #"/")]
+                                             (for [i (range 1 (inc (count segs)))]
+                                               (str/join "/" (take i segs)))))
+                                         paths)))
+        (invalid-index! (str "names paths under " n " that differ only in case") {:path n}))
       (when-not (some #{skill-file} paths)
         (invalid-index! (str "names no " skill-file " for " n) {:path n})))
     {:skills (into (sorted-map) (for [[n paths] sks] [n (vec (sort paths))]))}))
@@ -333,7 +379,8 @@
    briko.skill-manifest/valid-skill-name? accepts, each to a vector of at
    most :max-entries distinct paths of at most :max-depth segments that
    briko.skill-manifest/valid-relative-path? accepts, SKILL.md among
-   them. Refuses with ::too-large a longer text, ::invalid-index anything
+   them, no two of which, nor two of their directories, differ only in
+   case. Refuses with ::too-large a longer text, ::invalid-index anything
    else that does not fit (text that is no EDN or no UTF-8 included), and
    ::invalid-arguments anything but a string or bytes."
   ([s] (read-index s nil))
