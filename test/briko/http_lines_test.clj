@@ -271,6 +271,18 @@
         (is (= ["secret-a" "secret-b"] @seen) "no line is handed over after the throw")
         (is (< ms 3000) (str ms " ms: the open stream did not hold the refusal"))))))
 
+(deftest an-error-thrown-by-on-line-stops-the-request-without-its-cause
+  (with-server [s (f/start! (held-open "secret-a\nsecret-b\nsecret-c\n" 5000) {})]
+    (let [e (caught (fn [] (http/request :get (str (:base s) "/watch")
+                                         {:as :lines :timeout-ms 8000
+                                          :on-line (fn [line]
+                                                     (when (= "secret-b" line)
+                                                       (throw (AssertionError. (str "bad " line)))))})))]
+      (is (= ::http/on-line-failed (:type (ex-data e))))
+      (is (nil? (ex-cause e)) "the error, which quotes the line, is not kept")
+      (is (not (str/includes? (str (ex-message e)) "secret")))
+      (is (not (str/includes? (pr-str (ex-data e)) "secret"))))))
+
 ;; Other statuses
 
 (deftest a-non-2xx-answer-comes-back-as-text
