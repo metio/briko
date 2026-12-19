@@ -232,13 +232,17 @@
     (is (= {} (mcp/read-json "{}" {:max-message-bytes 2})))))
 
 (deftest a-value-that-is-no-request-is-an-invalid-request
-  (doseq [text ["[1,2,3]" "5" "null" "\"a bare string\"" "{\"id\":1,\"method\":\"ping\"}"
+  (doseq [text ["5" "null" "\"a bare string\"" "{\"id\":1,\"method\":\"ping\"}"
                 "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}" "{\"jsonrpc\":\"2.0\",\"id\":1}"
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":7}" "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}"
                 "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}" "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}"]]
     (let [{:keys [response status]} (line text)]
       (is (= -32600 (get-in response ["error" "code"])) text)
       (is (= 200 status) text)))
+  (testing "a batch of values that are no requests answers an invalid request for each"
+    (let [{:keys [response status]} (line "[1,2,3]")]
+      (is (= [-32600 -32600 -32600] (mapv #(get-in % ["error" "code"]) response)))
+      (is (= 200 status))))
   (testing "the id of an invalid request is echoed when it is one"
     (is (= 7 (get (:response (line "{\"jsonrpc\":\"1.0\",\"id\":7,\"method\":\"ping\"}")) "id")))
     (is (nil? (get (:response (line "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}")) "id"))))
