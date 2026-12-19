@@ -1068,6 +1068,7 @@
                   (if @stopped
                     false
                     (do (try (handler line)
+                             #_{:splint/disable [lint/catch-throwable]}
                              (catch Throwable _
                                ;; the exception may quote the line, so only
                                ;; the fact that it was thrown travels on
