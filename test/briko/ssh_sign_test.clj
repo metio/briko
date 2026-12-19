@@ -219,3 +219,36 @@
         (testing "and an expired line is refused by ssh-keygen"
           (is (false? (:verify-text (every-reader dir (str "alice valid-before=\"20200101\" " (sk/public-line s))
                                                   (sk/sign s ns* msg))))))))))
+
+(defn- fifo-serving!
+  "A FIFO in dir that serves text to its first reader, written from a
+   future so that opening it does not block the test."
+  [dir n text]
+  (let [p (str (fs/path dir n))]
+    (process/shell "mkfifo" p)
+    (future (spit p text))
+    p))
+
+(deftest a-registry-that-is-not-a-regular-file-keeps-the-touch-check
+  (when (kf/ssh-keygen? "a-registry-that-is-not-a-regular-file-keeps-the-touch-check")
+    (with-temp-dir [dir]
+      (let [s (sk/signer)
+            line (str "alice " (sk/public-line s) "\n")
+            untouched (sk/sign s ns* msg :flags 0)
+            touched (sk/sign s ns* msg)]
+        (is (false? (ssh-sign/verify-bytes (fifo-serving! dir "a" line) msg untouched "alice" ns*)))
+        (is (= [] (ssh-sign/find-principals (fifo-serving! dir "b" line) msg untouched ns*)))
+        (testing "while a touched signature still verifies through ssh-keygen"
+          (is (true? (ssh-sign/verify-bytes (fifo-serving! dir "c" line) msg touched "alice" ns*)))
+          (is (= ["alice"] (ssh-sign/find-principals (fifo-serving! dir "d" line) msg touched ns*))))))))
+
+(deftest an-unreadable-registry-is-refused-as-io-failed
+  (with-temp-dir [dir]
+    (let [f (str (fs/path dir "allowed-signers"))]
+      (spit f (str "alice " (pub :alice) "\n"))
+      (fs/set-posix-file-permissions f "---------")
+      (when-not (fs/readable? f)
+        (is (= ::ssh-sign/io-failed
+               (refusal-type #(ssh-sign/verify-bytes f msg (sig :alice) "alice" ns* no-ssh-keygen))))
+        (is (= ::ssh-sign/io-failed
+               (refusal-type #(ssh-sign/find-principals f msg (sig :alice) ns* no-ssh-keygen))))))))
