@@ -123,7 +123,9 @@
 
 (defn parse
   "An SSHSIG blob -> {:public-key :namespace :hash-algorithm :signature},
-  each a byte array except the two strings. nil when it is not one."
+  each a byte array except the two strings. nil when it is not one,
+  including when bytes follow the signature field, which ssh-keygen
+  refuses as trailing data."
   [^bytes blob]
   (try
     (when (and blob (< 6 (alength blob))
@@ -133,8 +135,8 @@
             [ns* o2] (ssh-string blob o1)
             [_reserved o3] (ssh-string blob o2)
             [halg o4] (ssh-string blob o3)
-            [sig _] (ssh-string blob o4)]
-        (when (= 1 version)
+            [sig end] (ssh-string blob o4)]
+        (when (and (= 1 version) (= end (alength blob)))
           {:public-key pk
            :namespace (String. ^bytes ns* "UTF-8")
            :hash-algorithm (String. ^bytes halg "UTF-8")
