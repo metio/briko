@@ -95,6 +95,23 @@
        (trust/allow! store [a])
        (is (= :unknown (trust/status store [b])) "same content elsewhere is a different subject")))))
 
+(deftest a-dot-dot-through-a-link-is-judged-where-a-reader-lands
+  (each-store
+   (fn [store dir]
+     (let [a (str dir "/a")
+           deep (str dir "/real/deep")
+           through (str a "/link/../x")]
+       (fs/create-dirs a)
+       (fs/create-dirs deep)
+       (spit (str a "/x") "good")
+       (spit (str dir "/real/x") "evil")
+       (fs/create-sym-link (str a "/link") "../real/deep")
+       (trust/allow! store [(str a "/x")])
+       (is (= "evil" (slurp through)) "the reader lands beside the link's target")
+       (is (= :unknown (trust/status store [through])))
+       (is (= (str dir "/real/x") (trust/allow! store [through])))
+       (is (= :allowed (trust/status store [(str dir "/real/x")])))))))
+
 (deftest fingerprints-frame-every-part
   (in-temp-dir
    (fn [dir]
