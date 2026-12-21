@@ -90,17 +90,29 @@
 
 ;; Resolver
 
+(defn- refuse-literal [text]
+  (throw (ex-info (str "the fake resolver answers IP literals only, not " (pr-str text))
+                  {:type ::net/invalid-arguments})))
+
 (defn- literal
   "The InetAddress of the IP literal text, parsed without a resolver;
-   refuses anything that is no IP literal."
+   refuses anything that is no IP literal. Text without a colon must be
+   a dotted quad, so that no host name reaches InetAddress/getByName;
+   text with one is parsed as an IPv6 literal, which never resolves."
   ^InetAddress [text]
-  (if (and (string? text)
-           (or (re-matches #"[0-9]{1,3}(?:\.[0-9]{1,3}){3}" text)
-               (re-matches #"[0-9A-Fa-f:.]{2,45}" text))
-           (or (str/includes? text ":") (not-any? #(> (parse-long %) 255) (str/split text #"\."))))
-    (InetAddress/getByName text)
-    (throw (ex-info (str "the fake resolver answers IP literals only, not " (pr-str text))
-                    {:type ::net/invalid-arguments}))))
+  (cond
+    (not (string? text)) (refuse-literal text)
+
+    (re-matches #"[0-9]{1,3}(?:\.[0-9]{1,3}){3}" text)
+    (if (every? #(<= (parse-long %) 255) (str/split text #"\."))
+      (InetAddress/getByName text)
+      (refuse-literal text))
+
+    (and (str/includes? text ":") (re-matches #"[0-9A-Fa-f:.]{2,45}" text))
+    (try (InetAddress/getByName text)
+         (catch UnknownHostException _ (refuse-literal text)))
+
+    :else (refuse-literal text)))
 
 (defrecord FakeResolver [script log]
   net/Resolver
