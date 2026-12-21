@@ -21,3 +21,12 @@ path = ["test/rfc10073/testvectors.json"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 IETF Trust and the persons identified as the document authors"
 SPDX-License-Identifier = "BSD-3-Clause"
+
+# NIST's ACVP sigVer vectors of ML-DSA-87 and SLH-DSA-SHA2-256s, one test group
+# each of https://github.com/usnistgov/ACVP-Server at commit c719d09b, reduced to
+# the fields the tests read; source, change and SHA-256 in test/acvp/SOURCE.edn.
+[[annotations]]
+path = ["test/acvp/ml-dsa-87-sigver.json", "test/acvp/slh-dsa-sha2-256s-sigver.json"]
+precedence = "override"
+SPDX-FileCopyrightText = "National Institute of Standards and Technology"
+SPDX-License-Identifier = "NIST-Software"

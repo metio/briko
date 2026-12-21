@@ -142,7 +142,6 @@
     (is (true? (p384-verify public-key m' (p384-sign private-key m' (SecureRandom.)))))
     (testing "and its point is the one the scalar gives on every backend here"
       (doseq [backend (fx/backends)]
-        (let [ec-public-key @(requiring-resolve (symbol (str "briko.composite." (if (= :openssl backend) "openssl" "bc"))
-                                                        "ec-public-key"))]
+        (let [ec-public-key @(requiring-resolve (symbol (fx/backend-ns backend) "ec-public-key"))]
           (is (= (hex public-key) (hex (ec-public-key "secp384r1" (fx/part private-key 7 55))))
               (name backend)))))))
