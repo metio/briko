@@ -359,8 +359,8 @@
    key does not decode names none."
   [text]
   (reduce (fn [m [i l]]
-            (if-let [fpr (named-key l)]
-              (update m fpr (fnil conj []) (inc i))
+            (if-let [key-id (named-key l)]
+              (update m key-id (fnil conj []) (inc i))
               m))
           {}
           (map-indexed vector (str/split-lines (str text)))))
@@ -368,7 +368,7 @@
 (defn shared-keys
   "The composite keys named in more than one of `texts`, a map from a
    name the caller chooses for each file to its text. Each is
-   {:fingerprint fpr :lines {name [line …]}}, holding every file that
+   {:fingerprint fingerprint :lines {name [line …]}}, holding every file that
    names the key with its 1-based lines, sorted by fingerprint; empty
    when every key belongs to one file.
 
@@ -382,12 +382,12 @@
     (refuse! "the texts must be a map from a name to the text of a signers file"
              {:argument :texts}))
   (let [by-key (reduce-kv (fn [m nm text]
-                            (reduce-kv (fn [m fpr lines] (assoc-in m [fpr nm] lines))
+                            (reduce-kv (fn [m key-id lines] (assoc-in m [key-id nm] lines))
                                        m (named-keys text)))
                           {} texts)]
-    (vec (for [[fpr lines] (sort-by key by-key)
+    (vec (for [[key-id lines] (sort-by key by-key)
                :when (< 1 (count lines))]
-           {:fingerprint fpr :lines lines}))))
+           {:fingerprint key-id :lines lines}))))
 
 (defn names-key?
   "Whether the text `text` names the composite public key `public-key` on
