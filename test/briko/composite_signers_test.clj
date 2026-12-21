@@ -343,3 +343,43 @@
            (let [dup (read-text (str text (signers/signers-line "mallory" ["app-event"] public-key contexts) "\n"))]
              (is (false? (signers/verify dup "alice" "app-event" m sig o)))
              (is (nil? (signers/find-signer dup "mallory" "app-event" m sig o))))))))))
+
+;; Keys shared between files
+
+(deftest a-key-in-two-applications-files-is-found-whatever-their-contexts
+  (let [tik-text (str "# tik actors\n"
+                      (line "claude" "tik-event" pk-a) "\n"
+                      (line "seb" "tik-event" pk-b) "\n")
+        kajero-text (str (line "claude" "kajero-revision,kajero-link" pk-a) "\n"
+                         "alice ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+                         (line "other" "kajero-revision" (fake-key 3)) "\n")
+        kajero-contexts #{"kajero-revision" "kajero-link"}]
+    (testing "each reader alone grants the shared key, so it cannot see the reuse"
+      (is (= 1 (count (filter #(= (signers/fingerprint pk-a) (:fingerprint %))
+                              (:signers (signers/read-signers kajero-text kajero-contexts)))))))
+    (testing "named-keys reads lines under no context set"
+      (is (= {(signers/fingerprint pk-a) [2] (signers/fingerprint pk-b) [3]}
+             (signers/named-keys tik-text))))
+    (is (= [{:fingerprint (signers/fingerprint pk-a) :lines {:tik [2] :kajero [1]}}]
+           (signers/shared-keys {:tik tik-text :kajero kajero-text})))
+    (is (true? (signers/names-key? tik-text pk-a)))
+    (is (false? (signers/names-key? tik-text (fake-key 3))))
+    (is (= [] (signers/shared-keys {:tik tik-text :kajero (line "other" "kajero-revision" (fake-key 3))})))
+    (is (= [] (signers/shared-keys {})))))
+
+(deftest a-shared-key-counts-on-any-line-that-names-it
+  (testing "a line another reader would refuse for its principal or namespaces"
+    (is (= 1 (count (signers/shared-keys {:a (line "a*" "x-*" pk-a) :b (line "b" "" pk-a)})))))
+  (testing "a key named twice in one file alone is that file's duplicate, not a shared key"
+    (is (= [] (signers/shared-keys {:a (str (line "a" "x" pk-a) "\n" (line "b" "x" pk-a))}))))
+  (testing "a key that does not decode is named nowhere"
+    (let [bad (str "claude namespaces=\"x\" mldsa87-p384 " (subs (b64 pk-a) 1))]
+      (is (= {} (signers/named-keys bad)))
+      (is (= [] (signers/shared-keys {:a bad :b bad})))))
+  (testing "comments and OpenSSH lines name no composite key"
+    (is (= {} (signers/named-keys (str "# " (line "a" "x" pk-a) "\n\nalice ssh-ed25519 AAAA\n"))))))
+
+(deftest shared-keys-refuses-what-is-no-map-of-texts
+  (doseq [bad [nil "text" ["a" "b"] {:a nil} {:a 1}]]
+    (is (= ::signers/invalid-input (:type (refusal #(signers/shared-keys bad)))) (pr-str bad)))
+  (is (= ::signers/invalid-input (:type (refusal #(signers/names-key? "" (byte-array 3)))))))

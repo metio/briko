@@ -336,6 +336,68 @@
          (refuse! (:error parsed) {:argument :namespaces :reason (:reason parsed)}))
        line))))
 
+;; Keys shared between files
+
+(defn- named-key
+  "The fingerprint of the composite key the line `line` names, whatever
+   its principal and namespaces, or nil when it names none that decodes:
+   the canonical base64 token right after the first `key-type` token."
+  [line]
+  (when (composite-line? line)
+    (let [tokens (str/split (str/trim (str line)) #"\s+")]
+      (some->> tokens
+               (drop-while #(not= key-type %))
+               second
+               decode-public-key
+               fingerprint))))
+
+(defn named-keys
+  "Every composite key the text `text` names, as a map from fingerprint
+   to the 1-based lines naming it, in file order. A line counts whatever
+   its principal and namespaces, under no context set, so a key that a
+   reader with other contexts would refuse still shows up; a line whose
+   key does not decode names none."
+  [text]
+  (reduce (fn [m [i l]]
+            (if-let [fpr (named-key l)]
+              (update m fpr (fnil conj []) (inc i))
+              m))
+          {}
+          (map-indexed vector (str/split-lines (str text)))))
+
+(defn shared-keys
+  "The composite keys named in more than one of `texts`, a map from a
+   name the caller chooses for each file to its text. Each is
+   {:fingerprint fpr :lines {name [line …]}}, holding every file that
+   names the key with its 1-based lines, sorted by fingerprint; empty
+   when every key belongs to one file.
+
+   Each application reads its own signers file under its own contexts,
+   where a key of another application's file is invisible, so the rule
+   that every application has a dedicated key needs this check across
+   the files: an application refuses to grant, or to generate, a key
+   that another application's file names."
+  [texts]
+  (when-not (and (map? texts) (every? string? (vals texts)))
+    (refuse! "the texts must be a map from a name to the text of a signers file"
+             {:argument :texts}))
+  (let [by-key (reduce-kv (fn [m nm text]
+                            (reduce-kv (fn [m fpr lines] (assoc-in m [fpr nm] lines))
+                                       m (named-keys text)))
+                          {} texts)]
+    (vec (for [[fpr lines] (sort-by key by-key)
+               :when (< 1 (count lines))]
+           {:fingerprint fpr :lines lines}))))
+
+(defn names-key?
+  "Whether the text `text` names the composite public key `public-key` on
+   any line, whatever its principal and namespaces: the check a key
+   generator makes against another application's signers file before
+   granting a key of its own."
+  [text public-key]
+  (check-public-key! public-key)
+  (contains? (named-keys text) (fingerprint public-key)))
+
 ;; Verification
 
 (defn find-signer
