@@ -902,3 +902,40 @@
       (bfs/atomic-write! (str dir "/f") "x" {:ops ops})
       (bfs/replace-symlink! (str dir "/l") "f" {:ops ops})
       (is (= [true true] @seen)))))
+
+;; Without /proc/self/fd: narrowing a directory and comparing a narrowed file
+
+(deftest without-descriptors-an-open-directory-is-narrowed-where-no-other-user-reaches
+  (with-temp-dir [dir]
+    (let [d (str dir "/d")]
+      (fs/create-dir d)
+      (fs/set-posix-file-permissions d "rwxr-xr-x")
+      (with-no-descriptors dir
+        (is (= d (bfs/ensure-private-directory! d {:existing :narrow}))))
+      (is (= "rwx------" (bfs/permissions d))))))
+
+(deftest without-a-safe-restore-an-open-directory-is-refused-and-keeps-its-mode
+  (with-temp-dir [dir]
+    (let [d (str dir "/d")]
+      (fs/create-dir d)
+      (fs/set-posix-file-permissions d "rwxr-xr-x")
+      (with-no-safe-restore dir
+        (is (= ::bfs/not-posix (refusal #(bfs/ensure-private-directory! d {:existing :narrow})))))
+      (is (= "rwxr-xr-x" (bfs/permissions d))))))
+
+(deftest write-if-changed-takes-on-narrowed-and-keeps-a-narrowed-file
+  (with-temp-dir [dir]
+    (let [allowed (umask-allows dir)
+          told (atom [])
+          f (str dir "/f")
+          opts {:mode "rw-rw-r--" :on-narrowed #(swap! told conj %)}]
+      (with-no-safe-restore dir
+        (is (true? (bfs/write-if-changed! f "x" opts)))
+        (is (false? (bfs/write-if-changed! f "x" opts)) "the narrowed mode is what this system can give")
+        (is (true? (bfs/write-if-changed! f "y" opts))))
+      (is (= "y" (slurp f)))
+      (is (= (narrowed "rw-rw-r--" allowed) (bfs/permissions f)))
+      (is (= 2 (count @told)))
+      (testing "where the mode can be restored, a narrower file is written again"
+        (is (true? (bfs/write-if-changed! f "y" opts)))
+        (is (= "rw-rw-r--" (bfs/permissions f)))))))
