@@ -94,7 +94,9 @@
                 {:max-wait-ms 9223372036855}
                 {:max-wait-ms Long/MAX_VALUE}
                 {:clock :now}
-                {:json []}]]
+                {:json []}
+                {:json {:keys :bogus}}
+                {:json {:bogus 1}}]]
     (is (= ::hjson/invalid-options (refusal #(get-json (answering {}) "/x" opts))) (pr-str opts)))
   (is (= ::hjson/invalid-options (refusal #(hjson/get-json (str base "/x") [])))))
 
@@ -418,3 +420,27 @@
                             {})]
     (is (= [1 2 3] (hjson/get-pages (str (:base s) "/items"))))
     (is (= [1 2] (hjson/get-json (str (:base s) "/items"))))))
+
+(def ^:private bad-json-options
+  [{:keys :bogus} {:max-depth -1} {:bogus 1} {:pretty? true} {:max-bytes 0}])
+
+(deftest json-options-are-checked-before-the-request-is-sent
+  (doseq [json-opts bad-json-options
+          call [hjson/get-json hjson/get-pages]]
+    (let [t (fake/transport [] {:unmatched {:body "[]"}})
+          e (caught #(call (str base "/x") {:transport t :clock (fake/clock) :json json-opts}))]
+      (is (= ::hjson/invalid-options (:type (ex-data e))) (pr-str json-opts))
+      (is (= :json (:option (ex-data e))) (pr-str json-opts))
+      (is (= ::json/invalid-options (:type (ex-data (ex-cause e)))) (pr-str json-opts))
+      (is (empty? (fake/calls t)) (pr-str json-opts)))))
+
+(deftest the-option-check-calls-neither-expect-nor-keys
+  (let [seen (atom {:expect [] :keys []})
+        json-opts {:expect (fn [v] (swap! seen update :expect conj v) (map? v))
+                   :keys (fn [k] (swap! seen update :keys conj k) (keyword k))}]
+    (is (= {:a 1} (hjson/get-json (str base "/x") {:transport (fake/transport [] {:unmatched {:body "{\"a\":1}"}}) :json json-opts})))
+    (is (= {:expect [{:a 1}] :keys ["a"]} @seen))
+    (reset! seen {:expect [] :keys []})
+    (is (nil? (hjson/get-json (str base "/x") {:transport (fake/transport [] {:unmatched {:status 204 :body ""}}) :json json-opts})))
+    (is (= {:expect [] :keys []} @seen))
+    (is (nil? (hjson/get-json (str base "/x") {:transport (fake/transport [] {:unmatched {:status 204 :body ""}}) :json {:expect map?}})))))

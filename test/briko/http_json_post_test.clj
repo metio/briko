@@ -109,3 +109,32 @@
                   r (refusal #(hjson/post-json url {} {:transport t :clock (fake/clock)}))]
               (and (= 1 (count (fake/calls t)))
                    (= (= 200 (first statuses)) (= :no-refusal r)))))))
+
+(deftest bad-headers-are-refused-as-get-json-refuses-them
+  (doseq [headers [{nil "v"} {42 "v"} "x" [["a" "b"]] nil {'Accept "x"}]]
+    (let [post-t (fake/transport [] {:unmatched {:body "{}"}})
+          get-t (fake/transport [] {:unmatched {:body "{}"}})
+          posted (refusal #(hjson/post-json url {} {:transport post-t :headers headers}))]
+      (is (= (refusal #(hjson/get-json url {:transport get-t :headers headers})) posted) (pr-str headers))
+      (is (str/starts-with? (str posted) ":briko.http/") (pr-str headers))
+      (is (empty? (fake/calls post-t)) (pr-str headers))))
+  (is (= :briko.http/invalid-header (refusal #(hjson/post-json url {} {:transport (fake/transport []) :headers {nil "v"}}))))
+  (is (= :briko.http/invalid-options (refusal #(hjson/post-json url {} {:transport (fake/transport []) :headers "x"})))))
+
+(deftest keyword-content-type-and-accept-win
+  (let [t (fake/transport [] {:unmatched {:body "{}"}})]
+    (hjson/post-json url {} {:transport t :headers {:content-type "application/json-rpc" :accept "*/*"}})
+    (let [hs (dissoc (:headers (first (fake/calls t))) "Accept-Encoding")]
+      (is (not (contains? hs "Content-Type")))
+      (is (not (contains? hs "Accept")))
+      (is (= #{"application/json-rpc" "*/*"} (set (vals hs)))))))
+
+(deftest json-options-are-checked-before-the-post-is-sent
+  (doseq [json-opts [{:keys :bogus} {:max-depth -1} {:bogus 1} {:pretty? true} {:max-bytes 0}]
+          extra [{} {:idempotent? true}]]
+    (let [t (fake/transport [] {:unmatched {:body "{}"}})
+          e (caught #(hjson/post-json url {} (merge {:transport t :clock (fake/clock) :json json-opts} extra)))]
+      (is (= ::hjson/invalid-options (:type (ex-data e))) (pr-str json-opts))
+      (is (= :json (:option (ex-data e))) (pr-str json-opts))
+      (is (= ::json/invalid-options (:type (ex-data (ex-cause e)))) (pr-str json-opts))
+      (is (empty? (fake/calls t)) (pr-str json-opts)))))
