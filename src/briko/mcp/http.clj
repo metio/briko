@@ -256,7 +256,7 @@
                                            ;; A modern client that closes the stream cancels the request.
                                            (when (and (not legacy?) @token-box) (cancel/cancel! @token-box :disconnected))
                                            false))))))
-                o (run-request inflight sid id method signal
+                o (run-request inflight sid id method (when-not legacy? signal)
                                (fn [t] (vreset! token-box t)
                                  (mcp/handle-message server msg (assoc hm-opts :emit emit :signal t :streams? true))))
                 finish (fn [status msg extra]
@@ -313,11 +313,15 @@
           (try
             (open-stream! r sse-headers)
             (loop []
-              (when-not (and signal (cancel/cancelled? signal))
+              ;; Every pass checks the session, so a queued event never
+              ;; outlives its close by more than one send; session/state
+              ;; touches the session, so an open stream keeps it in use.
+              (when (and (not (and signal (cancel/cancelled? signal)))
+                         (session/state sessions sid))
                 (let [m (subscriptions/next! ch 200)]
                   (cond
                     (map? m) (when (send-event! r (mcp/write-response m)) (recur))
-                    (nil? m) (when (session/state sessions sid) (recur))
+                    (nil? m) (recur)
                     :else nil))))
             (close-stream! r)
             (finally (subscriptions/detach! hub ch))))))))
@@ -349,8 +353,9 @@
      `notifications/cancelled` from another POST of that session cancels
      it; a request without a session is keyed by a private scope of its
      own, so another client's request with the same id neither collides
-     with it nor cancels it, and it is cancelled only through :signal or
-     a closed stream;
+     with it nor cancels it. A modern one is cancelled through :signal or
+     a closed stream; a legacy one ends only by completion, the inflight
+     deadline or `cancel-all!`;
    - :sessions, a briko.mcp.session registry: a legacy `initialize`
      opens a session and answers its id as Mcp-Session-Id, and every
      other legacy request must name a session the registry holds (400
