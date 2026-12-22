@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.notify-test
-  (:require [briko.http.fake :as http-fake]
+  (:require [briko.http :as http]
+            [briko.http.fake :as http-fake]
             [briko.json :as json]
             [briko.notify :as notify]
             [clojure.string :as str]
@@ -238,3 +239,84 @@
                  (notify/post! (notify/webhook-request "http://hooks.example.org/x" {}) {:transport t}))
         "plain http to anything but loopback is refused")
     (is (empty? (http-fake/calls t)))))
+
+;; Stand for webhook credentials carried in a URL's path and query.
+(def ^:private path-secret (str "T0KEN" "pathPART" "0123"))
+(def ^:private query-secret (str "Q" "uerySECRET" "4567"))
+(def ^:private location-secret (str "L0C" "secretPART" "89ab"))
+
+(defn- post-refusal
+  "The ex-info post! of a JSON webhook to url with http-opts throws."
+  [url http-opts]
+  (try
+    (notify/post! (notify/webhook-request url {}) http-opts)
+    nil
+    (catch clojure.lang.ExceptionInfo e e)))
+
+(defn- carries-no-secret?
+  "Whether no secret occurs in e's message, its data or its Throwable->map."
+  [e]
+  (let [text (str (ex-message e) (pr-str (ex-data e)) (pr-str (Throwable->map e)))]
+    (not-any? #(str/includes? text %) [path-secret query-secret location-secret])))
+
+(defn- failing-transport
+  "A transport whose every hop fails as ::briko.http/connect-failed with cause."
+  [cause]
+  (reify http/Transport
+    (-open [_ _]
+      (reify http/Connection
+        (-send [_ _] (throw (ex-info "boom" {::http/failure ::http/connect-failed} cause)))
+        (-close [_] nil)))))
+
+(deftest post-refusals-name-only-the-origin
+  (testing "a network failure names the origin and no path or query"
+    (let [url (str "https://hooks.example.org/services/T/B/" path-secret "?k=" query-secret)
+          e (post-refusal url {:transport (http-fake/transport [[[:post url] (http-fake/connect-failed)]])})]
+      (is (= ::http/connect-failed (:type (ex-data e))))
+      (is (= "https://hooks.example.org" (:url (ex-data e))))
+      (is (nil? (ex-cause e)))
+      (is (carries-no-secret? e))))
+  (testing "the port and an IPv6 host are kept"
+    (let [url (str "https://[2001:db8::1]:8443/hook/" path-secret)
+          e (post-refusal url {:transport (http-fake/transport [[[:post url] (http-fake/timed-out)]])})]
+      (is (= ::http/timeout (:type (ex-data e))))
+      (is (= "https://[2001:db8::1]:8443" (:url (ex-data e))))
+      (is (carries-no-secret? e))))
+  (testing "an insecure URL is refused naming its origin"
+    (let [t (http-fake/transport [] {:unmatched {:status 200}})
+          e (post-refusal (str "http://hooks.example.org/services/T/B/" path-secret) {:transport t})]
+      (is (= ::http/insecure-url (:type (ex-data e))))
+      (is (= "http://hooks.example.org" (:url (ex-data e))))
+      (is (carries-no-secret? e))
+      (is (empty? (http-fake/calls t)))))
+  (testing "a refused redirect names both origins"
+    (let [url (str "https://hooks.example.org/services/T/B/" path-secret)
+          t (http-fake/transport [[[:post url] {:status 302
+                                                :headers {"location" (str "http://hooks.example.org/moved/" location-secret)}}]])
+          e (post-refusal url {:transport t :max-redirects 1})]
+      (is (= ::http/redirect-refused (:type (ex-data e))))
+      (is (= "https://hooks.example.org" (:url (ex-data e))))
+      (is (= "http://hooks.example.org" (:location (ex-data e))))
+      (is (carries-no-secret? e))))
+  (testing "a Telegram bot token in the path is dropped"
+    (let [url (str "https://api.telegram.org/bot" path-secret "/sendMessage")
+          e (post-refusal url {:transport (http-fake/transport [[[:post url] (http-fake/connect-failed)]])})]
+      (is (= "https://api.telegram.org" (:url (ex-data e))))
+      (is (carries-no-secret? e))))
+  (testing "a JDK cause stays, an ex-info cause goes"
+    (let [url (str "https://hooks.example.org/x/" path-secret)
+          refused (java.net.ConnectException. "Connection refused")
+          e (post-refusal url {:transport (failing-transport refused)})]
+      (is (= ::http/connect-failed (:type (ex-data e))))
+      (is (identical? refused (ex-cause e)))
+      (is (carries-no-secret? e)))
+    (let [url (str "https://hooks.example.org/x/" path-secret)
+          e (post-refusal url {:transport (failing-transport (ex-info (str "inner " url) {:url url}))})]
+      (is (= ::http/connect-failed (:type (ex-data e))))
+      (is (nil? (ex-cause e)))
+      (is (carries-no-secret? e))))
+  (testing "an exception that is not a refusal of briko.http passes as it is"
+    (let [url (str "https://hooks.example.org/x/" path-secret)
+          e (post-refusal url {:transport (http-fake/transport [])})]
+      (is (= ::http-fake/unscripted (:type (ex-data e))))
+      (is (= url (:url (ex-data e)))))))
