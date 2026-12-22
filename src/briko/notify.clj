@@ -29,7 +29,9 @@
    `refusal-types`, except that a refusal of briko.json/write-string for
    a request body (a :briko.json/too-deep, :briko.json/not-encodable or
    :briko.json/duplicate-key refusal) reaches the caller as it is. No
-   refusal carries the message or a token."
+   refusal carries the message or a token; a refusal of briko.http that
+   `post!` passes on names only the origin of a URL, because webhook
+   services carry their token in the path."
   (:require [briko.http :as http]
             [briko.json :as json]
             [clojure.string :as str])
@@ -393,7 +395,8 @@
 (defn webhook-request
   "The request map that POSTs body as JSON to url:
    {:method :post :url url :headers {\"Content-Type\" \"application/json\"}
-    :body <JSON text>}. url is checked when it is sent. Refuses a blank
+    :body <JSON text>}. url is checked when it is sent by `post!`, whose refusals name only its
+   origin. Refuses a blank
    url with ::invalid-options; a body briko.json/write-string refuses (too
    deep, not encodable as JSON, or with map keys that print to the same
    name) is refused with that refusal of briko.json, which reaches the
@@ -460,14 +463,59 @@
                  (:token opts) (assoc "Authorization" (str "Bearer " (:token opts))))
       :body (json-body content)})))
 
+(defn- origin-of
+  "The origin scheme://host[:port] of the URL string s, or nil when s is
+   not an absolute URI with a host."
+  [s]
+  (when (string? s)
+    (let [^URI uri (try (URI. s) (catch URISyntaxException _ nil))]
+      (when (and uri (.getScheme uri) (.getHost uri))
+        (str (.getScheme uri) "://" (.getHost uri)
+             (when (not= -1 (.getPort uri)) (str ":" (.getPort uri))))))))
+
+(defn- origin-only
+  "data with :url and :location cut to their origins, each removed when
+   it has none."
+  [data]
+  (reduce (fn [m k]
+            (if (contains? m k)
+              (if-let [o (origin-of (get m k))] (assoc m k o) (dissoc m k))
+              m))
+          data
+          [:url :location]))
+
+(defn- jdk-cause
+  "The cause of e when no link of its chain, taken up to 32 links, is an
+   ExceptionInfo, whose data could name the URL; else nil."
+  [e]
+  (let [cause (ex-cause e)]
+    (when (not-any? #(instance? clojure.lang.ExceptionInfo %)
+                    (take 32 (take-while some? (iterate ex-cause cause))))
+      cause)))
+
 (defn post!
   "Sends request, a map from `webhook-request` or `matrix-send-request`,
    through briko.http/request with http-opts (such as :transport,
    :timeout-ms or :connect-timeout-ms; the request's headers are merged
    over any :headers given there) and returns its answer. Every rule and
-   refusal of briko.http applies; no refusal carries a header value."
+   refusal of briko.http applies; no refusal carries a header value.
+
+   Webhook services carry their token in the URL's path (Telegram's
+   /bot<token>/, Slack's /services/T/B/<secret>, Discord's
+   /api/webhooks/<id>/<token>), so a refusal of briko.http is passed on
+   with the same :type, message and data, except that :url and :location
+   name only the scheme, host and port, and with at most a JDK exception
+   as cause. An exception that is not a refusal of briko.http, such as
+   briko.http.fake's ::unscripted or one a caller's transport or callback
+   throws outside briko.http's contract, passes as it is. The answer's
+   :url is the full URL, token included."
   ([request] (post! request nil))
   ([{:keys [method url headers body]} http-opts]
-   (http/request method url (assoc http-opts
-                                   :headers (merge (:headers http-opts) headers)
-                                   :body body))))
+   (try
+     (http/request method url (assoc http-opts
+                                     :headers (merge (:headers http-opts) headers)
+                                     :body body))
+     (catch clojure.lang.ExceptionInfo e
+       (throw (if (http/refusal? e)
+                (ex-info (ex-message e) (origin-only (ex-data e)) (jdk-cause e))
+                e))))))
