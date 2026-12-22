@@ -247,41 +247,54 @@
     (catch IOException e
       (refuse! ::unreadable (str "the inventory cannot be read: " (or (ex-message e) (str e))) {} e))))
 
+(defn- path-of
+  "The Path path names, a non-blank string, a Path or a File, or an
+   ::invalid-input refusal, which never quotes it, for anything else, a
+   name holding NUL and one the platform cannot encode."
+  ^java.nio.file.Path [path]
+  (when-not (or (non-blank-string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
+    (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
+  (try
+    (fs/path path)
+    ;; InvalidPathException, which babashka does not expose
+    (catch IllegalArgumentException e
+      (refuse! ::invalid-input "the path is not a valid path name" {} e))))
+
 (defn read-file
   "The inventory in the file at path, read like `parse`, with :file added
    to every refusal. Without a file at path, refuses with ::missing, or
    returns {:header \"\" :sources {}} with :missing :empty. A symbolic link
    is followed; one that leads nowhere, and anything but a regular file,
-   is refused with ::not-a-file. Options :max-bytes and :missing (see
-   `defaults`)."
+   is refused with ::not-a-file, and a path that is no string, Path or
+   File, or no valid path name, with ::invalid-input and no :file.
+   Options :max-bytes and :missing (see `defaults`)."
   ([path] (read-file path nil))
   ([path opts]
-   (let [{:keys [max-bytes missing]} (options opts #{:max-bytes :missing})]
-     (when-not (or (non-blank-string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
-       (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
-     (let [file (str path)]
-       (try
-         (cond
-           (not (fs/exists? path {:nofollow-links true}))
-           (if (= :empty missing)
-             {:header "" :sources {}}
-             (refuse! ::missing (str "no inventory at " file) {}))
+   (let [{:keys [max-bytes missing]} (options opts #{:max-bytes :missing})
+         path (path-of path)
+         file (str path)]
+     (try
+       (cond
+         (not (fs/exists? path {:nofollow-links true}))
+         (if (= :empty missing)
+           {:header "" :sources {}}
+           (refuse! ::missing (str "no inventory at " file) {}))
 
-           (not (fs/regular-file? path))
-           (refuse! ::not-a-file (str file " is not a regular file") {})
+         (not (fs/regular-file? path))
+         (refuse! ::not-a-file (str file " is not a regular file") {})
 
-           :else
-           (let [bs (read-bounded path max-bytes)]
-             (when (< (long max-bytes) (alength bs))
-               (refuse! ::too-large (format "the inventory is larger than %d bytes" max-bytes) {:limit max-bytes}))
+         :else
+         (let [bs (read-bounded path max-bytes)]
+           (when (< (long max-bytes) (alength bs))
+             (refuse! ::too-large (format "the inventory is larger than %d bytes" max-bytes) {:limit max-bytes}))
              ;; read-bytes refuses invalid UTF-8 before anything else, so
              ;; the header is split from text that decodes cleanly.
-             (let [text (String. bs StandardCharsets/UTF_8)]
-               (parse* text #(edn/read-bytes bs (edn-options max-bytes %))))))
-         (catch clojure.lang.ExceptionInfo e
-           (if (or (refusal? e) (edn/refusal? e))
-             (throw (ex-info (str file ": " (ex-message e)) (assoc (ex-data e) :file file) e))
-             (throw e))))))))
+           (let [text (String. bs StandardCharsets/UTF_8)]
+             (parse* text #(edn/read-bytes bs (edn-options max-bytes %))))))
+       (catch clojure.lang.ExceptionInfo e
+         (if (or (refusal? e) (edn/refusal? e))
+           (throw (ex-info (str file ": " (ex-message e)) (assoc (ex-data e) :file file) e))
+           (throw e)))))))
 
 ;; Writing
 
@@ -322,15 +335,14 @@
   "Writes inventory to path through briko.fs/atomic-write! and returns
    whether the content changed. A file that already holds the same text is
    left alone, and missing parent directories are created. Refuses an
-   inventory `render` refuses, and with ::too-large one whose text is
+   inventory `render` refuses, with ::invalid-input a path that is no
+   valid path name, and with ::too-large one whose text is
    larger than :max-bytes. Options :max-bytes and :fsync? (see
    `defaults`)."
   ([path inventory] (write! path inventory nil))
   ([path inventory opts]
    (let [{:keys [max-bytes fsync?]} (options opts #{:max-bytes :fsync?})
-         _ (when-not (or (non-blank-string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
-             (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
-         target (fs/absolutize (fs/path path))
+         target (fs/absolutize (path-of path))
          bs (.getBytes ^String (render inventory) StandardCharsets/UTF_8)]
      (when (< (long max-bytes) (alength bs))
        (refuse! ::too-large (format "the inventory is larger than %d bytes" max-bytes)

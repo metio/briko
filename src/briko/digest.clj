@@ -147,6 +147,17 @@
     (catch IOException e
       (refuse! ::unreadable (str "the stream cannot be read: " (or (ex-message e) (str e))) {} e))))
 
+(defn- path-of
+  "The path `path` names, or an ::invalid-input refusal naming it `what`
+   for a name holding NUL or one the platform cannot encode. The refusal
+   never quotes the name."
+  ^java.nio.file.Path [path what]
+  (try
+    (fs/path path)
+    ;; InvalidPathException, which babashka does not expose
+    (catch IllegalArgumentException e
+      (refuse! ::invalid-input (str what " is not a valid path name") {} e))))
+
 (defn- digest-file
   "The digest in `algorithm` of the regular file at `path`, anything but
    a regular file refused with ::not-a-file."
@@ -154,11 +165,12 @@
   (when-not (or (string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
     (refuse! ::invalid-input (str fname "-file takes a string, a Path or a File") {}))
   (instance algorithm)
-  (let [file (str path)]
+  (let [path (path-of path (str fname "-file's path"))
+        file (str path)]
     (when-not (fs/regular-file? path)
       (refuse! ::not-a-file (str file " is not a regular file") {:file file}))
     (try
-      (with-open [^InputStream in (Files/newInputStream (fs/path path) (make-array OpenOption 0))]
+      (with-open [^InputStream in (Files/newInputStream path (make-array OpenOption 0))]
         (digest-stream algorithm in))
       (catch IOException e
         (refuse! ::unreadable (str file " cannot be read: " (or (ex-message e) (str e))) {:file file} e)))))
@@ -177,7 +189,9 @@
 
 (defn sha256-file
   "The SHA-256 digest of the regular file at path, as 32 bytes. Anything
-   but a regular file is refused, so a FIFO cannot block the read."
+   but a regular file is refused with ::not-a-file, so a FIFO cannot
+   block the read, and a path that is not a valid path name with
+   ::invalid-input."
   ^bytes [path]
   (digest-file :sha256 "sha256" path))
 
@@ -213,7 +227,9 @@
 
 (defn sha512-file
   "The SHA-512 digest of the regular file at path, as 64 bytes. Anything
-   but a regular file is refused, so a FIFO cannot block the read."
+   but a regular file is refused with ::not-a-file, so a FIFO cannot
+   block the read, and a path that is not a valid path name with
+   ::invalid-input."
   ^bytes [path]
   (digest-file :sha512 "sha512" path))
 
@@ -275,12 +291,13 @@
   [^MessageDigest md ^long width path]
   (when-not (or (string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
     (refuse! ::invalid-input "a {:file path} part takes a string, a Path or a File" {}))
-  (let [file (str path)
+  (let [path (path-of path "the path of a {:file path} part")
+        file (str path)
         shown (text/printable file)]
     (when-not (fs/regular-file? path)
       (refuse! ::not-a-file (str shown " is not a regular file") {:file file}))
     (try
-      (with-open [^FileChannel ch (FileChannel/open (fs/path path) ^"[Ljava.nio.file.OpenOption;"
+      (with-open [^FileChannel ch (FileChannel/open path ^"[Ljava.nio.file.OpenOption;"
                                                     (into-array OpenOption [StandardOpenOption/READ]))]
         (let [size (.size ch)
               buffer (ByteBuffer/allocate chunk-bytes)]
@@ -340,8 +357,8 @@
    Refused with ::invalid-input: parts that are not sequential (a set has
    no order to digest), a part of another shape (nil included), an option
    other than :length-bytes 4 or 8, a string part holding a surrogate
-   standing alone. A part longer than its length field
-   can express is refused with ::too-long, a file part that is no regular
+   standing alone, a {:file path} part whose path is not a valid path
+   name. A part longer than its length field can express is refused with ::too-long, a file part that is no regular
    file with ::not-a-file, and one that cannot be read, or whose size
    changes while it is read, with ::unreadable."
   (^bytes [parts] (sha256-framed parts nil))

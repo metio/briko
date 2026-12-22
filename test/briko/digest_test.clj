@@ -4,6 +4,7 @@
 (ns briko.digest-test
   (:require [babashka.fs :as fs]
             [briko.digest :as digest]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -279,3 +280,13 @@
 (deftest a-lone-surrogate-in-an-hmac-key-or-message-is-refused
   (is (= ::digest/invalid-input (refusal #(digest/hmac-sha256 "\uD800" "m"))))
   (is (= ::digest/invalid-input (refusal #(digest/hmac-sha256 "k" "a\uDC00")))))
+
+(deftest a-file-path-that-is-no-valid-name-is-refused-as-invalid-input
+  (doseq [p ["/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b")]
+          [label f] [["sha256-file" #(digest/sha256-file p)]
+                     ["sha512-file" #(digest/sha512-file p)]
+                     ["sha256-hex-file" #(digest/sha256-hex-file p)]
+                     ["checksum-hex-file" #(digest/checksum-hex-file :sha256 p)]]]
+    (testing label
+      (is (= ::digest/invalid-input (refusal f)))
+      (is (not (str/includes? (str (try (f) (catch Exception e (ex-message e)))) "\u0000"))))))

@@ -356,3 +356,12 @@
            (refusal #(inventory/default-path {:getenv (constantly nil) :getprop (constantly nil)})))))
   (testing "the process environment by default"
     (is (str/ends-with? (inventory/default-path) "/aro/inventory.edn"))))
+
+(deftest a-path-that-is-no-valid-name-is-refused-as-invalid-input
+  (doseq [p ["/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b")]
+          [label f] [["read-file" #(inventory/read-file p)]
+                     ["read-file :missing :empty" #(inventory/read-file p {:missing :empty})]
+                     ["write!" #(inventory/write! p {:header "" :sources {}})]]]
+    (testing label
+      (is (= ::inventory/invalid-input (refusal f)))
+      (is (not (str/includes? (str (try (f) (catch Exception e (ex-message e)))) "\u0000"))))))
