@@ -326,3 +326,53 @@
     (is (nil? (deref f 2000 ::timeout)) "the stream ends with the session")
     (is (= [:open :event :close] (map first @(:log r))) "no queued event follows the close")
     (is (zero? (subs/subscribers h)))))
+
+(defn- paused-update!
+  "Runs `f` while the first call of briko.mcp.session/update! waits:
+   that call delivers `entered` and waits for `release` before it runs;
+   later calls run at once."
+  [entered release f]
+  (let [original session/update!
+        first? (atom true)]
+    (with-redefs [session/update! (fn [& args]
+                                    (when (compare-and-set! first? true false)
+                                      (deliver entered true)
+                                      (deref release 5000 nil))
+                                    (apply original args))]
+      (f))))
+
+(deftest concurrent-legacy-subscribes-respect-max-uris
+  (let [sessions (session/registry)
+        sid (session/open! sessions)
+        srv (server (subs/hub {:subscribe true :sessions sessions :max-uris 1}))
+        ask (fn [uri] (:response (mcp/handle-message srv {"jsonrpc" "2.0" "id" 1 "method" "resources/subscribe" "params" {"uri" uri}}
+                                                     {:session sid})))
+        entered (promise)
+        release (promise)]
+    (paused-update! entered release
+                    (fn []
+                      (let [a (future (ask "a"))]
+                        (is (true? (deref entered 5000 false)))
+                        (let [b (ask "b")]
+                          (deliver release true)
+                          (let [answers [(deref a 5000 ::timeout) b]]
+                            (is (= 1 (count (filter #(= mcp/invalid-params (get-in % [:error :code])) answers)))
+                                "one of the two is refused")
+                            (is (= 1 (count (filter #(= {} (:result %)) answers)))))))))
+    (is (= 1 (count (:subscriptions (session/state sessions sid)))))))
+
+(deftest a-subscribe-whose-session-closes-meanwhile-is-answered
+  (let [sessions (session/registry)
+        sid (session/open! sessions)
+        srv (server (subs/hub {:subscribe true :sessions sessions :max-uris 1}))
+        entered (promise)
+        release (promise)]
+    (paused-update! entered release
+                    (fn []
+                      (let [a (future (:response (mcp/handle-message srv {"jsonrpc" "2.0" "id" 1 "method" "resources/subscribe"
+                                                                          "params" {"uri" "a"}}
+                                                                     {:session sid})))]
+                        (is (true? (deref entered 5000 false)))
+                        (session/close! sessions sid)
+                        (deliver release true)
+                        (is (= {} (:result (deref a 5000 ::timeout))) "answered without an error"))))))

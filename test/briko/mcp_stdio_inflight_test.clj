@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.mcp-stdio-inflight-test
-  (:require [briko.mcp :as mcp]
+  (:require [briko.clock.fake :as cfake]
+            [briko.mcp :as mcp]
             [briko.mcp.cancel :as cancel]
             [briko.mcp.inflight :as inflight]
             [briko.mcp.stdio :as stdio]
@@ -136,3 +137,52 @@
         (when-not (= #{0 1} (answer-ids (fake/written p)))
           (swap! lost conj run))))
     (is (empty? @lost) (str "runs that lost an answer: " (pr-str @lost)))))
+
+(deftest a-notification-serialised-across-the-deadline-is-not-written-after-the-answer
+  (let [c (cfake/clock)
+        reg (inflight/registry {:deadline-ms 1000 :clock c})
+        entered (promise)
+        hold (promise)
+        sent (promise)
+        ;; Realising the data runs while the notification is serialised,
+        ;; so the handler sits inside the transport's write until hold.
+        data (lazy-seq (deliver entered true) @hold ["late"])
+        srv (mcp/server {:server-info {:name "s" :version "1"}
+                         :features [(mcp/tools [{:name "slow" :inputSchema {:type "object"}
+                                                 :call (fn [_ r]
+                                                         (deliver sent (mcp/notify! r "notifications/message" {:level "info" :data data}))
+                                                         {:text "done"})}])
+                                    (inflight/feature reg)]})
+        p (fake/pipe)
+        done (future (stdio/serve srv {:port p :inflight reg}))]
+    (fake/feed! p (line (call 1 "slow" {})))
+    (is (true? (deref entered 5000 false)) "the handler is serialising its notification")
+    (cfake/advance! c 2000)
+    (let [w (fake/await-written p seq 5000)]
+      (is (= "deadline" (get-in (json/parse-string (first w)) ["error" "data" "reason"]))))
+    (deliver hold true)
+    (is (false? (deref sent 5000 ::timeout)) "the notification is reported unsent")
+    (fake/end! p)
+    (is (nil? (deref done 5000 ::timeout)))
+    (is (= 1 (count (fake/written p))) "no line follows the answer")))
+
+(deftest a-helper-threads-notification-after-the-answer-is-dropped
+  (let [go (promise)
+        emitted (promise)
+        srv (mcp/server {:server-info {:name "s" :version "1"}
+                         :features [(mcp/tools [{:name "spawn" :inputSchema {:type "object"}
+                                                 :call (fn [_ r]
+                                                         (future @go
+                                                                 (deliver emitted ((:emit r) {:jsonrpc "2.0" :method "notifications/message"
+                                                                                              :params {:level "info" :data "late"}})))
+                                                         {:text "answered"})}])]})
+        p (fake/pipe)
+        done (future (stdio/serve srv {:port p}))]
+    (fake/feed! p (line (call 1 "spawn" {})))
+    (let [w (fake/await-written p seq 5000)]
+      (is (= "answered" (get-in (json/parse-string (first w)) ["result" "content" 0 "text"]))))
+    (deliver go true)
+    (is (not (deref emitted 5000 ::timeout)) "the helper's notification is reported unsent")
+    (fake/end! p)
+    (is (nil? (deref done 5000 ::timeout)))
+    (is (= 1 (count (fake/written p))) "the answer is the last line")))
