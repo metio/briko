@@ -306,7 +306,14 @@
       (let [e (try (edn/read-string "#inst \"yesterday\"" {:readers readers})
                    (catch clojure.lang.ExceptionInfo e e))]
         (is (= ::edn/tag-failed (:type (ex-data e))))
-        (is (= 'inst (:tag (ex-data e))))))))
+        (is (= 'inst (:tag (ex-data e))))))
+    (testing "a reader failing an assertion or a precondition is a tag failure naming the tag"
+      (doseq [[tag f] [['my/asserted (fn [_] (assert false))]
+                       ['my/pre (fn [v] {:pre [(string? v)]} v)]]]
+        (let [e (try (edn/read-string (str "#" tag " 1") {:readers {tag f}})
+                     (catch clojure.lang.ExceptionInfo e e))]
+          (is (= ::edn/tag-failed (:type (ex-data e))))
+          (is (= tag (:tag (ex-data e)))))))))
 
 (deftest long-number-literals-are-refused
   (let [digits (fn [n] (str/join (repeat n "7")))]

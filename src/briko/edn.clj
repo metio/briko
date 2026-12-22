@@ -444,15 +444,20 @@
 
 (defn- guarded-reader
   "The caller's reader f for the tag t, with any exception it throws
-   wrapped and marked with ::tag-failed for classify!."
+   wrapped and marked with ::tag-failed for classify!. An AssertionError,
+   from an assert or a :pre or :post condition, is wrapped the same way;
+   every other Error passes through, so a StackOverflowError still reaches
+   ::too-deep."
   [t f]
-  (fn [v]
-    (try
-      (f v)
-      (catch Exception e
-        (throw (ex-info (str "the reader for #" t " failed: " (or (ex-message e) (str e)))
+  (let [wrap (fn [^Throwable e]
+               (ex-info (str "the reader for #" t " failed: " (or (ex-message e) (str e)))
                         {::tag-failed t}
-                        e))))))
+                        e))]
+    (fn [v]
+      (try
+        (f v)
+        (catch Exception e (throw (wrap e)))
+        (catch AssertionError e (throw (wrap e)))))))
 
 (defn- read-options
   "The options for clojure.edn/read: the caller's readers, guarded, and
