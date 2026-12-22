@@ -414,3 +414,15 @@
     (let [r (hfake/responder)]
       (http/serve! (demo {}) {:method :post} r {:guard (constantly {:status 403 :headers {} :body ""})})
       (is (= 403 (:status (second (first (hfake/log r)))))))))
+
+(deftest the-callers-signal-does-not-cancel-a-legacy-request
+  (doseq [opts [{} {:inflight (inflight/registry)}]]
+    (testing (if (:inflight opts) "under an inflight registry" "on the serving thread")
+      (let [signal (doto (cancel/token) (cancel/cancel! :disconnected))
+            server (demo (cond-> {} (:inflight opts) (assoc :reg (:inflight opts))))
+            log (post server {"jsonrpc" "2.0" "id" 1 "method" "tools/call" "params" {"name" "count" "arguments" {"steps" 1}}}
+                      {"mcp-protocol-version" "2025-11-25"} (assoc opts :signal signal) nil)
+            [kind response] (first log)]
+        (is (= :respond kind))
+        (is (= 200 (:status response)) "a disconnection is no cancellation")
+        (is (= "counted" (get-in (json/parse-string (:body response)) ["result" "content" 0 "text"])))))))

@@ -299,3 +299,30 @@
     (is (= [:open :event :event :close] (map first (hfake/log r))))
     (is (= ["notifications/resources/updated" "notifications/tools/list_changed"] (map #(get % "method") (events (hfake/log r)))))
     (is (zero? (subs/subscribers h)))))
+
+(defrecord ^:private ClosingResponder [log sessions sid gate]
+  http/Responder
+  (respond! [_ response] (swap! log conj [:respond response]) nil)
+  (open-stream! [_ headers] (swap! log conj [:open headers]) nil)
+  (send-event! [_ data]
+    (swap! log conj [:event data])
+    (session/close! sessions sid)
+    (deref gate 2000 nil)
+    true)
+  (close-stream! [_] (swap! log conj [:close]) nil))
+
+(deftest http-get-ends-with-its-session-while-events-are-queued
+  (let [sessions (session/registry)
+        h (subs/hub {:lists #{"tools"} :sessions sessions})
+        sid (session/open! sessions)
+        gate (promise)
+        r (->ClosingResponder (atom []) sessions sid gate)
+        f (future (http/serve! (server h) {:method :get :headers {"mcp-session-id" sid "accept" "text/event-stream"}} r
+                               {:guard (constantly nil) :sessions sessions :subscriptions h}))]
+    (is (eventually #(= 1 (subs/subscribers h))))
+    (dotimes [_ 3] (subs/list-changed! h "tools"))
+    (is (eventually #(seq (events @(:log r)))))
+    (deliver gate true)
+    (is (nil? (deref f 2000 ::timeout)) "the stream ends with the session")
+    (is (= [:open :event :close] (map first @(:log r))) "no queued event follows the close")
+    (is (zero? (subs/subscribers h)))))

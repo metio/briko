@@ -27,7 +27,9 @@
    basic/patterns/cancellation): it cancels the request the notification
    names on the session it arrived on, and ignores one it does not know,
    as the specification asks. A request under a `private-scope` is never
-   cancelled this way; its transport cancels it when its client goes.
+   cancelled this way: its transport cancels a modern request when its
+   client goes, and a legacy one ends only by completion, its deadline or
+   `cancel-all!`.
 
    Every refusal is an ex-info whose data carries a stable :type, one of
    `refusal-types`."
