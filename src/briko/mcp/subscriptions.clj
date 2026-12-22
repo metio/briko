@@ -289,11 +289,20 @@
       (or (nil? reg) (nil? sid) (nil? (session/state reg sid)))
       (mcp/rpc-error! mcp/internal-error (str (:method request) " needs a session to keep the subscription in"))
 
-      (and add? (not (contains? (session-uris h sid) uri)) (<= (long (:max-uris h)) (count (session-uris h sid))))
-      (mcp/rpc-error! mcp/invalid-params (str "at most " (:max-uris h) " resources per session"))
-
-      :else (do (session/update! reg sid update :subscriptions (fnil (if add? conj disj) #{}) uri)
-                {}))))
+      ;; The bound is checked inside the update, so concurrent subscribes
+      ;; of one session cannot all pass it. The update may run its
+      ;; function more than once; refused holds the decision of the run
+      ;; that committed whenever the update returns data. A session gone
+      ;; meanwhile returns nil and is answered as before.
+      :else (let [refused (volatile! false)
+                  data (session/update! reg sid
+                                        (fn [s]
+                                          (let [uris (or (:subscriptions s) #{})]
+                                            (vreset! refused (and add? (not (contains? uris uri)) (<= (long (:max-uris h)) (count uris))))
+                                            (if @refused s (assoc s :subscriptions ((if add? conj disj) uris uri))))))]
+              (when (and data @refused)
+                (mcp/rpc-error! mcp/invalid-params (str "at most " (:max-uris h) " resources per session")))
+              {}))))
 
 (defn feature
   "The feature of hub `h`: the capabilities of what it sends
