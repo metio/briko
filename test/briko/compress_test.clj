@@ -137,6 +137,32 @@
       (is (= ::compress/truncated (refusal #(compress/decode-bytes (Arrays/copyOf bs (quot (alength bs) 2)) format)))
           (str format)))))
 
+(defn- deflate-with-dictionary
+  "bs compressed as zlib by a Deflater given the preset dictionary dict."
+  ^bytes [^bytes bs ^bytes dict]
+  (let [d (doto (Deflater.) (.setDictionary dict) (.setInput bs) (.finish))
+        out (ByteArrayOutputStream.)
+        buf (byte-array 8192)]
+    (try
+      (while (not (.finished d))
+        (.write out buf 0 (.deflate d buf)))
+      (finally (.end d)))
+    (.toByteArray out)))
+
+(deftest a-zlib-stream-that-needs-a-preset-dictionary-is-corrupt
+  (testing "a zlib header that sets FDICT"
+    (is (= ::compress/corrupt
+           (refusal #(compress/decode-bytes (byte-array (map unchecked-byte [0x78 0xBB 0 0 0 1 0x4b 0x04 0 0 0 0])) :zlib)))))
+  (let [bs (deflate-with-dictionary text (utf-8 "line of a text that repeats"))]
+    (testing "a stream a Deflater wrote with a dictionary"
+      (is (= ::compress/corrupt (refusal #(compress/decode-bytes bs :zlib))))
+      (is (= ::compress/corrupt (refusal #(.read ^InputStream (compress/decoding-input (ByteArrayInputStream. bs) :zlib)))) "a single-byte read")
+      (is (= ::compress/corrupt (refusal #(.readAllBytes ^InputStream (compress/decoding-input (ByteArrayInputStream. bs) :zlib)))) "read whole")))
+  (testing "control: the same text without a dictionary decodes back"
+    (is (Arrays/equals text ^bytes (compress/decode-bytes (encode :zlib text) :zlib))))
+  (testing "control: a dictionary id cut short is truncated"
+    (is (= ::compress/truncated (refusal #(compress/decode-bytes (byte-array (map unchecked-byte [0x78 0xBB 0 0])) :zlib))))))
+
 (deftest a-failure-of-the-source-passes-through-unchanged
   (let [bs (encode :gzip text)
         broken (IOException. "connection reset")]
