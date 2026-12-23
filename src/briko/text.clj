@@ -342,7 +342,8 @@
    each line of s is a paragraph whose words, separated by whitespace, are
    joined by single spaces into lines as long as fit. A word wider than the
    width stays whole on a line of its own, so a URL or a digest can still
-   be copied. An empty line of s stays an empty line. Refuses a width that
+   be copied. An empty line of s stays an empty line, also at its end; a
+   final line break ends the last line without starting another. Refuses a width that
    is not an int from 0 with ::invalid-width. Takes anything and prints it
    with str."
   [s width]
@@ -359,7 +360,9 @@
                                       (conj lines word))))
                                 []
                                 words)))))
-          (str/split-lines (str s)))))
+          (let [s (str s)
+                lines (str/split s #"\r?\n" -1)]
+            (if (str/ends-with? s "\n") (pop lines) lines)))))
 
 ;; Tables
 
@@ -710,9 +713,10 @@
    an unknown command, option or book. A candidate is near when it lies
    within :max-distance edits (by default a third of target's code
    points, at least 1), and at most :limit (3 by default) are returned.
-   A candidate whose length alone puts it out of reach costs nothing, so
-   only target is bounded by `max-similarity-code-points`. Refuses
-   options that are not a map of those keys with non-negative int values
+   A candidate whose length alone puts it out of reach costs nothing;
+   target and every candidate within reach by length are bounded by
+   `max-similarity-code-points`, and an over-long candidate is refused
+   with ::too-long naming its :index. Refuses options that are not a map of those keys with non-negative int values
    with ::invalid-options."
   ([target candidates] (closest target candidates nil))
   ([target candidates opts]
@@ -732,6 +736,8 @@
                           (when-not (string? c)
                             (refuse! ::invalid-options "every candidate must be a string" {}))
                           (when (<= (abs (- n (.codePointCount ^String c 0 (.length ^String c)))) (long max-distance))
+                            (when (> (.codePointCount ^String c 0 (.length ^String c)) (long max-similarity-code-points))
+                              (refuse! ::too-long (str "candidate " i " holds more than " max-similarity-code-points " code points") {:limit max-similarity-code-points :index i}))
                             (when-let [d (edit-distance target c max-distance)]
                               [d i c]))))
           (sort-by (fn [[d i]] [d i]))
