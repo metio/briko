@@ -24,7 +24,11 @@
    The registry the JVM's hook drains is the default. A caller passes
    another as :registry, typically one made by `registry` over
    `briko.exit.fake/hooks`, which records the hook instead of installing
-   it and runs it on request."
+   it and runs it on request.
+
+   Once the JVM has begun running its shutdown hooks, no cleanup can be
+   registered any more: `register!` refuses with ::exiting, and
+   `call-with-cleanup` runs its body and its cleanup without one."
   (:refer-clojure :exclude [run!])
   (:require [briko.protocol :as protocol]))
 
@@ -32,12 +36,18 @@
 
 (def refusal-types
   "The :type of every ex-info this namespace throws."
-  #{::invalid-options ::invalid-input})
+  #{::invalid-options ::invalid-input ::exiting})
 
 (defn- refuse!
-  "Throws an ex-info with message and data, its :type set to type."
-  [type message data]
-  (throw (ex-info message (assoc data :type type))))
+  "Throws an ex-info with message and data, its :type set to type, and
+   cause if given."
+  ([type message data]
+   (throw (ex-info message (assoc data :type type))))
+  ([type message data cause]
+   (throw (ex-info message (assoc data :type type) cause))))
+
+(def ^:private exiting-message
+  "the JVM is shutting down; a cleanup registered now would not run")
 
 (defprotocol Hooks
   "Where a registry installs the one thread that runs its cleanups on
@@ -55,6 +65,16 @@
   (->RuntimeHooks))
 
 (defrecord Registry [hooks cleanups next-id hook])
+
+(defn exiting?
+  "Whether this JVM has begun running its shutdown hooks, so that none
+   can be added or removed any more. It answers for the JVM, whatever
+   registry is in use."
+  []
+  (try
+    (.removeShutdownHook (Runtime/getRuntime) (Thread.))
+    false
+    (catch IllegalStateException _ true)))
 
 (defn run!
   "Calls every cleanup still in registry, the latest registered first,
@@ -81,13 +101,18 @@
      (refuse! ::invalid-options (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)}))
    (when-not (protocol/implements? Hooks hooks)
      (refuse! ::invalid-options ":hooks must implement briko.exit/Hooks" {:option :hooks}))
-   (let [r (->Registry hooks (atom (sorted-map)) (atom 0) nil)
-         ;; The hook holds the registry it drains; it is created and
-         ;; installed once, on the first registration.
-         hook (delay (let [t (Thread. ^Runnable (fn [] (run! r)) "briko.exit")]
-                       (-install! hooks t)
-                       t))]
-     (assoc r :hook hook))))
+   (->Registry hooks (atom (sorted-map)) (atom 0) (atom nil))))
+
+(defn- install-hook!
+  "Installs the hook of registry r unless it is installed already. A
+   failed install leaves none, so the next registration tries again."
+  [r]
+  (let [hook (:hook r)]
+    (locking hook
+      (when-not @hook
+        (let [t (Thread. ^Runnable (fn [] (run! r)) "briko.exit")]
+          (-install! (:hooks r) t)
+          (reset! hook t))))))
 
 (defonce ^:private jvm-registry
   ;; The registry of this JVM's shutdown hook, shared by every library
@@ -117,15 +142,28 @@
   "Registers the function of no arguments f to run when the JVM exits,
    installing the registry's hook if this is its first registration, and
    returns a handle for `unregister!`. Options :registry (default
-   `default-registry`) and :name, a string kept beside f for `registered`."
+   `default-registry`) and :name, a string kept beside f for `registered`.
+   Refuses with ::exiting once the JVM is shutting down, when a cleanup
+   registered now would not run."
   ([f] (register! f nil))
   ([f opts]
    (when-not (fn? f)
      (refuse! ::invalid-input "the cleanup must be a function" {}))
    (let [r (registry-of opts)
          id (swap! (:next-id r) inc)]
-     @(:hook r)
+     (try
+       (install-hook! r)
+       (catch IllegalStateException e
+         (refuse! ::exiting exiting-message {} e)))
      (swap! (:cleanups r) assoc id {:f f :name (:name opts)})
+     ;; A hook installed earlier may have begun draining the registry. The
+     ;; JVM starts no hook while exiting? answers false, so a cleanup
+     ;; added before that answer is seen by the hook. One added after it
+     ;; is taken back, unless the hook has taken it already and runs it.
+     (when (and (instance? RuntimeHooks (:hooks r)) (exiting?))
+       (let [[before _] (swap-vals! (:cleanups r) dissoc id)]
+         (when (contains? before id)
+           (refuse! ::exiting exiting-message {}))))
      {:registry r :id id})))
 
 (defn unregister!
@@ -152,7 +190,8 @@
    f runs, whichever comes first; never twice. Returns what f returns.
    A cleanup that throws after f returned is thrown; one that throws
    after f threw is added to f's exception as suppressed, so f's stays
-   the one thrown."
+   the one thrown. While the JVM is shutting down, f and cleanup run
+   without a registration."
   ([cleanup f] (call-with-cleanup cleanup nil f))
   ([cleanup opts f]
    (when-not (fn? cleanup)
@@ -161,15 +200,19 @@
      (refuse! ::invalid-input "the body must be a function" {}))
    (let [once (let [done (atom false)]
                 (fn [] (when (compare-and-set! done false true) (cleanup))))
-         handle (register! once opts)
+         handle (try
+                  (register! once opts)
+                  (catch clojure.lang.ExceptionInfo e
+                    (when-not (= ::exiting (:type (ex-data e))) (throw e))
+                    nil))
          result (try
                   (f)
                   #_{:splint/disable [lint/catch-throwable]}
                   (catch Throwable e
                     (try (once)
                          (catch Throwable c (.addSuppressed e c))
-                         (finally (unregister! handle)))
+                         (finally (some-> handle unregister!)))
                     (throw e)))]
      (try (once)
-          (finally (unregister! handle)))
+          (finally (some-> handle unregister!)))
      result)))

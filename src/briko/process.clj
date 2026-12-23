@@ -93,7 +93,10 @@
    and every holder of the output, idempotent, returns the exit). Every
    run in flight and started program still running is stopped by one
    JVM shutdown hook, also on SIGTERM or SIGHUP, unless the caller opts
-   out with :stop-on-exit? false.
+   out with :stop-on-exit? false. While the JVM is shutting down, such as
+   from a shutdown hook, a run is not registered and its deadline alone
+   bounds it, and `start` answers a program that did not start, exit
+   127, unless :stop-on-exit? is false.
 
    A run can also keep the terminal: {:in :inherit :out :inherit :err
    :inherit} lets an interactive program talk to the operator, with the
@@ -210,7 +213,9 @@
    - :stop-on-exit?, whether the program is stopped as by :stop when the
      JVM shuts down, also on SIGTERM or SIGHUP, while the run lasts:
      true. One shutdown hook serves every run and started program; with
-     false the program may outlive this JVM.
+     false the program may outlive this JVM. While the JVM is shutting
+     down, such as from a shutdown hook, a run is not registered and its
+     deadline alone bounds it.
    - :stop-grace-ms, how long a program being stopped may take to exit
      after SIGTERM before SIGKILL ends what is left, an int from 0 to
      `max-stop-grace-ms`: 0, SIGKILL at once. It applies to every way a
@@ -882,13 +887,12 @@
   ;; neither returned, been closed nor finished on its own.
   (atom {}))
 
-(defn- stop-all!
-  "Stops every registered program: sends SIGTERM to every one that has a
+(defn- stop!
+  "Stops the programs of entries: sends SIGTERM to every one that has a
    grace first, so their graces run at the same time, then stops each,
-   then closes each started one; a run collects its own result. What the
-   shutdown hook runs."
-  []
-  (let [entries (vals @registry)]
+   then closes each started one; a run collects its own result."
+  [entries]
+  (let [entries (vec entries)]
     (doseq [{:keys [terminate!]} entries]
       #_{:splint/disable [lint/catch-throwable]}
       (try (terminate!) (catch Throwable _ nil)))
@@ -900,6 +904,11 @@
       (when program
         (try (-close program) (catch Throwable _ nil))))))
 
+(defn- stop-all!
+  "Stops every registered program. What the shutdown hook runs."
+  []
+  (stop! (vals @registry)))
+
 (def ^:private exit-cleanup-name
   "The name stop-all! is registered under in briko.exit."
   "briko.process: stop the programs that asked to stop on exit")
@@ -910,15 +919,42 @@
   ;; shutdown hooks and halt the JVM without unwinding any thread, so no
   ;; finally of the caller runs. stop-all! is bounded by the
   ;; longest :stop-grace-ms, the kills and one collection grace per
-  ;; program.
-  (delay (exit/register! stop-all! {:name exit-cleanup-name})))
+  ;; program. Holds the briko.exit handle once registered, nil before.
+  (atom nil))
+
+(defn- hooked?
+  "Whether stop-all! is registered with briko.exit and the JVM is not
+   shutting down, registering it on the first call that can. It runs
+   before anything is launched, so a program that could not be stopped
+   on exit is never started."
+  []
+  (and (not (exit/exiting?))
+       (locking shutdown-hook
+         (or (some? @shutdown-hook)
+             (try
+               (reset! shutdown-hook (exit/register! stop-all! {:name exit-cleanup-name}))
+               true
+               (catch clojure.lang.ExceptionInfo e
+                 (if (= ::exit/exiting (:type (ex-data e)))
+                   false
+                   (throw e))))))))
+
+(defn- register-for-exit!
+  "Registers entry under id to be stopped on exit. When the JVM began
+   shutting down since `hooked?` answered, the hook may have read the
+   registry before entry was in it, so entry is stopped here instead."
+  [id entry]
+  (swap! registry assoc id entry)
+  (when (exit/exiting?)
+    (stop! [entry])))
 
 (defn- run-with-pipes
   "Runs argv with opts, its piped output on named pipes created below
    pipe-dir, until it finished, deadline passed or it was stopped, and
    returns its result."
   [argv {:keys [in max-err-bytes err-keep on-start stop-on-exit? stop-grace-ms] :as opts} deadline ^String pipe-dir]
-  (let [paths (pipe-paths opts pipe-dir)
+  (let [hooked (and stop-on-exit? (hooked?))
+        paths (pipe-paths opts pipe-dir)
         failure (create-pipes! paths (or deadline (deadline-of setup-ms)))
         out-sink (when-not failure (po/stdout-sink opts))
         {:keys [^Process proc readers] :as launched} (when-not (or failure (:failure out-sink))
@@ -942,9 +978,8 @@
             out-lines (callback-sink out-sink :out opts failed!)
             err-lines (callback-sink err-sink :err opts failed!)
             id (Object.)
-            _ (when stop-on-exit?
-                @shutdown-hook
-                (swap! registry assoc id {:kill! (fn [] (halt! :stopped)) :terminate! terminate!}))
+            _ (when hooked
+                (register-for-exit! id {:kill! (fn [] (halt! :stopped)) :terminate! terminate!}))
             _ (feed! (.getOutputStream proc) in)
             out-thread (reader-thread readers :out out-lines)
             err-thread (reader-thread readers :err err-lines)
@@ -1058,7 +1093,9 @@
    - :max-err-bytes, the end of stderr kept: 64 KiB.
    - :stop-on-exit?, whether the program is stopped when the JVM shuts
      down, also on SIGTERM or SIGHUP: true. With false the caller alone
-     decides when it ends, and it may outlive the JVM.
+     decides when it ends, and it may outlive the JVM. While the JVM is
+     shutting down, a program with true is not started: `start` answers
+     one that did not start, exit 127, with the reason in its stderr.
    - :stop-grace-ms, as for `run`: how long `close`, a throwing line
      callback and the JVM's exit wait after SIGTERM before SIGKILL: 0.
    - :runner, the `Runner` that starts the program, or nil for
@@ -1245,8 +1282,7 @@
     ;; Registered before the monitor starts, so a program that finishes at
     ;; once is unregistered after it was registered, never before.
     (when stop-on-exit?
-      @shutdown-hook
-      (swap! registry assoc id {:program program :kill! kill! :terminate! terminate!}))
+      (register-for-exit! id {:program program :kill! kill! :terminate! terminate!}))
     (deliver kill-box kill!)
     (daemon! monitor)
     program))
@@ -1255,12 +1291,19 @@
   "Starts argv on this host with opts, already checked, and returns its
    Program: what `local-runner` does for `start`."
   [argv opts]
-  (let [pipe-dir (try
-                   (str (fs/real-path (fs/create-temp-dir {:prefix "briko-process-"})))
-                   (catch IOException e e))]
-    (if (instance? IOException pipe-dir)
-      (failed-program (str "could not create the output pipes: " (po/reason pipe-dir)) opts)
-      (let [line-error (atom nil)
+  (let [pipe-dir (delay (try
+                          (str (fs/real-path (fs/create-temp-dir {:prefix "briko-process-"})))
+                          (catch IOException e e)))]
+    (cond
+      (and (:stop-on-exit? opts) (not (hooked?)))
+      (failed-program "the JVM is shutting down; a program that stops on exit cannot be started now" opts)
+
+      (instance? IOException @pipe-dir)
+      (failed-program (str "could not create the output pipes: " (po/reason @pipe-dir)) opts)
+
+      :else
+      (let [pipe-dir @pipe-dir
+            line-error (atom nil)
             kill-box (promise)
             line-failed! (fn [t]
                            (when (compare-and-set! line-error nil t)
