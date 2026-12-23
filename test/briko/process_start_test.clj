@@ -480,7 +480,9 @@
                     "               o (try (boolean (re-find #\"shutting down\" (str (:err (briko.process/output h)))))"
                     "                      (catch Throwable e (ex-message e)))]"
                     "           [(briko.process/alive? h) (:launched? h) (:pid h) (briko.process/close h) o"
-                    "            (briko.process/close (briko.process/start [\"true\"] {:stop-on-exit? false}))])"
+                    "            (let [p (briko.process/start [\"true\"] {:stop-on-exit? false})]"
+                    "              (while (briko.process/alive? p) (Thread/sleep 10))"
+                    "              (briko.process/close p))])"
                     "      (catch Throwable e [:threw (.getName (class e)) (ex-message e)])))))))"
                     "(System/exit 0)")
           r (process/run (conj this-runtime expr) {:timeout-ms 180000})
