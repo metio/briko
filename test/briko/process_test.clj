@@ -5,6 +5,7 @@
   (:require [babashka.fs :as fs]
             [briko.process :as process]
             [briko.process.output :as po]
+            [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -858,3 +859,36 @@
     (is (= before @opted-out) "not registered when it opts out")
     (is (= before (registered-count)) "a run that returned is unregistered")
     (is (= ::process/invalid-options (refusal #(process/run ["true"] {:stop-on-exit? "yes"}))))))
+
+(def ^:private this-runtime
+  "The argv prefix that runs a Clojure expression on the runtime running
+   these tests, with the same class path."
+  (let [cp (System/getProperty "java.class.path")]
+    (if (System/getProperty "babashka.version")
+      [(.get (.command (.info (java.lang.ProcessHandle/current)))) "-cp" cp "-e"]
+      [(str (fs/path (System/getProperty "java.home") "bin" "java")) "-cp" cp "clojure.main" "-e"])))
+
+(deftest a-run-in-a-shutdown-hook-returns-a-result-and-leaves-no-program
+  (let [dir (str (fs/create-temp-dir {:prefix "briko-process-hook-"}))
+        log (str dir "/log")
+        pid-file (str dir "/pid")]
+    (try
+      (let [expr (str "(require 'briko.process)"
+                      "(defn rec [f] (try (select-keys (f) [:exit :timed-out? :launched? :out])"
+                      "  (catch Throwable e [:threw (.getName (class e)) (ex-message e)])))"
+                      "(.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn []"
+                      "  (let [a (rec #(briko.process/run [\"sleep\" \"31.777\"]"
+                      "                 {:timeout-ms 500 :on-start (fn [{:keys [pid]}] (spit " (pr-str pid-file) " pid))}))"
+                      "        b (rec #(briko.process/run [\"echo\" \"hi\"]))]"
+                      "    (spit " (pr-str log) " (pr-str [a b]))))))"
+                      "(System/exit 0)")
+            r (process/run (conj this-runtime expr) {:timeout-ms 180000})
+            [a b] (if (fs/exists? log) (edn/read-string (slurp log)) [:no-log :no-log])]
+        (is (zero? (:exit r)) (:err r))
+        (is (= {:exit 124 :timed-out? true :launched? true} (select-keys a [:exit :timed-out? :launched?])) (pr-str a))
+        (is (= {:exit 0 :out "hi\n"} (select-keys b [:exit :out])) (pr-str b))
+        (when (fs/exists? pid-file)
+          (is (gone-within? (read-pid pid-file) 5000) "the program outlived the hook"))
+        (is (not (str/includes? (:out (process/run ["pgrep" "-f" "sleep 31.777"])) "\n"))
+            "no program of the hook is left"))
+      (finally (fs/delete-tree dir)))))

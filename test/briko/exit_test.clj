@@ -167,3 +167,52 @@
         (is (= 3 (:exit r)) (:err r))
         (is (= ["body" "2" "1"] (str/split-lines (slurp log)))))
       (finally (fs/delete-tree dir)))))
+
+(deftest exiting-is-false-while-the-jvm-runs
+  (is (false? (exit/exiting?))))
+
+(deftest a-failed-install-is-not-cached
+  (let [failing (atom true)
+        installed (atom 0)
+        hooks (reify exit/Hooks
+                (-install! [_ _]
+                  (when @failing (throw (IllegalStateException. "Shutdown in progress")))
+                  (swap! installed inc)))
+        r (exit/registry {:hooks hooks})
+        e (try (exit/register! (fn []) {:registry r}) nil
+               (catch clojure.lang.ExceptionInfo e e))]
+    (is (= ::exit/exiting (:type (ex-data e))))
+    (is (instance? IllegalStateException (ex-cause e)))
+    (is (contains? exit/refusal-types ::exit/exiting))
+    (is (= [] (exit/registered r)) "a refused cleanup is not kept")
+    (reset! failing false)
+    (exit/register! (fn []) {:registry r})
+    (exit/register! (fn []) {:registry r})
+    (is (= 1 @installed) "the hook is installed once it can be")
+    (let [r2 (exit/registry {:hooks hooks})
+          ran (atom 0)]
+      (reset! failing true)
+      (is (= :ok (exit/call-with-cleanup #(swap! ran inc) {:registry r2} (fn [] :ok))))
+      (is (= 1 @ran) "the cleanup runs once without a registration")
+      (is (= [] (exit/registered r2))))))
+
+(deftest cleanups-run-in-a-shutdown-hook
+  (let [dir (str (fs/create-temp-dir {:prefix "briko-exit-"}))
+        log (str dir "/log")
+        out (str dir "/out")]
+    (try
+      (let [expr (str "(require 'briko.exit)"
+                      "(.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn []"
+                      "  (spit " (pr-str out) " (pr-str"
+                      "    (try [(briko.exit/exiting?)"
+                      "          (vec (for [_ [1 2]] (briko.exit/call-with-cleanup #(spit " (pr-str log) " \"cleanup\\n\" :append true)"
+                      "                                (fn [] (spit " (pr-str log) " \"body\\n\" :append true) :ok))))"
+                      "          (try (briko.exit/register! (fn [])) :registered"
+                      "               (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]"
+                      "      (catch Throwable e [:threw (.getName (class e)) (ex-message e)])))))))"
+                      "(System/exit 0)")
+            r (process/run (conj this-runtime expr) {:timeout-ms 180000})]
+        (is (zero? (:exit r)) (:err r))
+        (is (= [true [:ok :ok] ::exit/exiting] (when (fs/exists? out) (read-string (slurp out)))))
+        (is (= ["body" "cleanup" "body" "cleanup"] (when (fs/exists? log) (str/split-lines (slurp log))))))
+      (finally (fs/delete-tree dir)))))

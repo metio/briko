@@ -461,3 +461,31 @@
         (is (= ::process/ready-timeout (:type (ex-data e))))
         (is (<= 3000000 (- (System/nanoTime) started)))
         (process/close h)))))
+
+(def ^:private this-runtime
+  "The argv prefix that runs a Clojure expression on the runtime running
+   these tests, with the same class path."
+  (let [cp (System/getProperty "java.class.path")]
+    (if (System/getProperty "babashka.version")
+      [(.get (.command (.info (java.lang.ProcessHandle/current)))) "-cp" cp "-e"]
+      [(str (fs/path (System/getProperty "java.home") "bin" "java")) "-cp" cp "clojure.main" "-e"])))
+
+(deftest a-start-in-a-shutdown-hook-launches-nothing-it-cannot-stop
+  (with-temp-dir [dir]
+    (let [log (str dir "/log")
+          expr (str "(require 'briko.process)"
+                    "(.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn []"
+                    "  (spit " (pr-str log) " (pr-str"
+                    "    (try (let [h (briko.process/start [\"sleep\" \"31.778\"])"
+                    "               o (try (boolean (re-find #\"shutting down\" (str (:err (briko.process/output h)))))"
+                    "                      (catch Throwable e (ex-message e)))]"
+                    "           [(briko.process/alive? h) (:launched? h) (:pid h) (briko.process/close h) o"
+                    "            (briko.process/close (briko.process/start [\"true\"] {:stop-on-exit? false}))])"
+                    "      (catch Throwable e [:threw (.getName (class e)) (ex-message e)])))))))"
+                    "(System/exit 0)")
+          r (process/run (conj this-runtime expr) {:timeout-ms 180000})
+          got (if (fs/exists? log) (read-string (slurp log)) :no-log)]
+      (is (zero? (:exit r)) (:err r))
+      (is (= [false false nil 127 true 0] got))
+      (is (not (str/includes? (:out (process/run ["pgrep" "-f" "sleep 31.778"])) "\n"))
+          "no program of the hook is left"))))
