@@ -156,6 +156,17 @@
 
 ;; Reading the archive at positions
 
+(defn- path-of
+  "The Path p names, or an ::invalid-input refusal naming it what for a
+   name holding NUL or one the platform cannot encode. The refusal never
+   quotes the name."
+  ^Path [p what]
+  (try
+    (fs/path p)
+    ;; InvalidPathException, which babashka does not expose
+    (catch IllegalArgumentException e
+      (refuse! ::invalid-input (str what " is not a valid path name") {} e))))
+
 (defn- source-of
   "A source over the archive: {:size n :read! (fn [position buf off len])
    -> bytes read}. A byte array is read from memory; a path is opened as
@@ -173,8 +184,11 @@
        :close (fn [])})
 
     (or (and (string? archive) (not (str/blank? archive))) (instance? Path archive) (instance? java.io.File archive))
-    (let [^FileChannel channel (try
-                                 (FileChannel/open (fs/path archive) (into-array OpenOption [StandardOpenOption/READ]))
+    (let [^Path path (path-of archive "the archive")
+          _ (when (Files/isDirectory path (make-array LinkOption 0))
+              (refuse! ::invalid-input "the archive is a directory" {}))
+          ^FileChannel channel (try
+                                 (FileChannel/open path (into-array OpenOption [StandardOpenOption/READ]))
                                  (catch IOException e
                                    (refuse! ::invalid-input (str "the archive " archive " cannot be opened: " (ex-message e))
                                             {} e)))]
@@ -665,7 +679,8 @@
    Entries :strip leaves without a name and entries :skip-prefixes names
    are left out. A reduced value ends the reduction early.
 
-   Refuses with ::corrupt (no zip archive, a damaged directory, a local
+   Refuses with ::invalid-input (an archive that is neither bytes nor a
+   path, a directory, or one that cannot be opened), ::corrupt (no zip archive, a damaged directory, a local
    header that disagrees with it, overlapping entries, a name that is not
    UTF-8, data that does not decode or match its size or CRC-32),
    ::truncated (the archive or an entry's data ends early), ::too-large
@@ -759,7 +774,7 @@
   ([archive dest opts]
    (let [{:keys [ops on-narrowed] :as opts} (options opts)]
      (when-not (and (or (and (string? dest) (not (str/blank? dest))) (instance? Path dest) (instance? java.io.File dest))
-                    (Files/isDirectory (fs/path dest) follow))
+                    (Files/isDirectory (path-of dest "the destination") follow))
        (refuse! ::invalid-input (str "the destination " dest " is no directory") {}))
      (reduce-entries
       (fn [acc {:keys [name path type mode size in link]}]

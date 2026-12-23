@@ -527,3 +527,19 @@
        (is (= ::bfs/failed (refusal #(zip/unpack! (z/archive [(link "l" "x")]) dir {:ops ops}))))
        (is (= [:move] (mapv first (fake/steps ops))))
        (is (= {} (z/tree dir)))))))
+
+(deftest an-archive-that-is-no-valid-name-or-a-directory-is-refused-as-invalid-input
+  (z/in-temp-dir
+   (fn [dir]
+     (let [out (str dir "/out")]
+       (fs/create-dir out)
+       (doseq [archive ["/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b") dir]
+               [label f] [["entries" #(zip/entries archive)]
+                          ["reduce-entries" #(zip/reduce-entries conj [] archive nil)]
+                          ["unpack!" #(zip/unpack! archive out)]]]
+         (testing (str label " " (pr-str (str archive)))
+           (is (= ::zip/invalid-input (refusal f)))
+           (is (not (str/includes? (str (try (f) (catch Exception e (ex-message e)))) "\u0000")))))
+       (is (empty? (fs/list-dir out)))
+       (testing "a destination that is no valid name"
+         (is (= ::zip/invalid-input (refusal #(zip/unpack! (z/archive [{:name "a" :data "x"}]) "/tmp/briko-a\u0000b")))))))))

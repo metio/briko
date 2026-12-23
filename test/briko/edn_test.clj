@@ -386,3 +386,14 @@
   (is (every? #(= "briko.edn" (namespace %)) edn/refusal-types))
   (is (not (edn/refusal? (ex-info "foreign" {:type :other}))))
   (is (not (edn/refusal? (RuntimeException. "plain")))))
+
+(deftest read-file-refuses-what-is-no-path-as-invalid-input
+  (doseq [p [nil 42 :a-keyword "/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b")]]
+    (testing (pr-str p)
+      (is (= ::edn/invalid-input (refusal #(edn/read-file p))))
+      (is (not (str/includes? (str (try (edn/read-file p) (catch Exception e (ex-message e)))) "\u0000")))))
+  (let [p "/tmp/briko-a\ud800b"]
+    (when (try (fs/path p) false (catch IllegalArgumentException _ true))
+      (is (= ::edn/invalid-input (refusal #(edn/read-file p))))))
+  (testing "a blank path stays no regular file"
+    (is (= ::edn/not-a-file (refusal #(edn/read-file ""))))))

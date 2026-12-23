@@ -939,3 +939,52 @@
       (testing "where the mode can be restored, a narrower file is written again"
         (is (true? (bfs/write-if-changed! f "y" opts)))
         (is (= "rw-rw-r--" (bfs/permissions f)))))))
+
+(def ^:private nul-path "/tmp/briko-a\u0000b")
+
+(defn- unencodable-path
+  "A name holding a lone surrogate when the platform refuses to make a
+   path of it, or nil where it accepts one."
+  []
+  (let [p "/tmp/briko-a\ud800b"]
+    (try (fs/path p) nil (catch IllegalArgumentException _ p))))
+
+(defn- quotes-nul?
+  "Whether the refusal (f) throws holds a NUL in its message or :file."
+  [f]
+  (try
+    (f)
+    false
+    (catch clojure.lang.ExceptionInfo e
+      (boolean (or (str/includes? (str (ex-message e)) "\u0000")
+                   (str/includes? (str (:file (ex-data e))) "\u0000"))))))
+
+(deftest a-path-that-is-no-valid-name-is-refused-as-invalid-input
+  (doseq [p (remove nil? [nul-path (java.io.File. ^String nul-path) (unencodable-path)])
+          [label f] [["write-private!" #(bfs/write-private! p "x")]
+                     ["create-private-directory!" #(bfs/create-private-directory! p)]
+                     ["atomic-write!" #(bfs/atomic-write! p "x")]
+                     ["atomic-create!" #(bfs/atomic-create! p "x")]
+                     ["replace-symlink!" #(bfs/replace-symlink! p "target")]
+                     ["permissions" #(bfs/permissions p)]
+                     ["attributes" #(bfs/attributes p)]
+                     ["ownership-problem" #(bfs/ownership-problem p)]
+                     ["ensure-private-directory!" #(bfs/ensure-private-directory! p)]
+                     ["delete-tree!" #(bfs/delete-tree! p)]
+                     ["write-if-changed!" #(bfs/write-if-changed! p "x")]
+                     ["staged?" #(bfs/staged? p)]]]
+    (testing (str label " " (pr-str (str p)))
+      (is (= ::bfs/invalid-input (refusal f)))
+      (is (not (quotes-nul? f))))))
+
+(deftest staged-refuses-what-is-no-path
+  (is (= ::bfs/invalid-input (refusal #(bfs/staged? nil))))
+  (is (= ::bfs/invalid-input (refusal #(bfs/staged? 42))))
+  (is (true? (bfs/staged? (str "/tmp/.x.briko-" (str/join (repeat 32 "0")) ".tmp")))))
+
+(deftest a-temp-dir-in-a-dir-that-is-no-valid-name-is-refused-as-invalid-options
+  (is (= ::bfs/invalid-options (refusal #(bfs/private-temp-dir! {:dir "a\u0000b"}))))
+  (is (= ::bfs/invalid-options (refusal #(bfs/with-private-temp-dir {:dir "a\u0000b"} identity))))
+  (is (not (quotes-nul? #(bfs/private-temp-dir! {:dir "a\u0000b"}))))
+  (testing ":dir nil is java.io.tmpdir"
+    (is (true? (bfs/with-private-temp-dir {:dir nil} fs/directory?)))))

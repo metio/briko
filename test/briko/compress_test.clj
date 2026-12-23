@@ -237,3 +237,36 @@
        (spit target "old")
        (is (= ::bfs/failed (refusal #(compress/decode-file! source target :gzip {:ops (fake/failing :write 1)}))))
        (is (= "old" (slurp target)))))))
+
+(defn- fifo!
+  "Makes a FIFO at path and whether it could."
+  [path]
+  (try (zero? (.waitFor (.start (ProcessBuilder. ^java.util.List (vec ["mkfifo" path]))))) (catch Exception _ false)))
+
+(deftest decode-file-refuses-a-source-that-is-no-valid-name-or-a-directory
+  (in-temp-dir
+   (fn [dir]
+     (let [target (str dir "/out")]
+       (spit target "kept")
+       (doseq [source ["/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b") dir]]
+         (testing (pr-str (str source))
+           (is (= ::compress/invalid-input (refusal #(compress/decode-file! source target :gzip))))
+           (is (not (str/includes? (str (try (compress/decode-file! source target :gzip) (catch Exception e (ex-message e)))) "\u0000")))
+           (is (= "kept" (slurp target)))))
+       (testing "a target that is no valid name is briko.fs's refusal"
+         (let [source (str dir "/in.gz")]
+           (fs/write-bytes source (encode :gzip (utf-8 "hello")))
+           (is (= ::bfs/invalid-input (refusal #(compress/decode-file! source "/tmp/briko-a\u0000b" :gzip))))))))))
+
+(deftest decode-file-reads-a-fifo
+  (in-temp-dir
+   (fn [dir]
+     (let [fifo (str dir "/in.gz")
+           target (str dir "/out")]
+       (if (fifo! fifo)
+         (let [writer (future (with-open [out (java.io.FileOutputStream. fifo)]
+                                (.write out ^bytes (encode :gzip (utf-8 "through a fifo")))))]
+           (compress/decode-file! fifo target :gzip)
+           @writer
+           (is (= "through a fifo" (slurp target))))
+         (println "SKIPPED a FIFO source: mkfifo is missing"))))))

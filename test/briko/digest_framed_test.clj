@@ -4,6 +4,7 @@
 (ns briko.digest-framed-test
   (:require [babashka.fs :as fs]
             [briko.digest :as digest]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -189,3 +190,9 @@
                 (let [i (inc (mod cut (dec (count s))))]
                   (not= (digest/sha256-hex-framed [s])
                         (digest/sha256-hex-framed [(subs s 0 i) (subs s i)]))))))
+
+(deftest a-file-part-whose-path-is-no-valid-name-is-refused-as-invalid-input
+  (doseq [p ["/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b")]
+          f [#(digest/sha256-framed [{:file p}]) #(digest/sha512-framed ["a" {:file p}])]]
+    (is (= ::digest/invalid-input (refusal f)))
+    (is (not (str/includes? (str (try (f) (catch Exception e (ex-message e)))) "\u0000")))))

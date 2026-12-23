@@ -599,3 +599,32 @@
         (System/arraycopy big 0 head 483 12)
         (System/arraycopy (t/checksum! head) 0 member 0 512)
         (is (= ::tar/too-large (refusal #(tar/entries (t/archive {:name "a" :data "x"} member)))))))))
+
+(deftest an-archive-that-is-no-valid-name-or-a-directory-is-refused-as-invalid-input
+  (with-temp-dir [dir]
+    (let [out (str dir "/out")]
+      (fs/create-dir out)
+      (doseq [archive ["/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b") dir]]
+        (testing (pr-str (str archive))
+          (is (= ::tar/invalid-input (refusal #(tar/unpack! archive out))))
+          (is (not (str/includes? (str (try (tar/unpack! archive out) (catch Exception e (ex-message e)))) "\u0000")))
+          (is (false? (tar/readable? archive)))))
+      (is (empty? (fs/list-dir out)))
+      (is (false? (tar/readable? nil)))
+      (testing "a destination that is no valid name"
+        (let [archive (str dir "/a.tar")]
+          (fs/write-bytes archive (t/archive {:name "a" :data "x"}))
+          (is (= ::tar/invalid-input (refusal #(tar/unpack! archive "/tmp/briko-a\u0000b")))))))))
+
+(deftest unpack-reads-a-fifo
+  (with-temp-dir [dir]
+    (let [fifo (str dir "/a.tar")
+          out (str dir "/out")]
+      (fs/create-dir out)
+      (if (try (zero? (.waitFor (.start (ProcessBuilder. ^java.util.List (vec ["mkfifo" fifo]))))) (catch Exception _ false))
+        (let [writer (future (with-open [o (java.io.FileOutputStream. fifo)]
+                               (.write o ^bytes (t/archive {:name "a" :data "through a fifo"}))))]
+          (is (= 1 (:entries (tar/unpack! fifo out))))
+          @writer
+          (is (= "through a fifo" (slurp (str out "/a")))))
+        (println "SKIPPED a FIFO archive: mkfifo is missing")))))
