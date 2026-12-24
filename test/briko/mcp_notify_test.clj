@@ -426,3 +426,36 @@
         (is (= :respond kind))
         (is (= 200 (:status response)) "a disconnection is no cancellation")
         (is (= "counted" (get-in (json/parse-string (:body response)) ["result" "content" 0 "text"])))))))
+
+(defn- blocked-or-done?
+  "Whether thread `t` waits on a monitor or a condition, or has ended.
+   Every waiting state counts, since babashka's `locking` may wait
+   rather than block."
+  [^Thread t]
+  (contains? #{"BLOCKED" "WAITING" "TIMED_WAITING" "TERMINATED"} (str (.getState t))))
+
+(deftest progress-stays-increasing-across-threads-of-one-request
+  (let [sent (atom [])
+        req (promise)
+        other (promise)
+        server (mcp/server {:server-info {:name "s" :version "1"}
+                            :features [(mcp/tools [{:name "p" :inputSchema {:type "object"}
+                                                    :call (fn [_ r] (deliver req r) (mcp/progress! r 4) {:text "ok"})}])]})
+        ;; While progress 4 is on its way out, a second thread of the
+        ;; same request sends 3; emit returns only once that thread
+        ;; finished or waits, so 3 can never be checked after 4 was
+        ;; recorded unless something holds it back.
+        emit (fn [m]
+               (swap! sent conj (get-in m [:params :progress]))
+               (when (= 4 (get-in m [:params :progress]))
+                 (let [t (Thread. ^Runnable (fn [] (deliver other (mcp/progress! @req 3))))]
+                   (.start t)
+                   (loop [n 0]
+                     (when (and (< n 2000) (not (blocked-or-done? t)))
+                       (Thread/sleep 1)
+                       (recur (inc n))))
+                   (is (blocked-or-done? t) "the second thread ran into progress! within two seconds")))
+               true)]
+    (mcp/handle-message server (modern-call 1 "p" {} {"progressToken" "t"}) {:emit emit})
+    (is (false? (deref other 5000 ::timeout)) "3 after 4 is not sent")
+    (is (= [4] @sent))))
