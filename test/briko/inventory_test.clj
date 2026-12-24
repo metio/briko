@@ -4,6 +4,7 @@
 (ns briko.inventory-test
   (:require [babashka.fs :as fs]
             [briko.edn :as bedn]
+            [briko.fs :as bfs]
             [briko.inventory :as inventory]
             [briko.paths :as paths]
             [clojure.edn :as edn]
@@ -18,7 +19,7 @@
     (f)
     :no-refusal
     (catch clojure.lang.ExceptionInfo e
-      (if (or (inventory/refusal? e) (bedn/refusal? e) (paths/refusal? e))
+      (if (or (inventory/refusal? e) (bedn/refusal? e) (bfs/refusal? e) (paths/refusal? e))
         (:type (ex-data e))
         [:foreign (ex-message e)]))))
 
@@ -89,6 +90,19 @@
     (is (= ";; first\n   ;; indented\n" (:header parsed)))
     (is (= {} (:sources parsed)))
     (is (= text (inventory/render parsed)))))
+
+(deftest a-lone-carriage-return-ends-a-header-line
+  (testing "render refuses a form behind it"
+    (is (= ::inventory/invalid-input
+           (refusal #(inventory/render {:header "; licence\r{\"x\" []}" :sources {"s" [record]}})))))
+  (testing "parse reads the form behind it"
+    (is (= {:header "; lic" :sources {"s" [record]}}
+           (inventory/parse (str "; lic\r" (text-of record))))))
+  (testing "between comments it is written as a line feed"
+    (let [inv {:header "; a\r; b" :sources {"s" [record]}}
+          text (inventory/render inv)]
+      (is (str/starts-with? text "; a\n; b\n\n{"))
+      (is (= (assoc inv :header "; a\n; b\n") (inventory/parse text))))))
 
 (deftest a-blank-header-renders-nothing
   (is (= "{}\n" (inventory/render {:header "\n  \n" :sources {}})))
@@ -330,6 +344,20 @@
       (is (= "{}\n" (slurp f)))
       (is (= ["inventory.edn"] (map (comp str fs/file-name) (fs/list-dir dir))))
       (is (true? (inventory/write! f inv {:max-bytes n}))))))
+
+(deftest write-refuses-a-parent-it-cannot-create
+  (with-temp-dir [dir]
+    (let [parent (str dir "/afile")
+          f (str parent "/inventory.edn")]
+      (spit parent "x")
+      (let [e (try (inventory/write! f {:header "" :sources {"s" [record]}}) (catch Exception e e))]
+        (is (inventory/refusal? e))
+        (is (= {:type ::inventory/unwritable :file f} (ex-data e)))
+        (is (instance? java.nio.file.FileAlreadyExistsException (ex-cause e))))
+      (is (= "x" (slurp parent))))))
+
+(deftest write-refuses-a-path-without-a-directory
+  (is (= :briko.fs/no-directory (refusal #(inventory/write! "/" {:header "" :sources {}})))))
 
 (deftest write-refuses-a-blank-path
   (is (= ::inventory/invalid-input (refusal #(inventory/write! "" {:sources {}}))))
