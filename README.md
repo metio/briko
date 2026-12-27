@@ -18,7 +18,7 @@ briko is consumed as a [tools.deps git dependency](https://clojure.org/reference
                                :git/sha "<the commit the tag points at>"}}}
 ```
 
-The repository is public, so resolving it needs no credentials. The `:git/sha` pins the content, and Renovate can bump both values together.
+The repository is public, so resolving it needs no credentials. Both fields matter. The `:git/sha` pins the content, and the `:git/tag` must resolve to the same commit, which tools.deps checks on every resolution. A coordinate without a tag skips that check, and a SHA-256 commit id resolves only beside a tag. Renovate can bump both values together, and `briko.coordinates` checks that a deps.edn or bb.edn pins every git dependency this way.
 
 ## Runtime constraints
 
@@ -622,6 +622,16 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 (def inv (inventory/read-file (inventory/default-path) {:missing :empty}))
 (inventory/id (first (get-in inv [:sources "metio"])))   ;; => "github.com:metio/aro"
 (inventory/write! (inventory/default-path) (assoc-in inv [:sources "metio"] records))  ;; => true when changed
+```
+
+- `briko.coordinates` finds the git coordinates of a deps.edn or bb.edn that do not pin both a tag and a full commit id: in `:deps`, in the dependency maps of every alias and in the `:extra-deps` of every bb task. `problems` checks a parsed config and `file-problems` a file; each answers a vector of `{:path :lib :kind :coordinate}`, empty when the config complies, with the kinds `:missing-sha`, `:partial-sha`, `:missing-tag` and `:not-a-coordinate`. `:allow` names the libs that have no tag, each with its reason; their sha must still be full. The check is offline and covers the form only, since tools.deps compares the tag with the sha when it resolves them. The file is read through `briko.edn`, so one that cannot be read as EDN is refused, never passed: a bb.edn whose tasks hold regex or function literals is refused with `:briko.edn/malformed`.
+
+```clojure
+(require '[briko.coordinates :as coordinates])
+
+(coordinates/file-problems "deps.edn" {:allow {'io.example/fork "untagged fork of io.example/lib"}})
+;; => [{:path [:deps io.github.metio/tik] :lib io.github.metio/tik :kind :missing-tag
+;;      :coordinate {:git/sha "063a0711706576c4f1619bda1f6d54612f8a65f3"} :file "deps.edn"}]
 ```
 
 - `briko.http` makes one HTTP request on `java.net.http` and answers `{:status :headers :body :url}` within a connect deadline (10 s) and a total deadline (60 s) that also covers the body and every redirect, with the body read into memory up to a limit (16 MiB) and refused, never cut short, beyond it. It requires https except to a loopback host as `briko.net/loopback-host?` judges it, follows no redirect unless `:max-redirects` is positive, never follows one from https to http, and drops `Authorization`, `Proxy-Authorization` and `Cookie` when a redirect leaves the origin. Header names must be HTTP tokens and values free of control characters. With `:public-only? true`, for a service that fetches URLs its callers name, every hop must be https and each origin's host is resolved once through `briko.net/resolve-public`; a host with any address that is not public is refused with `:briko.http/address-refused`, and the connection goes to the checked address through the `:connect-to` tunnel, so a resolver that answers otherwise a moment later (DNS rebinding) cannot move it. A redirect to another origin is checked and pinned anew. Every status is an answer; a refusal names the URL without its query and never carries a header value or the body. `trust-context` builds an `SSLContext` trusting only the certificates given, for a private authority.
