@@ -106,14 +106,7 @@ jobs:
             image: ""
           - openssl: "3.5"
             image: docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
-    # an empty image runs the job on the runner itself
-    container: ${{ matrix.image }}
     steps:
-      - name: Install what the actions and the test need
-        if: matrix.image != ''
-        run: |
-          apt-get update
-          apt-get install --yes --no-install-recommends ca-certificates curl gh git libssl3t64
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -123,9 +116,23 @@ jobs:
       - uses: metio/ci/clojure-deps@86451245486886ac2363adfef523b9cab45c16f8 # 2026.12.6053235
         with:
           prepare: clojure -P -M:test
+      # The toolchain and the dependencies come from the runner. A row with
+      # an image runs the test there, on the image's libcrypto, with the
+      # runner's directories at their own paths.
       - env:
           BRIKO_EXPECT_LIBCRYPTO: ${{ matrix.openssl }}
-        run: clojure -M:test --focus briko.composite-differential-test --focus briko.composite-libcrypto-test
+          IMAGE: ${{ matrix.image }}
+        run: |
+          test=(clojure -M:test --focus briko.composite-differential-test --focus briko.composite-libcrypto-test)
+          if [ -z "$IMAGE" ]; then
+            "${test[@]}"
+          else
+            docker run --rm \
+              --volume "$HOME:$HOME" --volume "$RUNNER_TEMP:$RUNNER_TEMP" --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+              --workdir "$GITHUB_WORKSPACE" \
+              --env HOME --env PATH --env JAVA_HOME --env BRIKO_EXPECT_LIBCRYPTO \
+              "$IMAGE" sh -c 'apt-get update && apt-get install --yes --no-install-recommends libssl3t64 && exec "$@"' sh "${test[@]}"
+          fi
   verify:
     # The single required check: new jobs only need to be listed here.
     name: Verify
