@@ -12,7 +12,8 @@
             [briko.sk-fixture :as sk]
             [briko.sshsig :as sshsig]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]])
+  (:import (java.time Instant)))
 
 (def vectors (edn/read-file "test/briko/sshsig_vectors.edn"))
 
@@ -131,6 +132,126 @@
   (is (nil? (sshsig/key-blob "ssh-ed25519")))
   (is (nil? (sshsig/key-blob nil))))
 
+(defn- at [s] {:verify-time (Instant/parse s)})
+
+(defn- windowed
+  "Alice's line with the options text."
+  [options]
+  (str "alice " options " " (pub :alice)))
+
+(defn- judge
+  "What verify says of alice's signature under the allowed signers at the
+   time s."
+  [allowed s]
+  (sshsig/verify allowed msg (sig :alice) "alice" ns* (at s)))
+
+(deftest a-window-is-judged-at-the-verify-time
+  (testing "valid-before is inclusive, to the second"
+    (let [line (windowed "valid-before=\"20260601120000Z\"")]
+      (is (true? (judge line "2020-01-01T00:00:00Z")))
+      (is (true? (judge line "2026-06-01T12:00:00Z")))
+      (is (true? (judge line "2026-06-01T12:00:00.999Z")))
+      (is (false? (judge line "2026-06-01T12:00:01Z")))))
+  (testing "valid-after is inclusive"
+    (let [line (windowed "valid-after=\"20260101Z\"")]
+      (is (false? (judge line "2025-12-31T23:59:59Z")))
+      (is (false? (judge line "2025-12-31T23:59:59.999Z")))
+      (is (true? (judge line "2026-01-01T00:00:00Z")))))
+  (testing "both bounds"
+    (let [line (windowed "valid-after=\"20260101Z\",valid-before=\"20260601Z\"")]
+      (is (false? (judge line "2025-12-31T23:59:59Z")))
+      (is (true? (judge line "2026-03-01T00:00:00Z")))
+      (is (false? (judge line "2026-06-01T00:00:01Z")))))
+  (testing "a line without a window does not depend on the verify time"
+    (is (true? (judge alice-line "1970-01-01T00:00:01Z")))
+    (is (true? (judge alice-line "9999-12-31T23:59:59.999Z"))))
+  (testing "a message that moved is refused inside the window"
+    (is (false? (sshsig/verify (windowed "valid-after=\"20260101Z\"") (.getBytes "moved" "UTF-8") (sig :alice)
+                               "alice" ns* (at "2026-03-01T00:00:00Z"))))))
+
+(deftest a-window-without-a-verify-time-is-unsupported
+  (let [line (windowed "valid-before=\"29990101Z\"")]
+    (is (sshsig/unsupported? (sshsig/verify line msg (sig :alice) "alice" ns*)))
+    (is (sshsig/unsupported? (sshsig/find-principals line msg (sig :alice) ns*)))
+    (doseq [opts [nil {}]]
+      (is (sshsig/unsupported? (sshsig/verify line msg (sig :alice) "alice" ns* opts)) (pr-str opts))
+      (is (sshsig/unsupported? (sshsig/find-principals line msg (sig :alice) ns* opts)) (pr-str opts))
+      (is (true? (sshsig/verify alice-line msg (sig :alice) "alice" ns* opts)) (pr-str opts)))))
+
+(deftest the-forms-of-a-bound
+  (testing "bounds in UTC are judged, the last second in and the next one out"
+    (doseq [[bound in out] [["20260601Z" "2026-06-01T00:00:00Z" "2026-06-01T00:00:01Z"]
+                            ["202606011230Z" "2026-06-01T12:30:00Z" "2026-06-01T12:30:01Z"]
+                            ["20260601123045Z" "2026-06-01T12:30:45Z" "2026-06-01T12:30:46Z"]
+                            ["20260601123045z" "2026-06-01T12:30:45Z" "2026-06-01T12:30:46Z"]
+                            ["20260230Z" "2026-03-02T00:00:00Z" "2026-03-02T00:00:01Z"]
+                            ["20260601235960Z" "2026-06-02T00:00:00Z" "2026-06-02T00:00:01Z"]
+                            ["19700101000001Z" "1970-01-01T00:00:01Z" "1970-01-01T00:00:02Z"]]
+            :let [line (windowed (str "valid-before=\"" bound "\""))]]
+      (is (true? (judge line in)) bound)
+      (is (false? (judge line out)) bound)))
+  (testing "any other bound is left to ssh-keygen"
+    (doseq [bound ["2026060112Z" "20260601120000.5Z" "20260601" "20260601120000" "20260001Z" "20261301Z"
+                   "20260600Z" "20260632Z" "20260601240000Z" "20260601126000Z" "20260601120061Z"
+                   "20260601 120000Z" " 20260601Z" "19691231Z" "19700101Z" "19700101000000Z" "00000101Z"
+                   "" "Z" "garbage" "20260601+0000"]
+            option ["valid-before" "valid-after"]]
+      (is (sshsig/unsupported? (judge (windowed (str option "=\"" bound "\"")) "2026-03-01T00:00:00Z"))
+          (str option " " (pr-str bound)))))
+  (testing "also beside a bound that is judged"
+    (is (sshsig/unsupported? (judge (windowed "valid-after=\"20260101Z\",valid-before=\"20270101\"")
+                                    "2026-03-01T00:00:00Z")))))
+
+(deftest lines-with-a-window-among-others
+  (let [expired (windowed "valid-before=\"20200101Z\"")
+        now "2026-03-01T00:00:00Z"]
+    (is (false? (judge expired now)))
+    (testing "a line outside its window, or one that cannot be judged, does not block a later one"
+      (doseq [first-line [expired
+                          (windowed "valid-before=\"garbageZ\"")
+                          (windowed "valid-after=\"20270101Z\"")]]
+        (is (true? (judge (str first-line "\n" alice-line) now)) first-line)))
+    (testing "a window that does not end after it starts grants nothing"
+      (is (false? (judge (windowed "valid-after=\"20260301Z\",valid-before=\"20260301Z\"") now)))
+      (is (false? (judge (windowed "valid-after=\"20260401Z\",valid-before=\"20260201Z\"") now))))
+    (testing "an option given twice refuses the line"
+      (is (false? (judge (windowed "valid-before=\"20270101Z\",valid-before=\"20270101Z\"") now))))
+    (testing "the namespaces and the window must both allow"
+      (is (true? (judge (windowed "namespaces=\"briko-*\",valid-before=\"20270101Z\"") now)))
+      (is (false? (judge (windowed "namespaces=\"other\",valid-before=\"20270101Z\"") now)))
+      (is (false? (judge (windowed "namespaces=\"briko-*\",valid-before=\"20200101Z\"") now))))
+    (testing "option names are read in any case"
+      (is (true? (judge (windowed "VALID-BEFORE=\"20270101Z\"") now)))
+      (is (false? (judge (windowed "VALID-BEFORE=\"20200101Z\"") now))))))
+
+(deftest find-principals-reads-the-window
+  (let [lines (str/join "\n" [(str "old valid-before=\"20260101Z\" " (pub :alice))
+                              (str "new valid-after=\"20260101000001Z\" " (pub :alice))])
+        found (fn [s] (sshsig/find-principals lines msg (sig :alice) ns* (at s)))]
+    (is (= ["old"] (found "2026-01-01T00:00:00Z")))
+    (is (= ["new"] (found "2026-01-01T00:00:01Z")))
+    (is (= [] (sshsig/find-principals (windowed "valid-before=\"20200101Z\"") msg (sig :alice) ns*
+                                      (at "2026-01-01T00:00:00Z"))))))
+
+(deftest invalid-options-are-refused
+  (doseq [opts [[:verify-time (Instant/parse "2026-01-01T00:00:00Z")]
+                {:verify-at (Instant/parse "2026-01-01T00:00:00Z")}
+                {:verify-time nil}
+                {:verify-time (java.util.Date.)}
+                {:verify-time 1767225600}
+                {:verify-time "20260101Z"}
+                {:verify-time Instant/EPOCH}
+                (at "1970-01-01T00:00:00.500Z")
+                (at "1969-12-31T23:59:59Z")
+                {:verify-time (Instant/ofEpochSecond 253402300800)}
+                {:verify-time Instant/MIN}
+                {:verify-time Instant/MAX}]
+          [label f] [["verify" #(sshsig/verify alice-line msg (sig :alice) "alice" ns* opts)]
+                     ["find-principals" #(sshsig/find-principals alice-line msg (sig :alice) ns* opts)]]]
+    (let [e (try (f) nil (catch clojure.lang.ExceptionInfo e e))]
+      (is (sshsig/refusal? e) (str label " " (pr-str opts)))
+      (is (= ::sshsig/invalid-options (:type (ex-data e))) (str label " " (pr-str opts))))))
+
 (deftest invalid-arguments-are-refused
   (doseq [[message namespace] [[nil ns*] ["text" ns*] [msg nil] [msg ""] [msg "  "] [msg :briko-test]]]
     (let [e (try (sshsig/verify alice-line message (sig :alice) "alice" namespace) nil
@@ -205,4 +326,10 @@
   (let [s (sk/signer)
         dated (str "alice valid-after=\"20200101\" " (sk/public-line s))]
     (is (false? (sshsig/verify dated msg (sk/sign s sk-ns msg :flags 0) "alice" sk-ns)))
-    (is (sshsig/unsupported? (sshsig/verify dated msg (sk/sign s sk-ns msg) "alice" sk-ns)))))
+    (is (sshsig/unsupported? (sshsig/verify dated msg (sk/sign s sk-ns msg) "alice" sk-ns)))
+    (testing "nor does a window judged at a verify time"
+      (let [line (str "alice valid-after=\"20200101Z\" " (sk/public-line s))
+            opts (at "2026-01-01T00:00:00Z")]
+        (is (false? (sshsig/verify line msg (sk/sign s sk-ns msg :flags 0) "alice" sk-ns opts)))
+        (is (= [] (sshsig/find-principals line msg (sk/sign s sk-ns msg :flags 0) sk-ns opts)))
+        (is (true? (sshsig/verify line msg (sk/sign s sk-ns msg) "alice" sk-ns opts)))))))

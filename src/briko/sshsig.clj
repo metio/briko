@@ -18,9 +18,20 @@
    The scope is narrow on purpose: `ssh-ed25519` keys and Ed25519 security
    keys (`sk-ssh-ed25519@openssh.com`, a FIDO authenticator such as a
    YubiKey). Anything else, an RSA or ECDSA signer, an unknown hash, an
-   allowed-signers line whose answer depends on the time of the check, is
+   allowed-signers line whose validity window cannot be judged, is
    answered `:briko.sshsig/unsupported` instead of false, so a caller can
    fall back to ssh-keygen instead of calling an honest signature forged.
+
+   A line's window (`valid-after`, `valid-before`) is judged at the
+   :verify-time the caller gives, to the second and with both bounds
+   inclusive, as ssh-keygen judges it at `-Overify-time`. It cannot be
+   judged without a :verify-time, or when a bound is not in UTC: ssh-keygen
+   reads a bound without a zone in its own time zone. A line that ends or
+   starts a key's validity should therefore carry the suffix `Z`
+   (`valid-before=\"20260601120000Z\"`), so a host without ssh-keygen can
+   judge it. The window is only as trustworthy as the :verify-time. A time
+   the signer chose, such as one inside the signed record, lets whoever
+   still holds a retired key date a signature back into its window.
 
    A security-key signature counts only when the authenticator reports
    that a user was present (flag 0x01), the rule sshd applies unless told
@@ -36,12 +47,16 @@
    to the principal, and a principal that is not a non-blank string all
    verify as false. A message that is not a byte array, or a namespace that
    is not a non-blank string, is a programming error and throws an ex-info
-   whose :type is `:briko.sshsig/invalid-arguments`.
+   whose :type is `:briko.sshsig/invalid-arguments`; options that are not
+   valid throw one whose :type is `:briko.sshsig/invalid-options`.
 
-   Pure: bytes in, a verdict out. No files, no processes, no clock."
+   Pure: bytes in, a verdict out. No files, no processes, no clock: the
+   time a window is judged at is an argument."
   (:require [clojure.string :as str])
   (:import (java.security KeyFactory MessageDigest Signature)
            (java.security.spec X509EncodedKeySpec)
+           (java.time Instant LocalDate ZoneOffset)
+           (java.time.temporal ChronoUnit)
            (java.util Base64)))
 
 (set! *warn-on-reflection* true)
@@ -57,7 +72,7 @@
 
 (def refusal-types
   "Every :type a refusal carries."
-  #{::invalid-arguments})
+  #{::invalid-arguments ::invalid-options})
 
 (defn refusal?
   "Whether e is a refusal of this namespace."
@@ -65,11 +80,53 @@
   (contains? refusal-types (:type (ex-data e))))
 
 (defn- check-arguments!
+  "Refuses with ::invalid-arguments a message that is not a byte array and
+  a namespace that is not a non-blank string."
   [message namespace]
   (when-not (bytes? message)
     (throw (ex-info "the message must be a byte array" {:type ::invalid-arguments :argument :message})))
   (when-not (and (string? namespace) (not (str/blank? namespace)))
     (throw (ex-info "the namespace must be a non-blank string" {:type ::invalid-arguments :argument :namespace}))))
+
+(def ^:private ^Instant first-instant
+  "The earliest time ssh-keygen accepts as a verify time or a bound: it
+  takes the epoch itself for an invalid time."
+  (Instant/ofEpochSecond 1))
+
+(def ^:private ^Instant last-verify-instant
+  "The latest verify time a stamp with a four-digit year can name."
+  (Instant/parse "9999-12-31T23:59:59Z"))
+
+(defn- verify-instant
+  "The verify time t floored to the whole second, the precision of
+  ssh-keygen's stamps."
+  ^Instant [^Instant t]
+  (.truncatedTo t ChronoUnit/SECONDS))
+
+(defn verify-time?
+  "Whether x is a time a signature can be judged at: a java.time.Instant
+  that, floored to the second, lies between 1970-01-01T00:00:01Z and
+  9999-12-31T23:59:59Z, the times ssh-keygen's `-Overify-time` can name."
+  [x]
+  (and (instance? Instant x)
+       (let [t (verify-instant x)]
+         (not (or (.isBefore t first-instant) (.isAfter t last-verify-instant))))))
+
+(defn- checked-verify-time
+  "The floored :verify-time of opts, or nil when opts names none; refuses
+  with ::invalid-options what is not a map, an unknown option, or a value
+  that is not a `verify-time?`."
+  [opts]
+  (when-not (or (nil? opts) (map? opts))
+    (throw (ex-info "the options must be a map" {:type ::invalid-options})))
+  (when-let [unknown (seq (remove #{:verify-time} (keys opts)))]
+    (throw (ex-info "unknown options" {:type ::invalid-options :unknown (vec unknown)})))
+  (when (contains? opts :verify-time)
+    (let [t (:verify-time opts)]
+      (when-not (verify-time? t)
+        (throw (ex-info ":verify-time must be an Instant from 1970-01-01T00:00:01Z to 9999-12-31T23:59:59Z"
+                        {:type ::invalid-options :option :verify-time})))
+      (verify-instant t))))
 
 (def ^:private magic "SSHSIG")
 
@@ -178,7 +235,9 @@
   "The authenticator flag saying a user touched it while it signed."
   0x01)
 
-(defn- ed25519-point->key [^bytes point]
+(defn- ed25519-point->key
+  "The public key of a raw 32-byte Ed25519 point."
+  [^bytes point]
   (.generatePublic (KeyFactory/getInstance "Ed25519")
                    (X509EncodedKeySpec.
                     (byte-array (concat (seq ed25519-spki-prefix) (seq point))))))
@@ -299,7 +358,9 @@
         hits (filter (fn [p] (pattern-matches? (str/replace p #"^!" "") s)) ps)]
     (and (seq hits) (not-any? #(str/starts-with? % "!") hits))))
 
-(defn- key-type? [token]
+(defn- key-type?
+  "Whether token names an OpenSSH key type."
+  [token]
   (boolean (re-matches #"(ssh-(ed25519|rsa|dss|ed448)|ecdsa-sha2-[a-z0-9]+|sk-[a-z0-9@.-]+|[a-z0-9@.-]+-cert-v01@openssh\.com)"
                        (str token))))
 
@@ -354,34 +415,74 @@
 
 (def ^:private clock-options
   "Options whose answer depends on the time of the check. This reader has
-  no clock, so a line carrying one defers to ssh-keygen."
+  no clock, so without a verify time a line carrying one defers to
+  ssh-keygen."
   #{"valid-before" "valid-after"})
 
+(def ^:private utc-stamp
+  "A bound in UTC: YYYYMMDD, YYYYMMDDHHMM or YYYYMMDDHHMMSS, then Z."
+  #"([0-9]{4})(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?:([01][0-9]|2[0-3])([0-5][0-9])([0-5][0-9]|60)?)?[Zz]")
+
+(defn- bound-instant
+  "The instant a window bound names, or nil for one only ssh-keygen can
+  judge: a bound without a zone, one before 1970-01-01T00:00:01Z, or any
+  text outside `utc-stamp`. A day past the end of its month and a second
+  60 run over into what follows, as in ssh-keygen: 20260230Z is
+  2026-03-02."
+  ^Instant [s]
+  (when-let [[_ & fields] (re-matches utc-stamp s)]
+    (let [[year month day hours minutes seconds] (map #(if % (Long/parseLong %) 0) fields)
+          midnight (-> (LocalDate/of (int year) (int month) 1)
+                       (.plusDays (dec (long day)))
+                       (.atStartOfDay ZoneOffset/UTC)
+                       .toInstant)
+          t (.plusSeconds midnight (+ (* 3600 (long hours)) (* 60 (long minutes)) (long seconds)))]
+      (when-not (.isBefore t first-instant)
+        t))))
+
+(defn- window
+  "What the validity window among a line's options says at verify-time:
+  :grants, :refuses, or ::unsupported without a verify time or with a
+  bound this reader cannot judge. Both bounds are inclusive, and a window
+  that does not end after it starts refuses the line."
+  [options ^Instant verify-time]
+  (let [bounds (into {} (filter (comp clock-options first)) options)
+        instants (update-vals bounds bound-instant)
+        ^Instant after (get instants "valid-after")
+        ^Instant before (get instants "valid-before")]
+    (cond
+      (empty? bounds) :grants
+      (or (nil? verify-time) (some nil? (vals instants))) ::unsupported
+      (or (and after before (not (.isBefore after before)))
+          (and after (.isBefore verify-time after))
+          (and before (.isAfter verify-time before)))
+      :refuses
+      :else :grants)))
+
 (defn- grant
-  "What one parsed line says about `public-key` signing for `namespace`:
-  :grants, :refuses, or ::unsupported. A cert-authority line accepts only
+  "What one parsed line says about `public-key` signing for `namespace` at
+  `verify-time` (nil for none): :grants, :refuses, or ::unsupported. A cert-authority line accepts only
   certificates, never a direct signature by the CA key, and OpenSSH
   rejects a line with an option it does not know, an option given twice,
   a valued option without its value, or a flag option given one."
-  [{:keys [options blob]} ^bytes public-key namespace]
+  [{:keys [options blob]} ^bytes public-key namespace verify-time]
   (let [names (set (map first options))
         ns-pats (some (fn [[k v]] (when (= "namespaces" k) v)) options)]
     (cond
       (or (not= (seq public-key) (seq blob))
-          (seq (remove #{"namespaces" "cert-authority" "valid-before" "valid-after"} names))
+          (seq (remove (into #{"namespaces" "cert-authority"} clock-options) names))
           (not= (count names) (count options))
           (some (fn [[k v]] (if (= "cert-authority" k) (some? v) (nil? v))) options)
           (names "cert-authority")
           (and ns-pats (not (pattern-list-allows? ns-pats namespace))))
       :refuses
-      (some clock-options names) ::unsupported
-      :else :grants)))
+      :else (window options verify-time))))
 
 (defn- signer-lines
-  "The parsed allowed-signers lines that grant `namespace` to a key,
-  optionally narrowed to those naming `principal`, or ::unsupported when
+  "The parsed allowed-signers lines that grant `namespace` to a key at
+  `verify-time` (nil for none), optionally narrowed to those naming `principal`, or ::unsupported when
   a line for that key needs a judgement this reader cannot make."
-  [allowed-signers-text ^bytes public-key namespace principal]
+  [allowed-signers-text ^bytes public-key namespace principal verify-time]
   (let [verdicts (for [l (str/split-lines (str allowed-signers-text))
                        :let [parsed (parse-signer-line l)]
                        :when (and parsed
@@ -392,7 +493,7 @@
                                            (not-any? #(and (str/starts-with? % "!")
                                                            (pattern-matches? (subs % 1) principal))
                                                      (:principals parsed)))))]
-                   [parsed (grant parsed public-key namespace)])
+                   [parsed (grant parsed public-key namespace verify-time)])
         granting (keep (fn [[p v]] (when (= :grants v) p)) verdicts)]
     (cond
       (seq granting) granting
@@ -433,45 +534,57 @@
    cannot judge (a key type, a hash or an allowed-signers option it does
    not implement), so a caller may fall back instead of treating honest
    evidence as forged. A principal that is not a non-blank string verifies
-   as false: a missing principal never stands for any principal."
-  [allowed-signers-text message signature principal namespace]
-  (check-arguments! message namespace)
-  (let [text (if (bytes? signature) (String. ^bytes signature "UTF-8") (str signature))
-        parsed (some-> (unarmor text) parse)]
-    (if (or (not (string? principal))
-            (str/blank? principal)
-            (nil? parsed)
-            ;; the namespace is inside the signed blob, so a mismatch here
-            ;; is a signature made for another purpose
-            (not= namespace (:namespace parsed))
-            (untouched? parsed))
-      false
-      (let [lines (signer-lines allowed-signers-text (:public-key parsed)
-                                namespace principal)]
-        (cond
-          (= ::unsupported lines) ::unsupported
-          (empty? lines) false
-          :else (check parsed message namespace))))))
+   as false: a missing principal never stands for any principal.
+
+   opts takes :verify-time, the java.time.Instant at which the window of a
+   line with `valid-after` or `valid-before` is judged (see
+   `verify-time?`). Without it such a line is unsupported."
+  ([allowed-signers-text message signature principal namespace]
+   (verify allowed-signers-text message signature principal namespace nil))
+  ([allowed-signers-text message signature principal namespace opts]
+   (check-arguments! message namespace)
+   (let [verify-time (checked-verify-time opts)
+         text (if (bytes? signature) (String. ^bytes signature "UTF-8") (str signature))
+         parsed (some-> (unarmor text) parse)]
+     (if (or (not (string? principal))
+             (str/blank? principal)
+             (nil? parsed)
+             ;; the namespace is inside the signed blob, so a mismatch here
+             ;; is a signature made for another purpose
+             (not= namespace (:namespace parsed))
+             (untouched? parsed))
+       false
+       (let [lines (signer-lines allowed-signers-text (:public-key parsed)
+                                 namespace principal verify-time)]
+         (cond
+           (= ::unsupported lines) ::unsupported
+           (empty? lines) false
+           :else (check parsed message namespace)))))))
 
 (defn find-principals
   "The principals `allowed-signers-text` names on the lines that grant the
    key which produced `signature` over `message` for `namespace`: the set
    `ssh-keygen -Y find-principals` reports. An empty vector when the
    signature does not verify or no line grants its key;
-   `:briko.sshsig/unsupported` when this reader cannot judge it."
-  [allowed-signers-text message signature namespace]
-  (check-arguments! message namespace)
-  (let [text (if (bytes? signature) (String. ^bytes signature "UTF-8") (str signature))
-        parsed (some-> (unarmor text) parse)]
-    (if (or (nil? parsed) (not= namespace (:namespace parsed)) (untouched? parsed))
-      []
-      (let [verdict (check parsed message namespace)]
-        (cond
-          (= ::unsupported verdict) ::unsupported
-          (not verdict) []
-          :else (let [lines (signer-lines allowed-signers-text
-                                          (:public-key parsed)
-                                          namespace nil)]
-                  (if (= ::unsupported lines)
-                    ::unsupported
-                    (vec (mapcat :principals lines)))))))))
+   `:briko.sshsig/unsupported` when this reader cannot judge it. opts
+   takes :verify-time as `verify` does, and only lines whose window holds
+   that time count."
+  ([allowed-signers-text message signature namespace]
+   (find-principals allowed-signers-text message signature namespace nil))
+  ([allowed-signers-text message signature namespace opts]
+   (check-arguments! message namespace)
+   (let [verify-time (checked-verify-time opts)
+         text (if (bytes? signature) (String. ^bytes signature "UTF-8") (str signature))
+         parsed (some-> (unarmor text) parse)]
+     (if (or (nil? parsed) (not= namespace (:namespace parsed)) (untouched? parsed))
+       []
+       (let [verdict (check parsed message namespace)]
+         (cond
+           (= ::unsupported verdict) ::unsupported
+           (not verdict) []
+           :else (let [lines (signer-lines allowed-signers-text
+                                           (:public-key parsed)
+                                           namespace nil verify-time)]
+                   (if (= ::unsupported lines)
+                     ::unsupported
+                     (vec (mapcat :principals lines))))))))))
