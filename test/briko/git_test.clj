@@ -128,6 +128,56 @@
     (is (= "/work" (get-in (call-of r lookup-argv) [:opts :dir])))
     (is (not (contains? (get-in (call-of r argv) [:opts :extra-env]) "GIT_SSH_COMMAND")))))
 
+(deftest a-clone-config-value-for-core-ssh-command-decides
+  (doseq [args [["-c" "core.sshCommand=ssh -i k" "u" "d"]
+                ["-ccore.sshCommand=ssh -i k" "u" "d"]
+                ["--config" "core.sshCommand=ssh -i k" "u" "d"]
+                ["--config=core.sshCommand=ssh -i k" "u" "d"]
+                ["--conf=core.sshCommand=ssh -i k" "u" "d"]
+                ["-qc" "core.sshCommand=ssh -i k" "u" "d"]
+                ["u" "d" "-c" "core.sshCommand=ssh -i k"]
+                ["-c" "CORE.SSHCOMMAND=ssh -i k" "u" "d"]
+                ["-c" "core.sshCommand=ssh -i k" "-o" "-c" "u" "d"]
+                ["--recurse-submodules" "-c" "core.sshCommand=ssh -i k" "u" "d"]
+                ["--no-config" "-c" "core.sshCommand=ssh -i k" "u" "d"]]]
+    (testing (pr-str args)
+      (let [argv (into ["git" "clone"] args)
+            r (runner [argv {}])]
+        (git/git (rest argv) {:runner r :env {}})
+        (is (= [argv] (map :argv (fake/calls r))) "no config lookup")
+        (is (not (contains? (get-in (call-of r argv) [:opts :extra-env]) "GIT_SSH_COMMAND")))))))
+
+(deftest clone-values-that-do-not-set-core-ssh-command-keep-batch-mode
+  (doseq [args [["clone" "-c" "user.name=x" "u" "d"]
+                ["clone" "-c" "core.sshCommandX=y" "u" "d"]
+                ["clone" "-c" "core.sshCommand" "u" "d"]
+                ["clone" "u" "d" "-c"]
+                ["clone" "--" "u" "d" "-c" "core.sshCommand=x"]
+                ["clone" "--end-of-options" "u" "-c" "core.sshCommand=x"]
+                ["clone" "-c" "core.sshCommand=x" "--no-config" "u" "d"]
+                ["clone" "-c" "core.sshCommand=x" "--no-conf" "u" "d"]
+                ["clone" "-b" "-ccore.sshCommand=x" "u" "d"]
+                ["clone" "--depth" "-ccore.sshCommand=x" "u" "d"]
+                ["clone" "--reference" "-ccore.sshCommand=x" "u" "d"]
+                ["clone" "--c" "core.sshCommand=x" "u" "d"]
+                ["fetch" "-c" "core.sshCommand=x"]]]
+    (testing (pr-str args)
+      (let [argv (into ["git"] args)
+            r (runner [argv {}])]
+        (git/git args {:runner r :env {}})
+        (is (= git/batch-ssh (get-in (call-of r argv) [:opts :extra-env "GIT_SSH_COMMAND"])))))))
+
+(deftest a-variable-the-call-unsets-does-not-choose-the-ssh-command
+  (doseq [opts [{:env {"GIT_SSH" "/x"}}
+                {:env {} :extra-env {"GIT_SSH" "/x"}}]]
+    (testing (pr-str opts)
+      (let [r (runner [["git" "fetch"] {}])]
+        (git/git ["fetch"] (assoc opts :runner r :unset-env ["GIT_SSH"]))
+        (let [{:keys [extra-env unset-env]} (:opts (call-of r ["git" "fetch"]))]
+          (is (= git/batch-ssh (get extra-env "GIT_SSH_COMMAND")))
+          (is (not (contains? extra-env "GIT_SSH")))
+          (is (some #{"GIT_SSH"} unset-env)))))))
+
 (deftest a-lookup-that-cannot-answer-keeps-batch-mode
   (doseq [answer [(fake/not-launched) (fake/timed-out) {:exit 128}]]
     (let [r (fake/runner [[lookup answer] [["git" "fetch"] {}]])]
