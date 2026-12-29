@@ -89,10 +89,47 @@ jobs:
           PRUVO_REQUIRE_SOLVER: "1"
           RUNTIME: ${{ matrix.runtime }}
         run: bb "verify:${RUNTIME}"
+  libcrypto:
+    # briko.composite verifies its ECDSA half on the host's OpenSSL
+    # libcrypto where one is usable, so its answers are compared with the
+    # JDK's on the oldest and the current OpenSSL line consumers run on.
+    # BRIKO_EXPECT_LIBCRYPTO fails the job when the process fell back to
+    # the JDK or found another version.
+    name: libcrypto (${{ matrix.openssl }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - openssl: "3.0"
+            image: ""
+          - openssl: "3.5"
+            image: docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    # an empty image runs the job on the runner itself
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install what the actions and the test need
+        if: matrix.image != ''
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates curl gh git libssl3t64
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        with:
+          registries: github:metio/toolchains
+      - uses: metio/ci/clojure-deps@86451245486886ac2363adfef523b9cab45c16f8 # 2026.12.6053235
+        with:
+          prepare: clojure -P -M:test
+      - env:
+          BRIKO_EXPECT_LIBCRYPTO: ${{ matrix.openssl }}
+        run: clojure -M:test --focus briko.composite-differential-test --focus briko.composite-libcrypto-test
   verify:
     # The single required check: new jobs only need to be listed here.
     name: Verify
-    needs: [clojure, babashka, reflection, lint, harness]
+    needs: [clojure, babashka, reflection, lint, harness, libcrypto]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
