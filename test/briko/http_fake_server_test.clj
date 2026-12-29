@@ -174,6 +174,32 @@
       (is (contains? #{::http/timeout ::http/connect-timeout ::http/tls-failed}
                      (refusal #(http/request :get url {:timeout-ms 500 :connect-timeout-ms 400})))))))
 
+(deftest tls-connections-count-once-and-are-released
+  (let [ctx (#'fixture/server-context :localhost)
+        trust (http/trust-context (fixture/certificate-pem :localhost))]
+    (fs/with-server {:status 200} {:ssl-context ctx :max-connections 2}
+      (fn [{:keys [url]}]
+        (is (= (repeat 6 200)
+               (for [_ (range 6)]
+                 (try (:status (http/request :get url {:ssl-context trust :timeout-ms 3000}))
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))))
+
+(deftest a-tls-connection-is-reset-and-ended-through-its-plain-socket
+  (let [ctx (#'fixture/server-context :localhost)
+        trust (http/trust-context (fixture/certificate-pem :localhost))]
+    (fs/with-server {:reset? true} {:ssl-context ctx}
+      (fn [{:keys [url]}]
+        (is (contains? #{::http/failed ::http/connect-failed ::http/tls-failed}
+                       (refusal #(http/request :get url {:ssl-context trust :timeout-ms 3000}))))))
+    (let [server (fs/start! {:silent? true} {:ssl-context ctx})
+          held (future (refusal #(http/request :get (:url server) {:ssl-context trust :timeout-ms 10000})))]
+      (try (is (= 1 (loop [tries 100]
+                      (let [n (count (fs/requests server))]
+                        (if (or (pos? n) (zero? tries)) n (do (Thread/sleep 20) (recur (dec tries))))))))
+           (finally (fs/stop! server)))
+      (is (not (contains? #{:none ::still-waiting} (deref held 5000 ::still-waiting))))
+      (is (= :free (net/bindable (:port server)))))))
+
 (deftest only-loopback-addresses-are-bound
   (doseq [bind ["0.0.0.0" "::" "localhost" "10.0.0.1" "example.org" ""]]
     (is (= ::fs/invalid-arguments (refusal #(fs/start! {:status 200} {:bind bind}))) bind))
