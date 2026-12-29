@@ -116,21 +116,23 @@ jobs:
       - uses: metio/ci/clojure-deps@86451245486886ac2363adfef523b9cab45c16f8 # 2026.12.6053235
         with:
           prepare: clojure -P -M:test
-      # The toolchain and the dependencies come from the runner. A row with
-      # an image runs the test there, on the image's libcrypto, with the
-      # runner's directories at their own paths.
+      # A row with an image runs the test there, on the image's libcrypto,
+      # with the runner's directories at their own paths. The classpath is
+      # resolved on the runner and java started directly, because the
+      # clojure command depends on breto's configuration there.
       - env:
           BRIKO_EXPECT_LIBCRYPTO: ${{ matrix.openssl }}
           IMAGE: ${{ matrix.image }}
         run: |
-          test=(clojure -M:test --focus briko.composite-differential-test --focus briko.composite-libcrypto-test)
+          classpath=$(clojure -Spath -M:test)
+          test=("$JAVA_HOME/bin/java" --enable-native-access=ALL-UNNAMED -cp "$classpath" clojure.main -m kaocha.runner
+            --focus briko.composite-differential-test --focus briko.composite-libcrypto-test)
           if [ -z "$IMAGE" ]; then
             "${test[@]}"
           else
             docker run --rm \
               --volume "$HOME:$HOME" --volume "$RUNNER_TEMP:$RUNNER_TEMP" --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
-              --workdir "$GITHUB_WORKSPACE" \
-              --env HOME --env PATH --env JAVA_HOME --env BRIKO_EXPECT_LIBCRYPTO \
+              --workdir "$GITHUB_WORKSPACE" --env BRIKO_EXPECT_LIBCRYPTO \
               "$IMAGE" sh -c 'apt-get update && apt-get install --yes --no-install-recommends libssl3t64 && exec "$@"' sh "${test[@]}"
           fi
   verify:
