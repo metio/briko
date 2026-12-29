@@ -341,7 +341,6 @@
                                                                      true)
                                        (.setUseClientMode false))
                                      plain)
-                         _ (swap! sockets conj s)
                          req (parse-request (.getInputStream s) max-body-bytes)]
                      (cond
                        (nil? req) nil
