@@ -74,6 +74,8 @@
          (server/parse-query "bundle=https%3A%2F%2Fexample.org%2Fa+b%3Fc%3Dd&a=1&a=2&flag&x%20y=z")))
   (is (= {"q" ["été 😀"]} (server/parse-query "q=%C3%A9t%C3%A9+%F0%9F%98%80")))
   (is (= {"q" ["été"]} (server/parse-query "q=été")))
+  (is (= {"q" ["é"]} (server/parse-query "q=%c3%a9")))
+  (is (= {"a" [".."]} (server/parse-query "a=%2e%2E")))
   (is (= {"a" ["b=c"]} (server/parse-query "a=b=c")))
   (is (= {} (server/parse-query nil)))
   (is (= {} (server/parse-query "")))
@@ -81,10 +83,17 @@
   (is (= {"a" [""]} (server/parse-query "a="))))
 
 (deftest a-malformed-escape-is-refused
-  (doseq [text ["a=%zz" "a=%" "a=%4" "%=1" "a=%e9" "a=%C3" "a=%C3%28" "a=%ED%A0%80" "a=\uD800"]]
+  (doseq [text ["a=%zz" "a=%" "a=%4" "%=1" "a=%e9" "a=%C3" "a=%C3%28" "a=%ED%A0%80" "a=\uD800"
+                "a=%٤١" "a=%٤1" "a=%4١" "b=%２Ｅ%２Ｅ%２Ｆ"]]
     (let [e (thrown #(server/parse-query text))]
       (is (= ::server/malformed (:type (ex-data e))) (pr-str text))
       (is (= {:type ::server/malformed} (ex-data e)) "a refusal never carries the text"))))
+
+(deftest only-ascii-hex-digits-form-an-escape
+  (doseq [c (map char (range 0x80 0x10000))
+          :when (not= -1 (Character/digit (char c) 16))
+          text [(str "a=%" c "0") (str "a=%0" c)]]
+    (is (= ::server/malformed (refusal #(server/parse-query text))) (pr-str text))))
 
 (deftest the-bounds-hold
   (is (= ::server/too-large (refusal #(server/parse-query (str/join "&" (repeat 1001 "a=1"))))))
