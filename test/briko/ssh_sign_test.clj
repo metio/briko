@@ -14,7 +14,8 @@
             [briko.ssh-sign :as ssh-sign]
             [briko.sshsig-test :as vectors]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]])
+  (:import (java.time Instant)))
 
 (def ^:private v vectors/vectors)
 
@@ -114,6 +115,71 @@
              (refusal-type #(ssh-sign/verify-text line msg (sig :alice) "alice" ns* opts)))
           (pr-str opts)))))
 
+(defn- at [s] {:verify-time (Instant/parse s)})
+
+(defn- every-verdict
+  "What each verifying function says of armor under the allowed signers,
+   with opts."
+  [dir allowed armor opts]
+  (let [f (str (fs/path dir "every-verdict"))]
+    (spit f (str allowed "\n"))
+    {:verify-text (ssh-sign/verify-text allowed msg armor "alice" ns* opts)
+     :verify-bytes (ssh-sign/verify-bytes f msg armor "alice" ns* opts)
+     :find-principals (ssh-sign/find-principals f msg armor ns* opts)}))
+
+(def ^:private granted {:verify-text true :verify-bytes true :find-principals ["alice"]})
+
+(def ^:private refused {:verify-text false :verify-bytes false :find-principals []})
+
+(deftest a-window-in-utc-is-judged-without-forking
+  (with-temp-dir [dir]
+    (let [line (str "alice valid-before=\"20260601120000Z\" " (pub :alice))
+          verdicts (fn [opts] (every-verdict dir line (sig :alice) (merge no-ssh-keygen opts)))]
+      (is (= granted (verdicts (at "2026-06-01T12:00:00.999Z"))))
+      (is (= refused (verdicts (at "2026-06-01T12:00:01Z"))))
+      (testing "and is unchecked without a verify time"
+        (is (= {:verify-text nil :verify-bytes nil :find-principals nil} (verdicts {})))))))
+
+(deftest the-fallback-passes-the-verify-time
+  (with-temp-dir [dir]
+    (let [log (str (fs/path dir "argv"))
+          fake (fake-ssh-keygen! dir (str "case \"$2\" in check-novalidate) exit 255;; esac\n"
+                                          "cat >/dev/null\n"
+                                          "echo \"$@\" >>'" log "'\necho alice"))
+          runs (fn [line armor opts]
+                 (spit log "")
+                 (is (= granted (every-verdict dir line armor (assoc opts :ssh-keygen fake))))
+                 (str/split-lines (slurp log)))
+          stamps (fn [lines] (map #(re-seq #"-O\S*" %) lines))
+          rsa (str "alice " (pub :rsa))
+          zone-less (str "alice valid-before=\"20270101\" " (pub :alice))]
+      (doseq [[label line armor] [["an RSA key" rsa (sig :rsa)]
+                                  ["a bound without a zone" zone-less (sig :alice)]]]
+        (testing label
+          (is (= (repeat 3 ["-Overify-time=20260601120000Z"])
+                 (stamps (runs line armor (at "2026-06-01T12:00:00.700Z")))))
+          (is (= [nil nil nil] (stamps (runs line armor {})))))))))
+
+(deftest an-invalid-verify-time-is-refused
+  (let [line (str "alice " (pub :alice))
+        invalid? #(= ::ssh-sign/invalid-options (refusal-type %))]
+    (doseq [t [nil (java.util.Date.) 1767225600 "20260101Z" Instant/EPOCH (Instant/parse "1970-01-01T00:00:00.500Z")
+               (Instant/ofEpochSecond 253402300800)]
+            :let [opts {:verify-time t}]]
+      (is (invalid? #(ssh-sign/verify-text line msg (sig :alice) "alice" ns* opts)) (pr-str t))
+      (is (invalid? #(ssh-sign/verify-bytes "/x" msg (sig :alice) "alice" ns* opts)) (pr-str t))
+      (is (invalid? #(ssh-sign/find-principals "/x" msg (sig :alice) ns* opts)) (pr-str t)))
+    (testing "other options are still checked beside a verify time"
+      (is (invalid? #(ssh-sign/verify-text line msg (sig :alice) "alice" ns*
+                                           (assoc (at "2026-01-01T00:00:00Z") :deadline-ms 5)))))
+    (testing "signing and key functions know no verify time"
+      (with-temp-dir [dir]
+        (let [opts (at "2026-01-01T00:00:00Z")]
+          (is (invalid? #(ssh-sign/sign-bytes "/k" msg ns* opts)))
+          (is (invalid? #(ssh-sign/pubkey "/k" opts)))
+          (is (invalid? #(ssh-sign/generate-key! dir opts)))
+          (is (invalid? #(ssh-sign/with-temporary-key opts identity))))))))
+
 (deftest failures-to-sign-are-refusals
   (with-temp-dir [dir]
     (testing "a program that cannot be started"
@@ -185,6 +251,17 @@
           (is (true? (ssh-sign/verify-text (str "alice " (pub :rsa)) msg (sig :rsa) "alice" ns*)))
           (is (true? (ssh-sign/verify-text (str "alice " (pub :ecdsa)) msg (sig :ecdsa) "alice" ns*))))
         (is (= before (leftover-directories)) "no temporary directory is left behind")))))
+
+(deftest ssh-keygen-judges-a-window-at-the-verify-time
+  (when (kf/ssh-keygen? "ssh-keygen-judges-a-window-at-the-verify-time")
+    (with-temp-dir [dir]
+      (let [line (str "alice valid-before=\"20200101Z\" " (pub :rsa))
+            verdicts (fn [opts] (every-verdict dir line (sig :rsa) opts))]
+        (is (= granted (verdicts (at "2019-12-31T23:59:59Z"))))
+        (is (= granted (verdicts (at "2020-01-01T00:00:00.999Z"))))
+        (is (= refused (verdicts (at "2020-01-01T00:00:01Z"))))
+        (testing "and at the current time without one"
+          (is (= refused (verdicts nil))))))))
 
 (defn- every-reader
   "What each verifying function says about armor under the allowed
