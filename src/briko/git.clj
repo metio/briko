@@ -38,8 +38,13 @@
        affected.
      - GIT_SSH_COMMAND=ssh -o BatchMode=yes, unless the user chose how
        git runs ssh: GIT_SSH or GIT_SSH_COMMAND in the environment, or
-       core.sshCommand in a config git reads for the call. Batch mode
-       makes ssh fail instead of asking for a passphrase or a host key
+       core.sshCommand in a config git reads for the call or among the
+       config values `git clone` writes into the new repository (its
+       -c or --config in any spelling git reads, before or after the
+       URL, up to `--`, less those a later --no-config drops). A
+       variable named in :unset-env counts as unset, and
+       GIT_SSH_COMMAND named there is never added. Batch mode makes
+       ssh fail instead of asking for a passphrase or a host key
        confirmation. The user's choice then decides about prompts.
        Finding core.sshCommand costs one `git config` call before the
        call itself, with the same repository options (-C, -c,
@@ -181,6 +186,91 @@
               (mapcat (fn [[k v]] (if (str/starts-with? k "--") [(str k "=" v)] [k v]))))
         (first (split-leading args))))
 
+;; The config values of git clone
+
+(def ^:private clone-long-options
+  "How each long option of `git clone`, without its dashes, reads its
+   argument: :value takes one, as :config does, :optional takes one only
+   after `=`, :no-config drops the config values before it, and :flag
+   takes none."
+  (let [valued ["jobs" "template" "reference" "reference-if-able" "origin" "branch" "revision"
+                "upload-pack" "depth" "shallow-since" "shallow-exclude" "separate-git-dir"
+                "ref-format" "server-option" "filter" "bundle-uri"]
+        optional ["recurse-submodules" "recursive"]
+        flags ["verbose" "quiet" "progress" "reject-shallow" "checkout" "bare" "mirror" "local"
+               "hardlinks" "shared" "dissociate" "single-branch" "tags" "shallow-submodules"
+               "also-filter-submodules" "remote-submodules" "sparse"]]
+    (-> {"config" :config "no-config" :no-config "ipv4" :flag "ipv6" :flag}
+        (into (map #(vector (str "no-" %) :flag)) (concat valued optional flags))
+        (into (map #(vector % :flag)) flags)
+        (into (map #(vector % :optional)) optional)
+        (into (map #(vector % :value)) valued))))
+
+(def ^:private clone-short-options
+  "How each short option of `git clone` reads its argument, as in
+   `clone-long-options`."
+  {\v :flag \q :flag \n :flag \l :flag \s :flag \4 :flag \6 :flag
+   \j :value \o :value \b :value \u :value
+   \c :config})
+
+(defn- clone-long-option
+  "How the long option spelled name reads its argument. git accepts a
+   prefix that starts one option only, and refuses any other name before
+   it connects, so such a name reads as :flag."
+  [name]
+  (or (clone-long-options name)
+      (let [[kind & others] (keep (fn [[k v]] (when (str/starts-with? k name) v)) clone-long-options)]
+        (if (or (nil? kind) others) :flag kind))))
+
+(defn- clone-option
+  "[kind value] of a, an argument of `git clone`: how it reads its
+   argument, and the value a itself carries, or nil. In a cluster of
+   short options the first that takes a value takes the rest of the
+   cluster. An operand reads as :flag."
+  [a]
+  (cond
+    (str/starts-with? a "--") (let [[name value] (str/split (subs a 2) #"=" 2)]
+                                [(clone-long-option name) value])
+    (str/starts-with? a "-") (loop [letters (seq (subs a 1))]
+                               (let [[letter & more] letters
+                                     kind (clone-short-options letter :flag)]
+                                 (cond
+                                   (not= :flag kind) [kind (when more (str/join more))]
+                                   more (recur more)
+                                   :else [:flag nil])))
+    :else [:flag nil]))
+
+(defn- clone-config-values
+  "The values the config option takes in args, the arguments after
+   `clone`, in order. Options are read after operands too, since git
+   permutes the arguments, up to `--` or `--end-of-options`. The value of
+   another option is never read as an option: a value mistaken for a
+   config value would turn batch mode off."
+  [args]
+  (loop [args (seq args)
+         found []]
+    (let [[a & more] args]
+      (if (or (nil? a) (= "--" a) (= "--end-of-options" a))
+        found
+        (let [[kind own] (clone-option a)
+              takes-next? (and (nil? own) (contains? #{:value :config} kind))
+              value (if takes-next? (first more) own)]
+          (recur (if takes-next? (next more) more)
+                 (case kind
+                   :config (cond-> found value (conj value))
+                   :no-config []
+                   found)))))))
+
+(defn- clone-sets-ssh-command?
+  "Whether args run `git clone` with a config value of its own for
+   core.sshCommand, whose name git compares without regard to case. A key
+   without `=` sets no command."
+  [args]
+  (let [[_ [sub & more]] (split-leading args)]
+    (and (= "clone" sub)
+         (boolean (some #(str/starts-with? (str/lower-case %) "core.sshcommand=")
+                        (clone-config-values more))))))
+
 ;; Environment
 
 (def non-interactive
@@ -210,10 +300,11 @@
 
 (defn- effective
   "The value the variable named k has for the call: the caller's
-   :extra-env value when it sets k, else env's, nil when blank."
-  [k given env]
+   :extra-env value when it sets k, else env's, nil when blank or when
+   the call removes k, one of the names in the set unset."
+  [k given env unset]
   (let [v (if (contains? given k) (get given k) (get env k))]
-    (when-not (str/blank? v) v)))
+    (when-not (or (unset k) (str/blank? v)) v)))
 
 (defn- ssh-configured?
   "Whether a config git reads for args sets core.sshCommand, asked
@@ -233,9 +324,10 @@
    stdout goes to a file and the stderr ones when stderr is inherited,
    which briko.process refuses there), with :extra-env the
    variables of `non-interactive` under the caller's, GIT_SSH_COMMAND
-   set to `batch-ssh` where the user chose no ssh command, and
-   SSH_ASKPASS added to :unset-env unless the caller sets it. A variable
-   in the caller's :unset-env is not added."
+   set to `batch-ssh` where the user chose no ssh command, in a config
+   value of `git clone` included, and SSH_ASKPASS added to :unset-env
+   unless the caller sets it. A variable in the caller's :unset-env is
+   not added and chooses no ssh command."
   [args opts]
   (let [env (:env opts)
         given (:extra-env opts {})
@@ -246,8 +338,9 @@
                      (dissoc opts :env))
         vars (apply dissoc (merge non-interactive given) unset)
         vars (if (or (unset "GIT_SSH_COMMAND")
-                     (effective "GIT_SSH_COMMAND" given env)
-                     (effective "GIT_SSH" given env)
+                     (effective "GIT_SSH_COMMAND" given env unset)
+                     (effective "GIT_SSH" given env unset)
+                     (clone-sets-ssh-command? args)
                      (ssh-configured? args popts vars))
                vars
                (assoc vars "GIT_SSH_COMMAND" batch-ssh))]
