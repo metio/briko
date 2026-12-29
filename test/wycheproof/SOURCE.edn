@@ -1,0 +1,11 @@
+;; SPDX-FileCopyrightText: The briko Authors
+;; SPDX-License-Identifier: 0BSD
+;;
+;; Where the Wycheproof vectors come from. briko.composite-differential-test
+;; checks each file against its :sha256, so a changed file fails the suite.
+{:repository "https://github.com/C2SP/wycheproof"
+ :directory "testvectors_v1"
+ :commit "cb2308fa39a7451e03405ef4796d62dc9924d82d"
+ :files {"ecdsa_secp384r1_sha384_test.json" {:sha256 "8a5b3ae1760975143414811f13588c24d951d9d8c904195087ba327591dfe9cc"}
+         "ecdh_secp384r1_test.json" {:sha256 "25a9c41573dbea97c5b4be2dd00369fa68dc37ac8f41807d8e16226d188ec6a7"}}
+ :fetched "2026-12-29"}

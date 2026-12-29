@@ -14,4 +14,5 @@ juxt = "juxt"
 [default.extend-identifiers]
 
 [files]
-extend-exclude = ["LICENSES/"]
+# the vendored vectors hold base64 and hex
+extend-exclude = ["LICENSES/", "test/wycheproof/*.json"]
