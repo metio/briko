@@ -24,20 +24,29 @@
           :depends [verify:jvm verify:bb]}
   verify:jvm {:doc "Run the verification harness on the JVM (kaocha); arguments go to kaocha"
               :task (apply shell "clojure -M:verify" *command-line-args*)}
+  ;; The tasks below resolve their :extra-deps when they run, and babashka adds
+  ;; the Clojure version its binary was built with unless a task names one.
+  ;; Naming the version of deps.edn keeps that resolution within what
+  ;; `clojure -P -M:verify` has cached. babashka drops the Clojure jar from its
+  ;; classpath, so the pin changes nothing at run time. briko.bb-tasks-test
+  ;; holds the coordinates of every task to those of deps.edn.
   verify:bb {:doc "Run the verification harness under babashka; arguments name namespaces to run"
              :extra-paths ["test" "dev/verify/src" "dev/verify/test"]
-             :extra-deps {io.github.metio/pruvo {:git/tag "2026.12.5232751"
+             :extra-deps {org.clojure/clojure {:mvn/version "1.12.7"}
+                          io.github.metio/pruvo {:git/tag "2026.12.5232751"
                                                  :git/sha "745d1fd5b6d439eebb7bd2e9524632b405a24811"}}
              :requires ([briko.test-runner :as runner])
              :task (runner/run "dev/verify/test" *command-line-args*)}
   verify:record {:doc "Record the harness's verdict rows anew into dev/verify/rows; arguments name the parts"
                  :extra-paths ["dev/verify/src"]
-                 :extra-deps {io.github.metio/pruvo {:git/tag "2026.12.5232751"
+                 :extra-deps {org.clojure/clojure {:mvn/version "1.12.7"}
+                              io.github.metio/pruvo {:git/tag "2026.12.5232751"
                                                      :git/sha "745d1fd5b6d439eebb7bd2e9524632b405a24811"}}
                  :task (apply (requiring-resolve 'briko.verify.record/-main) *command-line-args*)}
   pruvo {:doc "The pruvo command line over the harness, such as `bb pruvo recall dev/verify/registry.edn`"
          :extra-paths ["dev/verify/src"]
-         :extra-deps {io.github.metio/pruvo {:git/tag "2026.12.5232751"
+         :extra-deps {org.clojure/clojure {:mvn/version "1.12.7"}
+                      io.github.metio/pruvo {:git/tag "2026.12.5232751"
                                              :git/sha "745d1fd5b6d439eebb7bd2e9524632b405a24811"}}
          :task (apply (requiring-resolve 'pruvo.cli/-main) *command-line-args*)}
   vuln {:doc "Dependency CVE scan (clj-watson; needs GITHUB_TOKEN)"
