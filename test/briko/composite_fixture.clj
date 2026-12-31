@@ -94,12 +94,23 @@
       (and (zero? (long (:exit r))) (str/includes? (:out r) "ML-DSA-87")))))
 
 (defn backends
-  "The ML-DSA backends this runtime can run: BouncyCastle on the JVM, and
-   openssl wherever it has ML-DSA-87."
+  "The ML-DSA backends this runtime can sign with: BouncyCastle on the
+   JVM, and openssl wherever it has ML-DSA-87."
   []
   (cond-> []
     (not babashka?) (conj :bouncycastle)
     @openssl-ml-dsa-87? (conj :openssl)))
+
+(defn verify-backends
+  "The ML-DSA backends this runtime can verify with: those of `backends`
+   and the pure one, which runs everywhere."
+  []
+  (conj (backends) :pure))
+
+(defn backend-ns
+  "The namespace of backend, as a string."
+  [backend]
+  (str "briko.composite." (case backend :bouncycastle "bc" (name backend))))
 
 (defn opts
   "The options naming backend."
@@ -151,6 +162,11 @@
      ["(1,1), off the curve" (unhex (str "04" (subs zeros 1) "1" (subs zeros 1) "1"))]]))
 
 (def scheme composite/mldsa87-ecdsa-p384-sha512)
+
+(defn each-verify-backend
+  "Calls (f backend) for every backend of `verify-backends`."
+  [f]
+  (doseq [b (verify-backends)] (f b)))
 
 (defn each-backend
   "Calls (f backend) for every backend of `backends`. Where there is none,

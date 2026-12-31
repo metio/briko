@@ -1,0 +1,31 @@
+;; SPDX-FileCopyrightText: The briko Authors
+;; SPDX-License-Identifier: 0BSD
+;;
+;; Where the ACVP sigVer vectors come from. briko.ml-dsa-test and
+;; briko.slh-dsa-test check each file against its :sha256, so a changed
+;; vector file fails the suite.
+;;
+;; Each file is one test group of NIST's ACVP-Server internalProjection.json,
+;; changed on 2026-12-21 by the briko Authors: the group's tests were kept
+;; with tcId, testPassed, reason, pk, message, context and signature, and
+;; every other field (sk, additionalRandomness, deferred, hashAlg) dropped:
+;;
+;;   jq '{tgId:5, parameterSet:"ML-DSA-87", signatureInterface:"external", preHash:"pure",
+;;        tests:[.testGroups[]|select(.tgId==5)|.tests[]
+;;               |{tcId,testPassed,reason,pk,message,context,signature}]}'
+;;
+;; and the same with tgId 23 and SLH-DSA-SHA2-256s. Source: the National
+;; Institute of Standards and Technology.
+{:commit "c719d09ba78c58c8a2083f0967c23fafb2e088bc"
+ :fetched "2026-12-21"
+ :files
+ {"ml-dsa-87-sigver.json"
+  {:url "https://raw.githubusercontent.com/usnistgov/ACVP-Server/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigVer-FIPS204/internalProjection.json"
+   :source-sha256 "4854f7925098fab1a5d934ad9d18c7173588257fded326749977630d5fe9173a"
+   :tgId 5
+   :sha256 "6db75fd9ab2e54a3cec48c265f4bb6cead42544e5184ed56409429f9da0acdea"}
+  "slh-dsa-sha2-256s-sigver.json"
+  {:url "https://raw.githubusercontent.com/usnistgov/ACVP-Server/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-sigVer-FIPS205/internalProjection.json"
+   :source-sha256 "fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0"
+   :tgId 23
+   :sha256 "b808a2fa82193f5424e2edca834bbc4ff3b6e84087b2e76d01bdaa65491bc75f"}}}

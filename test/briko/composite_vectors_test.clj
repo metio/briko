@@ -28,7 +28,7 @@
     (is (= "COMPSIG-MLDSA87-ECDSA-P384-SHA512" (:label scheme)))))
 
 (deftest the-rfc-signatures-verify
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk m ctx s sWithContext]} @fx/p384
            o (fx/opts backend)]
@@ -40,7 +40,7 @@
              "the context given as a string is its UTF-8 bytes"))))))
 
 (deftest a-signature-does-not-verify-under-another-context
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk m ctx s sWithContext]} @fx/p384
            o (fx/opts backend)]
@@ -52,7 +52,7 @@
              "a context of one zero byte is not the empty context"))))))
 
 (deftest a-changed-message-key-or-signature-does-not-verify
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk m ctx sWithContext]} @fx/p384
            o (fx/opts backend)
@@ -69,7 +69,7 @@
          (is (false? (composite/verify scheme (fx/flip pk 2592) ctx m sig o)) "a P-384 point that is not uncompressed"))))))
 
 (deftest a-truncated-or-extended-signature-does-not-verify
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk m ctx sWithContext]} @fx/p384
            o (fx/opts backend)
@@ -83,7 +83,7 @@
          (is (false? (composite/verify scheme pk ctx m (byte-array 0) o)) "an empty signature"))))))
 
 (deftest swapped-halves-do-not-verify
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk m ctx s sWithContext]} @fx/p384
            o (fx/opts backend)
@@ -100,7 +100,7 @@
              "the public key halves swapped"))))))
 
 (deftest signatures-of-other-rfc-rows-do-not-verify
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk m ctx]} @fx/p384
            o (fx/opts backend)]
@@ -118,11 +118,10 @@
                "its own key and signature do not verify as id-MLDSA87-ECDSA-P384-SHA512")))))))
 
 (deftest the-label-is-the-ml-dsa-context-string
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk m ctx sWithContext]} @fx/p384
-           verify-mldsa @(requiring-resolve (symbol (str "briko.composite." (if (= :openssl backend) "openssl" "bc"))
-                                                    "verify"))
+           verify-mldsa @(requiring-resolve (symbol (fx/backend-ns backend) "verify"))
            m' (composite/message-representative scheme ctx m)
            label (.getBytes ^String (:label scheme) StandardCharsets/US_ASCII)
            mldsa-pk (fx/part pk 0 2592)
@@ -143,7 +142,7 @@
 (deftest the-self-signed-certificate-verifies
   ;; RFC 10073 Appendix E, test 2: the certificate is signed by its own
   ;; key with an empty context string.
-  (fx/each-backend
+  (fx/each-verify-backend
    (fn [backend]
      (let [{:keys [pk x5c]} @fx/p384
            ^bytes cert x5c
@@ -195,10 +194,10 @@
 
 (deftest the-backends-verify-each-others-signatures
   (let [bs (fx/backends)]
-    (if (< (count bs) 2)
-      (is (<= (count bs) 1) "only one backend here, so there is nothing to cross")
+    (if (empty? bs)
+      (is (empty? bs) "no backend here signs, so there is nothing to cross")
       (let [{:keys [pk sk m ctx]} @fx/p384]
-        (doseq [signer bs verifier bs]
+        (doseq [signer bs verifier (fx/verify-backends)]
           (is (true? (composite/verify scheme pk ctx m (composite/sign scheme sk ctx m (fx/opts signer))
                                        (fx/opts verifier)))
               (str (name signer) " signs, " (name verifier) " verifies")))))))

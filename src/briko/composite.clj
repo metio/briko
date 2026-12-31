@@ -30,8 +30,8 @@
    A signature counts only when both halves verify. `verify` fails
    closed: bytes in, a boolean out, false for every malformed input. It
    throws only for an unknown backend, for an openssl that cannot be
-   started or overruns its deadline, and for an internal error of
-   libcrypto, which say nothing about the signature.
+   started, overruns its deadline or cannot run pkeyutl -rawin, and for
+   an internal error of libcrypto, which say nothing about the signature.
 
    The two halves run on separate implementations, so a defect in one
    library cannot forge both. Signing and key generation of the ECDSA
@@ -52,8 +52,12 @@
      :bouncycastle  BouncyCastle's lightweight API, on the JVM and in a
                     native image (briko.composite.bc); the caller declares
                     org.bouncycastle/bcprov-jdk18on
-     :openssl       the openssl program, 3.5 or later, for babashka, which
-                    cannot load BouncyCastle (briko.composite.openssl)
+     :openssl       the openssl program, 3.5 or later, which babashka
+                    signs with, as it cannot load BouncyCastle
+                    (briko.composite.openssl)
+     :pure          ML-DSA-87 verification in Clojure alone, which
+                    babashka verifies with; it refuses to sign or derive
+                    keys (briko.composite.pure, on briko.ml-dsa)
 
    Each backend is reached through requiring-resolve, so loading this
    namespace never touches BouncyCastle. A native image must require
@@ -442,13 +446,21 @@
 
 (def ^:private backends
   {:bouncycastle "briko.composite.bc"
-   :openssl "briko.composite.openssl"})
+   :openssl "briko.composite.openssl"
+   :pure "briko.composite.pure"})
 
 (defn default-backend
-  "The ML-DSA backend of this runtime: :openssl under babashka, which
-   cannot load BouncyCastle, and :bouncycastle everywhere else."
-  []
-  (if (System/getProperty "babashka.version") :openssl :bouncycastle))
+  "The ML-DSA backend of this runtime for `operation`, :verify or :sign
+   (key generation and public-key derivation count as :sign), :verify
+   when not given. On the JVM both are :bouncycastle. babashka cannot
+   load BouncyCastle: it verifies with :pure, so no outside program
+   decides a verdict, and signs with :openssl."
+  ([] (default-backend :verify))
+  ([operation]
+   (cond
+     (not (System/getProperty "babashka.version")) :bouncycastle
+     (= :verify operation) :pure
+     :else :openssl)))
 
 (defn- backend-fn
   "The function named f of backend, loaded on first use."
@@ -474,9 +486,9 @@
         (catch Throwable _ {:verifier :jdk :reason :not-loaded})))))
 
 (defn- options
-  "The backend, random source and classical verifier choice of opts, after
-   refusing unknown keys."
-  [opts]
+  "The backend, random source and classical verifier choice of opts for
+   `operation`, :verify or :sign, after refusing unknown keys."
+  [opts operation]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-input "the options must be a map" {}))
   (let [unknown (remove #{:backend :random :classical} (keys opts))]
@@ -488,7 +500,7 @@
       (refuse! ::invalid-input ":random must be a java.security.SecureRandom" {:option :random}))
     (when-not (contains? #{:auto :jdk} classical)
       (refuse! ::invalid-input ":classical must be :auto or :jdk" {:option :classical}))
-    {:backend (get opts :backend (default-backend))
+    {:backend (get opts :backend (default-backend operation))
      :classical classical
      :random (or random (SecureRandom.))}))
 
@@ -502,12 +514,10 @@
    (:not-loaded), and for the reasons of its `selection`."
   ([] (classical-verifier nil))
   ([opts]
-   (let [{:keys [classical]} (options opts)]
+   (let [{:keys [classical]} (options opts :verify)]
      (cond
        (= :jdk classical) {:verifier :jdk :reason :requested}
        (= :openssl (:backend opts)) {:verifier :jdk :reason :backend-openssl}
-       ;; openssl is the default backend under babashka alone, where this
-       ;; answers the JDK too
        :else @libcrypto-selection))))
 
 ;; The message representative
@@ -588,13 +598,13 @@
 (defn public-key
   "The composite public key of `private-key`, the RFC 10073 encoding of a
    private key of `scheme`, derived through the ML-DSA backend. `opts`
-   may name the :backend (default `default-backend`); :classical is
-   accepted and has no effect. Refuses with ::invalid-key a private key
+   may name the :backend (default `(default-backend :sign)`); :classical
+   is accepted and has no effect. Refuses with ::invalid-key a private key
    that is not one of the scheme."
   (^bytes [scheme private-key] (public-key scheme private-key nil))
   (^bytes [scheme private-key opts]
    (check-scheme! scheme)
-   (let [{:keys [backend]} (options opts)
+   (let [{:keys [backend]} (options opts :sign)
          [seed classical scalar] (split-private-key scheme private-key)]
      (try
        (derive-public-key scheme backend seed scalar)
@@ -605,13 +615,13 @@
    both RFC 10073 encodings. Both halves are generated together, from
    fresh randomness, for this composite only: the ML-DSA seed is 32 bytes
    of the random source and the P-384 key comes from the JDK. `opts` may
-   name the :backend that expands the seed (default `default-backend`)
+   name the :backend that expands the seed (default `(default-backend :sign)`)
    and the :random source (a fresh SecureRandom); :classical is accepted
    and has no effect."
   ([scheme] (generate-key scheme nil))
   ([scheme opts]
    (check-scheme! scheme)
-   (let [{:keys [backend ^SecureRandom random]} (options opts)
+   (let [{:keys [backend ^SecureRandom random]} (options opts :sign)
          seed (byte-array (int (get-in scheme [:mldsa :seed-bytes])))
          _ (.nextBytes random seed)
          {classical :private-key classical-pk :public-key} ((get-in scheme [:classical :generate]) random)]
@@ -638,16 +648,16 @@
    encoding) over `message` (bytes) under the context string `ctx` (bytes
    or a UTF-8 string, at most 255 bytes).
 
-   `opts` may name the ML-DSA :backend (default `default-backend`) and the
-   :random source of the hedged ML-DSA half and of the ECDSA nonce (a
-   fresh SecureRandom); :classical is accepted and has no effect. Refuses
-   with ::invalid-key a private key that is not one of the scheme, with
-   ::invalid-input a context or message of the wrong type or size, and
-   with ::backend a backend that failed."
+   `opts` may name the ML-DSA :backend (default `(default-backend :sign)`)
+   and the :random source of the hedged ML-DSA half and of the ECDSA nonce
+   (a fresh SecureRandom); :classical is accepted and has no effect.
+   Refuses with ::invalid-key a private key that is not one of the scheme,
+   with ::invalid-input a context or message of the wrong type or size,
+   and with ::backend a backend that failed."
   (^bytes [scheme private-key ctx message] (sign scheme private-key ctx message nil))
   (^bytes [scheme private-key ctx message opts]
    (check-scheme! scheme)
-   (let [{:keys [backend random]} (options opts)
+   (let [{:keys [backend random]} (options opts :sign)
          ctx (check-context! ctx)
          _ (check-message! message)
          m' (representative scheme ctx message)
@@ -666,15 +676,16 @@
    context string `ctx` (bytes or a UTF-8 string, at most 255 bytes):
    true only when both the ML-DSA-87 and the classical half verify.
    Every malformed input answers false. `opts` may name the ML-DSA
-   :backend (default `default-backend`) and the :classical verifier:
-   :auto (the default) is libcrypto where `classical-verifier` selects it,
-   :jdk always the JDK. Throws a ::backend refusal when libcrypto, once
+   :backend (default `(default-backend :verify)`) and the :classical
+   verifier: :auto (the default) is libcrypto where `classical-verifier`
+   selects it, :jdk always the JDK. Throws a ::backend refusal for an
+   openssl that cannot check signatures, and when libcrypto, once
    selected, fails internally, which says nothing about the signature."
   ([scheme public-key ctx message signature]
    (verify scheme public-key ctx message signature nil))
   ([scheme public-key ctx message signature opts]
    (check-scheme! scheme)
-   (let [{:keys [backend]} (options opts)
+   (let [{:keys [backend]} (options opts :verify)
          [min-sig max-sig] (:signature-bytes scheme)
          ctx (context-bytes ctx)]
      (boolean
