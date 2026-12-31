@@ -66,7 +66,7 @@
           (== 10 (aget buf i)) i
           :else (recur (inc i)))))
 
-(defn- line-reader
+(defn line-reader
   "A function returning the next line of `port` on each call: the line's
    bytes without its line feed (and a carriage return before it),
    ::too-long for a line of more than `limit` bytes, or nil once the
@@ -107,7 +107,7 @@
                 (vswap! state assoc :start 0 :end n))
               (recur skipping?))))))))
 
-(defn- too-long-answer
+(defn too-long-answer
   "The -32700 answer to a line longer than `limit` bytes, with a null
    id, naming the rule too-large."
   [^long limit]
@@ -116,12 +116,12 @@
            :message (format "parse error: the input is larger than %d bytes" limit)
            :data {:rule "too-large"}}})
 
-(defn- error-answer
+(defn error-answer
   "A JSON-RPC error response for `id` with `code` and `message`."
   [id code message data]
   {:jsonrpc "2.0" :id id :error (cond-> {:code code :message message} data (assoc :data data))})
 
-(defn- outcome-answer
+(defn outcome-answer
   "The response a request's briko.mcp.inflight outcome `o` writes for
    `id`, or nil when it writes none: a cancelled request is answered
    nothing, as the specification asks."
@@ -138,7 +138,7 @@
   [pending]
   (into {} (remove (comp realized? val)) pending))
 
-(defn- await-outcomes
+(defn await-outcomes
   "Waits until every outcome promise in the map `pending` is delivered or
    `ms` milliseconds passed on the monotonic reading of clock `c`, which
    a step of the wall clock does not move. Returns the entries still

@@ -70,6 +70,19 @@
    request, which is refused with ::on-line-failed; the exception is not
    kept, since it may quote the line. Only a 2xx answer is read as lines;
    any other status comes back with its body as text, as with :as :text.
+   Malformed UTF-8 in a line is replaced, or with {:on-malformed :refuse}
+   the request is refused with ::malformed-line at that line.
+
+   :on-response is a function called with {:status :headers :url} of the
+   final answer, after every redirect and before any of its body is read,
+   on the thread that called `request`, in every body mode. It sees the
+   headers as the server sent them, Content-Encoding included. It returns
+   nil, or {:max-bytes n} to lower :max-bytes for this body, so a caller
+   that admits a long stream can still hold an error answer to a small
+   one; a larger n changes nothing. A function that throws or returns
+   anything else closes the body unread and the request is refused with
+   ::on-response-failed; the exception is not kept, since it may quote a
+   header.
 
    :idle-timeout-ms bounds the silence of a transfer in every body mode:
    each hop must receive its response headers within it, and the body
@@ -140,6 +153,7 @@
             [briko.compress :as compress]
             [briko.fs :as bfs]
             [briko.net :as net]
+            [briko.utf8 :as utf8]
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException InputStream OutputStream)
            (java.net InetAddress InetSocketAddress ProxySelector ServerSocket Socket URI URLEncoder)
@@ -152,6 +166,7 @@
            (java.security KeyStore)
            (java.security.cert CertificateFactory)
            (java.time Duration)
+           (java.util Arrays)
            (java.util.concurrent Semaphore TimeUnit)
            (java.util.concurrent.atomic AtomicLong)
            (javax.net.ssl SSLContext TrustManagerFactory)))
@@ -179,7 +194,11 @@
      its line end: 1 MiB.
    - :on-long-line, with :as :lines, what a longer line does: :refuse,
      or :truncate to cut it to :max-line-bytes.
+   - :on-malformed, with :as :lines, what a line that is not valid UTF-8
+     does: :replace its malformed bytes, or :refuse.
    - :max-lines, with :as :lines, the most lines to read: none.
+   - :on-response, a function called with the status, headers and URL of
+     the final answer before its body is read: none.
    - :idle-timeout-ms, the longest wait for the response headers and
      between two reads of the body that deliver bytes: none.
    - :connect-timeout-ms, the longest wait for a connection: 10 s.
@@ -222,7 +241,9 @@
    :on-line nil
    :max-line-bytes 1048576
    :on-long-line :refuse
+   :on-malformed :replace
    :max-lines nil
+   :on-response nil
    :idle-timeout-ms nil
    :transport nil
    :clock nil
@@ -235,7 +256,8 @@
   #{::invalid-options ::invalid-url ::insecure-url ::invalid-header ::invalid-trust
     ::connect-failed ::connect-timeout ::tls-failed ::timeout ::too-large
     ::too-many-redirects ::redirect-refused ::file-failed ::failed ::interrupted
-    ::idle-timeout ::line-too-long ::on-line-failed ::bad-encoding ::address-refused})
+    ::idle-timeout ::line-too-long ::on-line-failed ::bad-encoding ::address-refused
+    ::malformed-line ::on-response-failed})
 
 (defn- refuse!
   "Throws an ex-info with message whose data is data with :type type,
@@ -466,6 +488,8 @@
    :on-line [(fn [f] (or (nil? f) (ifn? f))) "nil or a function"]
    :max-line-bytes [(partial pos-int-below? (- Integer/MAX_VALUE 8)) "a positive int"]
    :on-long-line [#{:refuse :truncate} "one of :refuse and :truncate"]
+   :on-malformed [#{:replace :refuse} "one of :replace and :refuse"]
+   :on-response [(fn [f] (or (nil? f) (ifn? f))) "nil or a function"]
    :max-lines [(fn [n] (or (nil? n) (pos-int-below? Long/MAX_VALUE n))) "nil or a positive int"]
    :idle-timeout-ms [(fn [n] (or (nil? n) (pos-int-below? Integer/MAX_VALUE n))) "nil or a positive int"]
    :transport [(fn [t] (or (nil? t) (protocol/implements? Transport t))) "nil or a briko.http/Transport"]
@@ -475,7 +499,7 @@
    :resolver [(fn [r] (or (nil? r) (protocol/implements? net/Resolver r))) "nil or a briko.net/Resolver"]})
 
 (def ^:private line-options
-  #{:on-line :max-line-bytes :on-long-line :max-lines})
+  #{:on-line :max-line-bytes :on-long-line :on-malformed :max-lines})
 
 (defn- options
   "opts merged over `defaults` for a request with method, refusing with
@@ -980,8 +1004,8 @@
    at most one byte over max-line-bytes, room for the \r of a line end,
    so a line without end never grows past the bound. Returns {:end :eof},
    {:end :max-lines}, {:stopped true}, {:too-large true}, {:line-too-long
-   true}, {:handler-error true} or {:error e}."
-  [^InputStream in {:keys [max-bytes max-line-bytes max-lines on-long-line]}
+   true}, {:malformed-line true}, {:handler-error true} or {:error e}."
+  [^InputStream in {:keys [max-bytes max-line-bytes max-lines on-long-line on-malformed]}
    {:keys [progress ^AtomicLong lines ^AtomicLong shortened emit!]}]
   (let [truncate? (= :truncate on-long-line)
         max-line (long max-line-bytes)
@@ -989,6 +1013,11 @@
         line (ByteArrayOutputStream.)
         over (volatile! false)
         chunk (byte-array 65536)
+        text (fn [^bytes b ^long n]
+               (if (= :refuse on-malformed)
+                 (or (utf8/decode (Arrays/copyOf b (int n)))
+                     (throw (line-failure ::malformed-line)))
+                 (String. b 0 (int n) StandardCharsets/UTF_8)))
         finish! (fn [terminated?]
                   (let [b (.toByteArray line)
                         n (alength b)
@@ -996,10 +1025,10 @@
                     (.reset line)
                     (vreset! over false)
                     (if (<= n max-line)
-                      (emit! (String. b 0 (int n) StandardCharsets/UTF_8))
+                      (emit! (text b n))
                       (if truncate?
                         (do (.incrementAndGet shortened)
-                            (emit! (String. b 0 (int (utf8-cut b max-line)) StandardCharsets/UTF_8)))
+                            (emit! (text b (utf8-cut b max-line))))
                         (throw (line-failure ::line-too-long))))))
         append! (fn [^long start ^long end]
                   (let [amount (- end start)
@@ -1042,6 +1071,7 @@
           (cond
             (::handler-error d) {:handler-error true}
             (::line-too-long d) {:line-too-long true}
+            (::malformed-line d) {:malformed-line true}
             :else {:error e})))
       (catch Exception e {:error e}))))
 
@@ -1109,6 +1139,9 @@
       (:line-too-long result)
       (refuse! ::line-too-long (format "line %d is longer than %d bytes" (inc (.get lines)) max-line-bytes)
                {:url (redacted uri) :limit max-line-bytes :line (inc (.get lines))})
+      (:malformed-line result)
+      (refuse! ::malformed-line (format "line %d is not valid UTF-8" (inc (.get lines)))
+               {:url (redacted uri) :line (inc (.get lines))})
       (:handler-error result)
       (refuse! ::on-line-failed (format "the :on-line function threw at line %d; the request was stopped"
                                         (inc (.get lines)))
@@ -1426,6 +1459,29 @@
         port (if (pos? (.getPort uri)) (.getPort uri) 443)]
     {:host (net/address-text (first addresses)) :port port}))
 
+(defn- announce!
+  "Hands the status, headers and url of resp, the final answer from uri,
+   to the :on-response of opts and returns opts with the :max-bytes that
+   answer lowered. Closes the body and refuses when the function throws
+   or returns anything but nil or {:max-bytes n}."
+  [resp ^URI uri {:keys [on-response max-bytes] :as opts}]
+  (if-not on-response
+    opts
+    (let [answer (try (on-response {:status (:status resp) :headers (:headers resp) :url (str uri)})
+                      ;; the exception may quote a header, so only the fact
+                      ;; that it was thrown travels on
+                      #_{:splint/disable [lint/catch-throwable]}
+                      (catch Throwable _ ::failed))
+          limit (when (map? answer) (:max-bytes answer))]
+      (cond
+        (nil? answer) opts
+        (and (map? answer) (= 1 (count answer)) (pos-int-below? Long/MAX_VALUE limit))
+        (assoc opts :max-bytes (min (long limit) (long max-bytes)))
+        :else (do (close-quietly (:body resp))
+                  (refuse! ::on-response-failed
+                           "the :on-response function threw or returned neither nil nor {:max-bytes n}"
+                           {:url (redacted uri)}))))))
+
 (defn request
   "Sends one HTTP request for method (:get :head :post :put :patch
    :delete :options) to url and returns {:status :headers :body :url}.
@@ -1476,7 +1532,8 @@
                  (refuse! ::too-many-redirects (format "more than %d redirects" max-redirects)
                           {:url (redacted uri) :limit max-redirects}))
                (recur (next-hop uri location hop start-origin opts status) (inc followed)))
-             (let [resp (if (and (:decompress? opts) read?)
+             (let [opts (announce! resp uri opts)
+                   resp (if (and (:decompress? opts) read?)
                           (decoded resp uri (:method hop) opts)
                           resp)
                    answer {:status (:status resp)

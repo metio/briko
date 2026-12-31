@@ -137,3 +137,29 @@
                                      (= 400 status)
                                      (= 200 status)))))]
     (is (true? (:pass? result)) (pr-str (:shrunk result)))))
+
+(deftest an-encoded-header-value-reads-back-as-the-value
+  (let [value (gen/fmap str/join (gen/vector (gen/one-of [gen/string-ascii (gen/elements [" " "ä" "😀" "\n" "\t" "=?base64?" "YQ==" "?="])]) 0 6))
+        result (tc/quick-check 500 (prop/for-all [v value]
+                                     (let [e (mcp/encode-header-value v)]
+                                       (and (= v (mcp/header-value e))
+                                            (some? (re-matches #"[\x21-\x7E]([\x20-\x7E]*[\x21-\x7E])?" e))))))]
+    (is (:pass? result) (pr-str (select-keys result [:seed :fail :shrunk]))))
+  (is (= "get entry" (mcp/encode-header-value "get entry")) "a plain value is sent as it is")
+  (doseq [v ["" " a" "a " "ä" "=?base64?YQ==?="]]
+    (is (str/starts-with? (mcp/encode-header-value v) "=?base64?"))))
+
+(deftest mirrored-headers-pass-the-header-check
+  (let [server (mcp/server {:server-info {:name "t" :version "1"}
+                            :handlers {"tools/call" (fn [_ _] {:content []})
+                                       "resources/read" (fn [_ _] {:contents []})
+                                       "tools/list" (fn [_ _] {:tools []})}})
+        version (first mcp/modern-versions)]
+    (doseq [[method params] {"tools/call" {"name" "größe "} "resources/read" {"uri" "x://a b"} "tools/list" {}}
+            :let [msg {"jsonrpc" "2.0" "id" 1 "method" method
+                       "params" (assoc params "_meta" {mcp/meta-protocol-version version mcp/meta-client-capabilities {}})}
+                  headers (update-keys (mcp/mirrored-headers msg) str/lower-case)]]
+      (testing method
+        (is (= 200 (:status (mcp/handle-message server msg {:headers headers}))))
+        (is (= mcp/header-mismatch
+               (get-in (mcp/handle-message server msg {:headers (dissoc headers "mcp-method")}) [:response :error :code])))))))

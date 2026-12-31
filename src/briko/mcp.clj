@@ -292,8 +292,41 @@
          (catch IllegalArgumentException _ ::undecodable))
     v))
 
+(defn encode-header-value
+  "The string `v` as the value of a mirrored header, which
+   `header-value` reads back as v: v itself where a header can carry it
+   unchanged, else the Base64 sentinel form of its UTF-8 bytes. That form
+   is used for an empty value, for one with a character outside printable
+   ASCII, for one that begins or ends with a space, which HTTP strips,
+   and for one that looks like the sentinel form itself."
+  [v]
+  (when-not (string? v)
+    (throw (ex-info "a header value is a string" {:type ::invalid-arguments})))
+  (if (and (re-matches #"[\x21-\x7E](?:[\x20-\x7E]*[\x21-\x7E])?" v)
+           (not (str/starts-with? v "=?base64?")))
+    v
+    (str "=?base64?" (.encodeToString (Base64/getEncoder) (.getBytes ^String v StandardCharsets/UTF_8)) "?=")))
+
 (def ^:private named-param
   {"tools/call" "name" "resources/read" "uri" "prompts/get" "name"})
+
+(defn mirrored-headers
+  "The headers a client sends with the modern message `msg` (string
+   keys, as parsed) over Streamable HTTP, a map from name to value:
+   MCP-Protocol-Version from its `_meta`, Mcp-Method, and Mcp-Name for a
+   method that names a tool, a resource or a prompt. A value the message
+   lacks, or holds as anything but a string, gets no header, and the
+   server refuses the message for it. Headers of annotated tool
+   parameters (Mcp-Param) are not among them."
+  [{:strs [method params]}]
+  (let [params (if (map? params) params {})
+        version (get-in params ["_meta" meta-protocol-version])
+        field (named-param method)
+        named (when field (get params field))]
+    (cond-> {}
+      (string? version) (assoc "MCP-Protocol-Version" version)
+      (string? method) (assoc "Mcp-Method" method)
+      (string? named) (assoc "Mcp-Name" (encode-header-value named)))))
 
 (defn- header-text?
   "Whether a header value holds only what RFC 9110 lets a field value
