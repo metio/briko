@@ -30,3 +30,11 @@ path = ["test/acvp/ml-dsa-87-sigver.json", "test/acvp/slh-dsa-sha2-256s-sigver.j
 precedence = "override"
 SPDX-FileCopyrightText = "National Institute of Standards and Technology"
 SPDX-License-Identifier = "NIST-Software"
+
+# P-384 test vectors of Project Wycheproof, from https://github.com/C2SP/wycheproof
+# at commit cb2308f (testvectors_v1); source and SHA-256 in test/wycheproof/SOURCE.edn.
+[[annotations]]
+path = ["test/wycheproof/ecdsa_secp384r1_sha384_test.json", "test/wycheproof/ecdh_secp384r1_test.json"]
+precedence = "override"
+SPDX-FileCopyrightText = "2016-2026 The Wycheproof Authors"
+SPDX-License-Identifier = "Apache-2.0"

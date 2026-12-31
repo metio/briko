@@ -700,11 +700,16 @@
 
 (defn- path-of
   "The path p names, a non-blank string, a Path or a File, or an
-   ::invalid-input refusal naming what."
+   ::invalid-input refusal naming what, also for a name holding NUL or
+   one the platform cannot encode. The refusal never quotes the name."
   ^Path [p what]
   (when-not (or (and (string? p) (not (str/blank? p))) (instance? Path p) (instance? java.io.File p))
     (refuse! ::invalid-input (str what " must be a non-blank string, a Path or a File") {}))
-  (fs/path p))
+  (try
+    (fs/path p)
+    ;; InvalidPathException, which babashka does not expose
+    (catch IllegalArgumentException e
+      (refuse! ::invalid-input (str what " is not a valid path name") {} e))))
 
 (defn permissions
   "The permission string a member with the tar mode bits mode is
@@ -803,8 +808,8 @@
    given, which keeps the narrower mode (see `defaults`).
 
    Refuses as `reduce-entries` does, with ::corrupt for a hard link to no
-   earlier file, with ::invalid-input for an archive that cannot be
-   opened or a dest that is no directory, with ::failed when a directory
+   earlier file, with ::invalid-input for an archive that is not a
+   path, is a directory or cannot be opened, or a dest that is no directory, with ::failed when a directory
    cannot be created, and with briko.fs's refusals,
    :briko.fs/through-symlink among them. A refusal leaves what was unpacked before it: unpack into a new
    directory and remove it when the call throws. Options as
@@ -815,6 +820,8 @@
          on-narrowed (:on-narrowed opts)]
      (when-not (Files/isDirectory (path-of dest "the destination") (make-array LinkOption 0))
        (refuse! ::invalid-input (str "the destination " dest " is no directory") {}))
+     (when (Files/isDirectory source (make-array LinkOption 0))
+       (refuse! ::invalid-input "the archive is a directory" {}))
      (with-open [^InputStream in (try
                                    (Files/newInputStream source (make-array OpenOption 0))
                                    (catch IOException e

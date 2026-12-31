@@ -126,9 +126,14 @@
   {:max-pairs 1000 :max-chars 65536})
 
 (defn- hex-digit
-  "The value of the hex digit c, or -1."
+  "The value of c as an ASCII hex digit (0-9, A-F, a-f), or -1 for any
+   other character."
   ^long [c]
-  (Character/digit (char c) 16))
+  (let [c (long (int (char c)))]
+    (cond (<= 48 c 57) (- c 48)
+          (<= 65 c 70) (- c 55)
+          (<= 97 c 102) (- c 87)
+          :else -1)))
 
 (defn- utf8-bytes
   "The UTF-8 bytes of s, refusing a lone surrogate, which has none, with
@@ -141,8 +146,9 @@
 
 (defn- decode-part
   "The URL-encoded text s decoded: `+` as a space and each `%XX` as the
-   byte XX, the bytes read as strict UTF-8. Refuses a malformed escape,
-   a lone surrogate and bytes that are not UTF-8 with ::malformed."
+   byte XX, XX two ASCII hex digits, the bytes read as strict UTF-8.
+   Refuses a malformed escape, a lone surrogate and bytes that are not
+   UTF-8 with ::malformed."
   [^String s]
   (let [n (count s)
         out (ByteArrayOutputStream. n)]
@@ -154,7 +160,7 @@
             \% (let [hi (if (< (+ i 2) n) (hex-digit (.charAt s (inc i))) -1)
                      lo (if (< (+ i 2) n) (hex-digit (.charAt s (+ i 2))) -1)]
                  (when (or (neg? hi) (neg? lo))
-                   (refuse! ::malformed "the text holds a % that is not followed by two hex digits"))
+                   (refuse! ::malformed "the text holds a % that is not followed by two ASCII hex digits"))
                  (.write out (int (+ (* 16 hi) lo)))
                  (recur (+ i 3)))
             (let [j (long (loop [j i]
@@ -174,8 +180,9 @@
    query string; pass the text after it.
 
    Refuses a text longer than :max-chars or with more than :max-pairs
-   pairs with ::too-large, and a `%` not followed by two hex digits or
-   escapes that decode to bytes which are not UTF-8 with ::malformed.
+   pairs with ::too-large, and a `%` not followed by two ASCII hex
+   digits or escapes that decode to bytes which are not UTF-8 with
+   ::malformed.
    Characters outside ASCII are taken as they are. Options and their
    defaults are in `query-defaults`; other options are refused with
    ::invalid-arguments."

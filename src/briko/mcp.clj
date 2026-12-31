@@ -468,21 +468,27 @@
    number that must exceed the last one sent for the request; `opts`:
    :total, a number, and :message, a string. Returns whether it was
    sent: never without a token, for a progress that does not increase,
-   or once the request is cancelled."
+   or once the request is cancelled. Several threads of one request may
+   call it: the request's check, send and record run under one lock, so
+   the values sent stay strictly increasing."
   ([request progress] (progress! request progress nil))
   ([request progress {:keys [total message]}]
    (let [token (get (:meta request) "progressToken")
          last-sent (::progress request)]
      (when-not (and (number? progress) (or (nil? total) (number? total)) (or (nil? message) (string? message)))
        (throw (ex-info "progress! takes a number, and a number :total and string :message" {:type ::invalid-arguments})))
-     (boolean
-      (and (or (string? token) (integer? token))
-           (or (nil? last-sent) (nil? @last-sent) (< (double @last-sent) (double progress)))
-           (notify! request "notifications/progress"
-                    (cond-> {:progressToken token :progress progress}
-                      total (assoc :total total)
-                      message (assoc :message message)))
-           (do (when last-sent (vreset! last-sent progress)) true))))))
+     (letfn [(send! []
+               (boolean
+                (and (or (string? token) (integer? token))
+                     (or (nil? last-sent) (nil? @last-sent) (< (double @last-sent) (double progress)))
+                     (notify! request "notifications/progress"
+                              (cond-> {:progressToken token :progress progress}
+                                total (assoc :total total)
+                                message (assoc :message message)))
+                     (do (when last-sent (vreset! last-sent progress)) true))))]
+       ;; Held across the send as well: a claim alone would keep the
+       ;; record increasing while two sends cross on the wire.
+       (if last-sent (locking last-sent (send!)) (send!))))))
 
 (defn- valid-id?
   "Whether `id` is an id a request may carry: a string or an integer."

@@ -40,11 +40,14 @@
 (def ^:private sources
   (gen/map non-blank (gen/vector-distinct-by inventory/id record {:max-elements 6}) {:max-elements 4}))
 
+(def ^:private header-line
+  (gen/let [line (gen/one-of [(gen/return "")
+                              (gen/fmap #(str ";" (str/replace % #"[\r\n]" "")) gen/string)])
+            end (gen/elements ["\n" "\r\n" "\r"])]
+    (str line end)))
+
 (def ^:private header
-  (gen/fmap (partial str/join "\n")
-            (gen/vector (gen/one-of [(gen/return "")
-                                     (gen/fmap #(str ";" (str/replace % #"[\r\n]" "")) gen/string)])
-                        0 4)))
+  (gen/fmap str/join (gen/vector header-line 0 4)))
 
 (defn- sorted-sources
   [sources]

@@ -243,10 +243,19 @@
            ;; follows serve's return: not an answer decided while serve
            ;; closed, nor a notification of a handler that ignores its
            ;; cancellation.
-           write! (fn [msg]
-                    (let [line (mcp/write-response msg)]
-                      (locking lock
-                        (when-not @closed? (write-line port line) true))))
+           write-line! (fn [line]
+                         (locking lock
+                           (when-not @closed? (write-line port line) true)))
+           write! (fn [msg] (write-line! (mcp/write-response msg)))
+           ;; The emit of one request: it serialises outside the lock and
+           ;; checks open? under it, so a notification either lands before
+           ;; the answer, which closes open? under the same lock first, or
+           ;; is reported unsent.
+           request-emit (fn [open?]
+                          (fn [m]
+                            (let [line (mcp/write-response m)]
+                              (locking lock (and @open? (write-line! line))))))
+           close-emit! (fn [open?] (locking lock (vreset! open? false)))
            ;; Request key -> outcome promise of the requests started here.
            ;; briko.mcp.inflight frees a key before :on-outcome writes the
            ;; answer and delivers the promise after it, so a delivered
@@ -266,15 +275,17 @@
                  (when (and hub (nil? @channel) (= :request kind) (= "initialize" method))
                    (vreset! channel (open-channel! hub sid write!)))
                  (if (or (nil? inflight) (not= :request kind))
-                   (when-let [response (:response (mcp/handle-line server l (opts-for write!)))]
-                     (write! response))
                    (let [open? (volatile! true)
-                         emit (fn [m] (and @open? (write! m)))
+                         response (:response (mcp/handle-line server l (opts-for (request-emit open?))))]
+                     (close-emit! open?)
+                     (when response (write! response)))
+                   (let [open? (volatile! true)
+                         emit (request-emit open?)
                          started (inflight/start! inflight [sid id]
                                                   (fn [token] (mcp/handle-message server msg (assoc (opts-for emit) :signal token :streams? true)))
                                                   {:method method
                                                    :on-outcome (fn [o]
-                                                                 (vreset! open? false)
+                                                                 (close-emit! open?)
                                                                  (when-let [r (outcome-answer id o)] (write! r)))})]
                      (when-not (keyword? started)
                        (swap! pending #(assoc (unanswered %) [sid id] started)))

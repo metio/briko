@@ -85,17 +85,20 @@
       (let [b (.read in)]
         (cond
           (neg? b) (cond
-                     over? {:too-long true}
+                     (or over? (> n max-bytes)) {:too-long true}
                      (zero? n) {:eof true}
                      :else {:bytes (.toByteArray buffer)})
-          (= 10 b) (if over?
-                     {:too-long true}
-                     (let [bs (.toByteArray buffer)
-                           len (alength bs)]
-                       {:bytes (if (and (pos? len) (= 13 (aget bs (dec len))))
-                                 (java.util.Arrays/copyOf bs (int (dec len)))
-                                 bs)}))
-          (>= n max-bytes) (recur (inc n) true)
+          (= 10 b) (let [bs (.toByteArray buffer)
+                         len (alength bs)
+                         bs (if (and (pos? len) (= 13 (aget bs (dec len))))
+                              (java.util.Arrays/copyOf bs (int (dec len)))
+                              bs)]
+                     (if (or over? (> (alength ^bytes bs) max-bytes))
+                       {:too-long true}
+                       {:bytes bs}))
+          ;; one byte past the limit is kept, as it may be the carriage
+          ;; return of a CRLF line break
+          (> n max-bytes) (recur (inc n) true)
           :else (do (.write buffer (int b)) (recur (inc n) over?)))))))
 
 (defn- stty

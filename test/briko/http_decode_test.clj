@@ -100,6 +100,8 @@
 (deftest bodies-that-do-not-decode-are-refused
   (doseq [[label response] [["not gzip" {:headers {"content-encoding" "gzip"} :body "plain text"}]
                             ["not zlib" {:headers {"content-encoding" "deflate"} :body "plain text"}]
+                            ["a zlib preset dictionary" {:headers {"content-encoding" "deflate"}
+                                                         :body (byte-array (map unchecked-byte [0x78 0xBB 0 0 0 1 0x4b 0x04 0 0 0 0]))}]
                             ["cut short" {:headers {"content-encoding" "gzip"}
                                           :body (let [g (gzip (utf-8 (str/join (repeat 500 "abc"))))]
                                                   (Arrays/copyOf g (quot (alength g) 2)))}]

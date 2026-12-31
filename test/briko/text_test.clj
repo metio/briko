@@ -140,7 +140,13 @@
   (is (= ["東京 東京" "東京"] (text/wrap "東京 東京 東京" 9)) "measured in columns")
   (is (= ["a b"] (text/wrap "  a   b  " 10)) "runs of spaces collapse")
   (is (= [""] (text/wrap "" 10)))
-  (is (= ["a" "b"] (text/wrap "a b" 0))))
+  (is (= ["a" "b"] (text/wrap "a b" 0)))
+  (testing "trailing empty lines stay, a final line break ends the last line"
+    (is (= ["a" ""] (text/wrap "a\n\n" 10)))
+    (is (= [""] (text/wrap "\n" 10)))
+    (is (= ["" ""] (text/wrap "\n\n" 10)))
+    (is (= [""] (text/wrap "\r\n" 10)))
+    (is (= ["a"] (text/wrap "a\n" 10)))))
 
 (deftest table-aligns-by-columns
   (is (= ["NAME  SIZE"

@@ -28,7 +28,7 @@
   (:require [briko.fs :as bfs]
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream EOFException InputStream IOException)
-           (java.nio.file Files OpenOption Path)
+           (java.nio.file Files LinkOption OpenOption Path)
            (java.util Arrays)
            (java.util.zip GZIPInputStream Inflater InflaterInputStream)))
 
@@ -177,10 +177,11 @@
    Refuses, on the read that finds it, with ::too-large past :max-bytes
    decoded bytes or past :max-ratio decoded bytes per byte read from in
    (`defaults`, `ratio-grace-bytes`), with ::truncated when in ends inside
-   the compressed data and with ::corrupt when the data does not decode
-   or a checksum does not match. An exception of in itself passes through
-   unchanged. Decoding ends where the compressed data ends; a gzip input
-   may hold several members in a row, which decode one after another.
+   the compressed data and with ::corrupt when the data does not decode,
+   needs a preset dictionary, which no option supplies, or a checksum does
+   not match. An exception of in itself passes through unchanged. Decoding
+   ends where the compressed data ends; a gzip input may hold several
+   members in a row, which decode one after another.
    Options :max-bytes and :max-ratio."
   (^InputStream [in format] (decoding-input in format nil))
   (^InputStream [in format opts]
@@ -207,7 +208,10 @@
                 n)
          guarded (fn [f]
                    (try
-                     (add! (long (f)))
+                     (let [n (long (f))]
+                       (when (and (neg? n) (some-> ^Inflater @inflater .needsDictionary))
+                         (refuse! ::corrupt (str "the data is not valid " (name format) ": it needs a preset dictionary") {}))
+                       (add! n))
                      (catch IOException e
                        (cond
                          (identical? e @failed) (throw e)
@@ -264,6 +268,23 @@
           (bfs/-write! ops channel (if (= n (alength buf)) buf (Arrays/copyOf buf n))))
         (when-not (neg? n) (recur))))))
 
+(defn- source-path
+  "The Path of source, a non-blank string, a Path or a File, or an
+   ::invalid-input refusal, which never quotes it, for anything else, a
+   name holding NUL or one the platform cannot encode, and a directory."
+  ^Path [source]
+  (when-not (or (and (string? source) (not (str/blank? source)))
+                (instance? Path source) (instance? java.io.File source))
+    (refuse! ::invalid-input "the source must be a non-blank string, a Path or a File" {}))
+  (let [^Path path (try
+                     (.toPath (java.io.File. (str source)))
+                     ;; InvalidPathException, which babashka does not expose
+                     (catch IllegalArgumentException e
+                       (refuse! ::invalid-input "the source is not a valid path name" {} e)))]
+    (when (Files/isDirectory path (make-array LinkOption 0))
+      (refuse! ::invalid-input "the source is a directory" {}))
+    path))
+
 (defn decode-file!
   "Decodes the file at the path source as format, one of `formats`, into
    the file at the path target, and returns target's path as a string.
@@ -273,7 +294,7 @@
    bytes behind, and never more than :max-bytes of them are written.
 
    Refuses as `decoding-input` does, with ::invalid-input when source
-   cannot be opened, and with briko.fs's refusals for the write. Options
+   is not a path, is a directory or cannot be opened, and with briko.fs's refusals for the write. Options
    :max-bytes and :max-ratio (`defaults`), and :fsync? and :ops, passed to
    briko.fs/atomic-write!, whose :ops also performs each write of the
    decoded bytes."
@@ -282,11 +303,7 @@
    (let [opts (options opts #{:max-bytes :max-ratio :fsync? :ops})
          _ (check-format! format)
          write-opts (select-keys (merge bfs/defaults opts) [:fsync? :ops])
-         ^Path path (when (or (and (string? source) (not (str/blank? source)))
-                              (instance? Path source) (instance? java.io.File source))
-                      (.toPath (java.io.File. (str source))))]
-     (when-not path
-       (refuse! ::invalid-input "the source must be a non-blank string, a Path or a File" {}))
+         ^Path path (source-path source)]
      (with-open [^InputStream raw (try
                                     (Files/newInputStream path (make-array OpenOption 0))
                                     (catch IOException e

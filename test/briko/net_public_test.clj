@@ -154,7 +154,8 @@
 
 (deftest the-fake-resolver-refuses-a-script-of-the-wrong-shape
   (doseq [script [nil [] {:a ["1.1.1.1"]} {"a" "1.1.1.1"} {"a" ["example.org"]} {"a" ["1.1.1.256"]}
-                  {"a" ["fe80::1%eth0"]}]]
+                  {"a" ["fe80::1%eth0"]}
+                  {"a" ["cafe"]} {"a" ["abc"]} {"a" ["1..2"]} {"a" ["1:2"]} {"a" ["1.2.3.4."]}]]
     (is (= ::net/invalid-arguments (refusal #(fake/resolver script))) (pr-str script)))
   (testing "a function's answer is checked when it is called"
     (let [r (fake/resolver {"a" (constantly ["not-an-address"])})]

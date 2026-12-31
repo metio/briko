@@ -583,13 +583,28 @@
                   (refuse! ::unreadable (str "the input cannot be read: " (or (ex-message e) (str e))) {} e)))]
        (read-bytes bs opts)))))
 
+(defn- path-of
+  "The path path names, a string, a Path or a File, or an ::invalid-input
+   refusal, which never quotes it, for anything else and for a name
+   holding NUL or one the platform cannot encode."
+  ^java.nio.file.Path [path]
+  (when-not (or (string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
+    (refuse! ::invalid-input (str "the path must be a string, a Path or a File, not " (describe path))))
+  (try
+    (fs/path path)
+    ;; InvalidPathException, which babashka does not expose
+    (catch IllegalArgumentException e
+      (refuse! ::invalid-input "the path is not a valid path name" {} e))))
+
 (defn read-file
   "The form the UTF-8 file at path holds, read like `read-string`. Refuses
    anything but a regular file, so a FIFO cannot block the read, and adds
-   the :file to every refusal."
+   the :file to every refusal but ::invalid-input, which refuses a path
+   that is not a string, a Path or a File, or not a valid path name."
   ([path] (read-file path nil))
   ([path opts]
    (let [opts (options opts)
+         path (path-of path)
          file (str path)]
      (try
        (when-not (fs/regular-file? path)

@@ -10,7 +10,8 @@
    records, one record per line, sources sorted by id and records by path,
    so a refetch changes only the lines of what changed upstream. Comment
    and blank lines at the top of the file, such as a licence header, are
-   the header and survive a rewrite.
+   the header and survive a rewrite. A header line ends at \\n, \\r\\n or a
+   lone \\r, where the EDN reader ends a comment, and is written with \\n.
 
    Reading goes through briko.edn: the file is at most :max-bytes long,
    holds no tagged literal and exactly one form, and nests no deeper than
@@ -25,7 +26,8 @@
    stable :type, one of `refusal-types`. A refusal of briko.edn (the
    bounds, UTF-8, tags, syntax, a property name that does not print as
    EDN) or of briko.fs (the write) reaches the caller as it is, with its
-   own :type."
+   own :type. A parent directory `write!` cannot create is refused here,
+   with ::unwritable."
   (:require [babashka.fs :as fs]
             [briko.edn :as edn]
             [briko.fs :as bfs]
@@ -71,7 +73,7 @@
 (def refusal-types
   "Every :type a refusal of this namespace carries."
   #{::invalid-options ::invalid-input ::invalid-shape ::duplicate-id ::missing ::not-a-file
-    ::unreadable ::too-large})
+    ::unreadable ::unwritable ::too-large})
 
 (defn- refuse!
   "Throws an ex-info with message, whose data is data with :type set to
@@ -182,6 +184,12 @@
                {:source source :id twice})))
   sources)
 
+(defn- lines
+  "The lines of text, split where the EDN reader ends a comment: at \\r\\n,
+   \\n or a lone \\r, which str/split-lines does not split at."
+  [text]
+  (str/split text #"\r\n|\r|\n"))
+
 (defn- header-line?
   "Whether line belongs to the header: blank or a comment."
   [line]
@@ -196,7 +204,7 @@
   (when-let [unknown (seq (remove #{:header :sources} (keys inventory)))]
     (refuse! ::invalid-input (str "the inventory holds unknown keys " (pr-str (vec unknown))) {:keys (vec unknown)}))
   (let [{:keys [header sources]} inventory]
-    (when-not (or (nil? header) (and (string? header) (every? header-line? (str/split-lines header))))
+    (when-not (or (nil? header) (and (string? header) (every? header-line? (lines header))))
       (refuse! ::invalid-input "the header must be a string of comment and blank lines" {}))
     (check-sources! sources)
     inventory))
@@ -206,9 +214,8 @@
 (defn- split-header
   "The leading comment and blank lines of text, and the rest."
   [text]
-  (let [lines (str/split-lines text)
-        header (take-while header-line? lines)]
-    [(str/join "\n" header) (str/join "\n" (drop (count header) lines))]))
+  (let [[header body] (split-with header-line? (lines text))]
+    [(str/join "\n" header) (str/join "\n" body)]))
 
 (defn- edn-options
   "The briko.edn read options for an inventory of at most max-bytes."
@@ -247,41 +254,54 @@
     (catch IOException e
       (refuse! ::unreadable (str "the inventory cannot be read: " (or (ex-message e) (str e))) {} e))))
 
+(defn- path-of
+  "The Path path names, a non-blank string, a Path or a File, or an
+   ::invalid-input refusal, which never quotes it, for anything else, a
+   name holding NUL and one the platform cannot encode."
+  ^java.nio.file.Path [path]
+  (when-not (or (non-blank-string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
+    (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
+  (try
+    (fs/path path)
+    ;; InvalidPathException, which babashka does not expose
+    (catch IllegalArgumentException e
+      (refuse! ::invalid-input "the path is not a valid path name" {} e))))
+
 (defn read-file
   "The inventory in the file at path, read like `parse`, with :file added
    to every refusal. Without a file at path, refuses with ::missing, or
    returns {:header \"\" :sources {}} with :missing :empty. A symbolic link
    is followed; one that leads nowhere, and anything but a regular file,
-   is refused with ::not-a-file. Options :max-bytes and :missing (see
-   `defaults`)."
+   is refused with ::not-a-file, and a path that is no string, Path or
+   File, or no valid path name, with ::invalid-input and no :file.
+   Options :max-bytes and :missing (see `defaults`)."
   ([path] (read-file path nil))
   ([path opts]
-   (let [{:keys [max-bytes missing]} (options opts #{:max-bytes :missing})]
-     (when-not (or (non-blank-string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
-       (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
-     (let [file (str path)]
-       (try
-         (cond
-           (not (fs/exists? path {:nofollow-links true}))
-           (if (= :empty missing)
-             {:header "" :sources {}}
-             (refuse! ::missing (str "no inventory at " file) {}))
+   (let [{:keys [max-bytes missing]} (options opts #{:max-bytes :missing})
+         path (path-of path)
+         file (str path)]
+     (try
+       (cond
+         (not (fs/exists? path {:nofollow-links true}))
+         (if (= :empty missing)
+           {:header "" :sources {}}
+           (refuse! ::missing (str "no inventory at " file) {}))
 
-           (not (fs/regular-file? path))
-           (refuse! ::not-a-file (str file " is not a regular file") {})
+         (not (fs/regular-file? path))
+         (refuse! ::not-a-file (str file " is not a regular file") {})
 
-           :else
-           (let [bs (read-bounded path max-bytes)]
-             (when (< (long max-bytes) (alength bs))
-               (refuse! ::too-large (format "the inventory is larger than %d bytes" max-bytes) {:limit max-bytes}))
+         :else
+         (let [bs (read-bounded path max-bytes)]
+           (when (< (long max-bytes) (alength bs))
+             (refuse! ::too-large (format "the inventory is larger than %d bytes" max-bytes) {:limit max-bytes}))
              ;; read-bytes refuses invalid UTF-8 before anything else, so
              ;; the header is split from text that decodes cleanly.
-             (let [text (String. bs StandardCharsets/UTF_8)]
-               (parse* text #(edn/read-bytes bs (edn-options max-bytes %))))))
-         (catch clojure.lang.ExceptionInfo e
-           (if (or (refusal? e) (edn/refusal? e))
-             (throw (ex-info (str file ": " (ex-message e)) (assoc (ex-data e) :file file) e))
-             (throw e))))))))
+           (let [text (String. bs StandardCharsets/UTF_8)]
+             (parse* text #(edn/read-bytes bs (edn-options max-bytes %))))))
+       (catch clojure.lang.ExceptionInfo e
+         (if (or (refusal? e) (edn/refusal? e))
+           (throw (ex-info (str file ": " (ex-message e)) (assoc (ex-data e) :file file) e))
+           (throw e)))))))
 
 ;; Writing
 
@@ -300,14 +320,15 @@
   "The text of an inventory: the header, then sources sorted by id and
    records by path, one per line, every value written by
    briko.edn/write-string, so a hidden code point in a string appears as
-   \\uXXXX. Refuses an inventory `parse` would refuse to read back."
+   \\uXXXX. The header's lines are written with \\n. Refuses an inventory
+   `parse` would refuse to read back."
   [inventory]
   (let [{:keys [header sources]} (check-inventory! inventory)
         body (for [[source records] (sort-by key sources)]
                (str (edn/write-string source) "\n ["
                     (str/join "\n  " (map render-record (sort-by :path records)))
                     "]"))]
-    (str (when-not (str/blank? header) (str (str/trimr header) "\n\n"))
+    (str (when-not (str/blank? header) (str (str/trimr (str/join "\n" (lines header))) "\n\n"))
          "{" (str/join "\n " body) "}\n")))
 
 (defn- same-content?
@@ -322,22 +343,28 @@
   "Writes inventory to path through briko.fs/atomic-write! and returns
    whether the content changed. A file that already holds the same text is
    left alone, and missing parent directories are created. Refuses an
-   inventory `render` refuses, and with ::too-large one whose text is
-   larger than :max-bytes. Options :max-bytes and :fsync? (see
-   `defaults`)."
+   inventory `render` refuses, with ::invalid-input a path that is no
+   valid path name, with ::too-large one whose text is larger than
+   :max-bytes, and with ::unwritable a path whose parent directory cannot
+   be created. A refusal of briko.fs/atomic-write! reaches the caller as
+   it is. Options :max-bytes and :fsync? (see `defaults`)."
   ([path inventory] (write! path inventory nil))
   ([path inventory opts]
    (let [{:keys [max-bytes fsync?]} (options opts #{:max-bytes :fsync?})
-         _ (when-not (or (non-blank-string? path) (instance? java.nio.file.Path path) (instance? java.io.File path))
-             (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
-         target (fs/absolutize (fs/path path))
+         target (fs/absolutize (path-of path))
          bs (.getBytes ^String (render inventory) StandardCharsets/UTF_8)]
      (when (< (long max-bytes) (alength bs))
        (refuse! ::too-large (format "the inventory is larger than %d bytes" max-bytes)
                 {:limit max-bytes :file (str target)}))
      (if (same-content? target bs)
        false
-       (do (fs/create-dirs (fs/parent target))
+       (do (when-let [dir (fs/parent target)]
+             (try
+               (fs/create-dirs dir)
+               (catch IOException e
+                 (refuse! ::unwritable
+                          (str "the directory of " target " cannot be created: " (or (ex-message e) (str e)))
+                          {:file (str target)} e))))
            (bfs/atomic-write! target bs {:fsync? fsync?})
            true)))))
 

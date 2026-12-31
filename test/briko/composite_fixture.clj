@@ -11,7 +11,8 @@
             [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.test :as t])
-  (:import (java.util Arrays Base64)))
+  (:import (java.math BigInteger)
+           (java.util Arrays Base64 HexFormat)))
 
 (def source
   "Where the vectors come from, with their SHA-256."
@@ -60,6 +61,29 @@
   ^bytes [^bytes b from to]
   (Arrays/copyOfRange b (int from) (int to)))
 
+(defn unhex
+  "The bytes of the hex text s."
+  ^bytes [^String s]
+  (.parseHex (HexFormat/of) s))
+
+(def n
+  "The order of the P-384 base point."
+  (BigInteger. (str "ffffffffffffffffffffffffffffffffffffffffffffffff"
+                    "c7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+               16))
+
+(defn der-integer
+  "The DER INTEGER i, of at most 127 octets."
+  ^bytes [^BigInteger i]
+  (let [b (.toByteArray i)]
+    (cat-bytes (byte-array [(byte 2) (byte (alength b))]) b)))
+
+(defn ecdsa-der
+  "The Ecdsa-Sig-Value of r and s in exact DER."
+  ^bytes [r s]
+  (let [body (cat-bytes (der-integer r) (der-integer s))]
+    (cat-bytes (byte-array [(byte 0x30) (byte (alength body))]) body)))
+
 (def babashka?
   (some? (System/getProperty "babashka.version")))
 
@@ -92,6 +116,50 @@
   "The options naming backend."
   [backend]
   {:backend backend})
+
+(defn verifiers
+  "The implementations this runtime can check the ECDSA half with: the
+   JDK everywhere, and libcrypto where the process selected it."
+  []
+  (cond-> [:jdk]
+    (= :libcrypto (:verifier (composite/classical-verifier {:backend :bouncycastle}))) (conj :libcrypto)))
+
+(defn p384-verify
+  "What every implementation of `verifiers` answers for the ECDSA half sig
+   over m' by the point q, or the map of answers by implementation when
+   they disagree."
+  [q m' sig]
+  (let [answers (into {} (map (fn [v] [v (#'composite/p384-verify q m' sig v)])) (verifiers))]
+    (if (apply = (vals answers))
+      (:jdk answers)
+      answers)))
+
+(defn out-of-range-signatures
+  "[what sig] for signatures in exact DER whose r or s lies outside
+   [1, n-1], built from the r and s of a valid signature."
+  [r s]
+  (let [wide (.shiftLeft BigInteger/ONE 384)
+        zero BigInteger/ZERO]
+    [["r = 0" (ecdsa-der zero s)]
+     ["s = 0" (ecdsa-der r zero)]
+     ["r = s = 0" (ecdsa-der zero zero)]
+     ["r = n" (ecdsa-der n s)]
+     ["s = n" (ecdsa-der r n)]
+     ["r = s = n" (ecdsa-der n n)]
+     ["r = n + 1" (ecdsa-der (.add ^BigInteger n BigInteger/ONE) s)]
+     ["r = 2^384, 49 octets" (ecdsa-der wide s)]
+     ["s = 2^384, 49 octets" (ecdsa-der r wide)]
+     ["r + 2^384, 49 octets" (ecdsa-der (.add ^BigInteger r wide) s)]]))
+
+(def bad-points
+  "[what point] for uncompressed encodings that are no P-384 public key."
+  (let [zeros (str/join (repeat 96 "0"))
+        p (str "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+               "ffffffff0000000000000000ffffffff")]
+    [["(0,0)" (unhex (str "04" zeros zeros))]
+     ["x = p" (unhex (str "04" p zeros))]
+     ["x and y all ones, above p" (unhex (str "04" (str/join (repeat 192 "f"))))]
+     ["(1,1), off the curve" (unhex (str "04" (subs zeros 1) "1" (subs zeros 1) "1"))]]))
 
 (def scheme composite/mldsa87-ecdsa-p384-sha512)
 

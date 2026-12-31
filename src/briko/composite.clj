@@ -29,18 +29,25 @@
 
    A signature counts only when both halves verify. `verify` fails
    closed: bytes in, a boolean out, false for every malformed input. It
-   throws only for an unknown backend and for an openssl that cannot be
-   started, overruns its deadline or cannot run pkeyutl -rawin, which
-   say nothing about the signature.
+   throws only for an unknown backend, for an openssl that cannot be
+   started, overruns its deadline or cannot run pkeyutl -rawin, and for
+   an internal error of libcrypto, which say nothing about the signature.
 
    The two halves run on separate implementations, so a defect in one
-   library cannot forge both. The ECDSA half and the pre-hash come from
-   the JDK, which babashka carries too; the JDK draws each ECDSA nonce
-   from a SecureRandom and has no RFC 6979 mode. A failing random source
-   can therefore leak the P-384 key, while the hedged ML-DSA-87 half
-   still protects the composite. The JDK's ML-DSA takes no context
-   string, so the ML-DSA half, and deriving a public key from a private
-   one, run on a backend:
+   library cannot forge both. Signing and key generation of the ECDSA
+   half and the pre-hash run on the JDK, which babashka carries too; the
+   JDK draws each ECDSA nonce from a SecureRandom and has no RFC 6979
+   mode. A failing random source can therefore leak the P-384 key, while
+   the hedged ML-DSA-87 half still protects the composite.
+
+   Verification of the ECDSA half runs on the host's OpenSSL libcrypto
+   3.x through the foreign function API where `classical-verifier` selects
+   it, and on the JDK otherwise. It never runs on libcrypto under
+   babashka, on darwin or with the :openssl backend. Both verifiers see
+   only signatures in exact DER with r and s in [1, n-1].
+
+   The JDK's ML-DSA takes no context string, so the ML-DSA half, and
+   deriving a public key from a private one, run on a backend:
 
      :bouncycastle  BouncyCastle's lightweight API, on the JVM and in a
                     native image (briko.composite.bc); the caller declares
@@ -55,7 +62,9 @@
    Each backend is reached through requiring-resolve, so loading this
    namespace never touches BouncyCastle. A native image must require
    briko.composite.bc where it is built, because it cannot load a
-   namespace at run time.
+   namespace at run time. One that verifies on libcrypto requires
+   briko.composite.libcrypto there too and is built with
+   --enable-native-access=ALL-UNNAMED; without them the JDK verifies.
 
    A key file is a PEM `PRIVATE KEY`: a PKCS#8 structure, version 0, with
    the composite OID and no parameters, whose private key is the RFC
@@ -239,7 +248,7 @@
               (der-integer? sig r max-integer-bytes)
               (der-integer? sig s max-integer-bytes)))))))
 
-;; The classical half: ECDSA on P-384 from the JDK
+;; The classical half: ECDSA on P-384
 
 (def ^:private p384-spki-header
   "A P-384 SubjectPublicKeyInfo (RFC 5480: id-ecPublicKey, secp384r1) up
@@ -340,22 +349,48 @@
                  (.update m'))))
       (finally (wipe! pkcs8)))))
 
+(defn- ecdsa-in-range?
+  "Whether r and s of sig, which `ecdsa-der?` accepts, both lie in
+   [1, n-1]."
+  [^bytes sig]
+  (let [outer (read-tlv sig 0 (alength sig))]
+    (every? (fn [e]
+              (let [i (BigInteger. 1 (contents sig e))]
+                (and (pos? (.signum i)) (neg? (.compareTo i ^BigInteger p384-order)))))
+            (read-children sig (:start outer) (:end outer)))))
+
+(defn- p384-verify-jdk
+  "`p384-verify` on the JDK."
+  [^bytes q ^bytes m' ^bytes sig]
+  (try
+    (let [k (.generatePublic (KeyFactory/getInstance "EC")
+                             (X509EncodedKeySpec. (concat-bytes p384-spki-header q)))]
+      (.verify (doto (Signature/getInstance "SHA384withECDSA")
+                 (.initVerify k)
+                 (.update m'))
+               sig))
+    ;; babashka knows none of the java.security exception classes, and
+    ;; any failure to read the key or check the signature is a refusal
+    (catch Exception _ false)))
+
+(defn- p384-verify-libcrypto
+  "`p384-verify` on the host's libcrypto, loaded at run time because
+   babashka cannot load it."
+  [q m' sig]
+  ((requiring-resolve 'briko.composite.libcrypto/verify) q m' sig))
+
 (defn- p384-verify
   "Whether sig, an Ecdsa-Sig-Value in exact DER, is the ECDSA signature
-   with SHA-384 over m' by the uncompressed point q."
-  [^bytes q ^bytes m' ^bytes sig]
+   with SHA-384 over m' by the uncompressed point q, checked by verifier,
+   :jdk or :libcrypto. The encoding and range of r and s are checked here,
+   so no answer to them depends on a library or its version."
+  [^bytes q ^bytes m' ^bytes sig verifier]
   (and (= 4 (aget q 0))
        (ecdsa-der? sig 49)
-       (try
-         (let [k (.generatePublic (KeyFactory/getInstance "EC")
-                                  (X509EncodedKeySpec. (concat-bytes p384-spki-header q)))]
-           (.verify (doto (Signature/getInstance "SHA384withECDSA")
-                      (.initVerify k)
-                      (.update m'))
-                    sig))
-         ;; babashka knows none of the java.security exception classes, and
-         ;; any failure to read the key or check the signature is a refusal
-         (catch Exception _ false))))
+       (ecdsa-in-range? sig)
+       (case verifier
+         :jdk (p384-verify-jdk q m' sig)
+         :libcrypto (p384-verify-libcrypto q m' sig))))
 
 ;; Schemes
 
@@ -436,20 +471,54 @@
                              {:backend backend}))]
     (requiring-resolve (symbol ns-name f))))
 
+(def ^:private libcrypto-selection
+  "Whether libcrypto verifies the ECDSA half in this process, as
+   briko.composite.libcrypto/selection answers it."
+  (delay
+    (if (System/getProperty "babashka.version")
+      {:verifier :jdk :reason :babashka}
+      (try
+        ((requiring-resolve 'briko.composite.libcrypto/selection))
+        ;; A runtime without the foreign function API, or a native image
+        ;; built without the namespace, cannot load it, and every failure
+        ;; means the JDK verifies.
+        #_{:splint/disable [lint/catch-throwable]}
+        (catch Throwable _ {:verifier :jdk :reason :not-loaded})))))
+
 (defn- options
-  "The backend and random source of opts for `operation`, :verify or
-   :sign, after refusing unknown keys."
+  "The backend, random source and classical verifier choice of opts for
+   `operation`, :verify or :sign, after refusing unknown keys."
   [opts operation]
   (when-not (or (nil? opts) (map? opts))
     (refuse! ::invalid-input "the options must be a map" {}))
-  (let [unknown (remove #{:backend :random} (keys opts))]
+  (let [unknown (remove #{:backend :random :classical} (keys opts))]
     (when (seq unknown)
       (refuse! ::invalid-input (str "unknown options " (pr-str (vec unknown))) {:unknown (vec unknown)})))
-  (let [random (:random opts)]
+  (let [random (:random opts)
+        classical (get opts :classical :auto)]
     (when-not (or (nil? random) (instance? SecureRandom random))
       (refuse! ::invalid-input ":random must be a java.security.SecureRandom" {:option :random}))
+    (when-not (contains? #{:auto :jdk} classical)
+      (refuse! ::invalid-input ":classical must be :auto or :jdk" {:option :classical}))
     {:backend (get opts :backend (default-backend operation))
+     :classical classical
      :random (or random (SecureRandom.))}))
+
+(defn classical-verifier
+  "Which implementation `verify` checks the ECDSA half with under `opts`:
+   {:verifier :libcrypto :version \"3.0.20\"}, or {:verifier :jdk :reason
+   r}. With :backend :openssl (:backend-openssl), whose ML-DSA half runs on
+   OpenSSL already, and with :classical :jdk (:requested) it is the JDK.
+   Otherwise the process decides once, on the first call: the JDK under
+   babashka (:babashka), where briko.composite.libcrypto cannot be loaded
+   (:not-loaded), and for the reasons of its `selection`."
+  ([] (classical-verifier nil))
+  ([opts]
+   (let [{:keys [classical]} (options opts :verify)]
+     (cond
+       (= :jdk classical) {:verifier :jdk :reason :requested}
+       (= :openssl (:backend opts)) {:verifier :jdk :reason :backend-openssl}
+       :else @libcrypto-selection))))
 
 ;; The message representative
 
@@ -529,8 +598,9 @@
 (defn public-key
   "The composite public key of `private-key`, the RFC 10073 encoding of a
    private key of `scheme`, derived through the ML-DSA backend. `opts`
-   may name the :backend (default `(default-backend :sign)`). Refuses with
-   ::invalid-key a private key that is not one of the scheme."
+   may name the :backend (default `(default-backend :sign)`); :classical
+   is accepted and has no effect. Refuses with ::invalid-key a private key
+   that is not one of the scheme."
   (^bytes [scheme private-key] (public-key scheme private-key nil))
   (^bytes [scheme private-key opts]
    (check-scheme! scheme)
@@ -546,7 +616,8 @@
    fresh randomness, for this composite only: the ML-DSA seed is 32 bytes
    of the random source and the P-384 key comes from the JDK. `opts` may
    name the :backend that expands the seed (default `(default-backend :sign)`)
-   and the :random source (a fresh SecureRandom)."
+   and the :random source (a fresh SecureRandom); :classical is accepted
+   and has no effect."
   ([scheme] (generate-key scheme nil))
   ([scheme opts]
    (check-scheme! scheme)
@@ -577,11 +648,12 @@
    encoding) over `message` (bytes) under the context string `ctx` (bytes
    or a UTF-8 string, at most 255 bytes).
 
-   `opts` may name the ML-DSA :backend (default `(default-backend :sign)`) and
-   the :random source of the hedged ML-DSA half and of the ECDSA nonce (a
-   fresh SecureRandom). Refuses with ::invalid-key a private key that is
-   not one of the scheme, with ::invalid-input a context or message of
-   the wrong type or size, and with ::backend a backend that failed."
+   `opts` may name the ML-DSA :backend (default `(default-backend :sign)`)
+   and the :random source of the hedged ML-DSA half and of the ECDSA nonce
+   (a fresh SecureRandom); :classical is accepted and has no effect.
+   Refuses with ::invalid-key a private key that is not one of the scheme,
+   with ::invalid-input a context or message of the wrong type or size,
+   and with ::backend a backend that failed."
   (^bytes [scheme private-key ctx message] (sign scheme private-key ctx message nil))
   (^bytes [scheme private-key ctx message opts]
    (check-scheme! scheme)
@@ -604,7 +676,11 @@
    context string `ctx` (bytes or a UTF-8 string, at most 255 bytes):
    true only when both the ML-DSA-87 and the classical half verify.
    Every malformed input answers false. `opts` may name the ML-DSA
-   :backend (default `(default-backend :verify)`)."
+   :backend (default `(default-backend :verify)`) and the :classical
+   verifier: :auto (the default) is libcrypto where `classical-verifier`
+   selects it, :jdk always the JDK. Throws a ::backend refusal for an
+   openssl that cannot check signatures, and when libcrypto, once
+   selected, fails internally, which says nothing about the signature."
   ([scheme public-key ctx message signature]
    (verify scheme public-key ctx message signature nil))
   ([scheme public-key ctx message signature opts]
@@ -629,7 +705,8 @@
               classical? ((get-in scheme [:classical :verify])
                           (slice public-key pk-end (alength ^bytes public-key))
                           m'
-                          (slice signature sig-end (alength ^bytes signature)))]
+                          (slice signature sig-end (alength ^bytes signature))
+                          (:verifier (classical-verifier opts)))]
           (and (true? mldsa?) (true? classical?))))))))
 
 ;; PKCS#8 and PEM

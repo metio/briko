@@ -15,12 +15,22 @@
    user-presence flag set), so a host without OpenSSH can still judge
    them. Only where briko.sshsig answers unsupported (RSA and ECDSA keys,
    an unknown hash, an allowed-signers line with `valid-before` or
-   `valid-after`) does verification fall back to `ssh-keygen -Y verify`,
-   when ssh-keygen is there. A verdict is true, false, or nil when neither
+   `valid-after` when no :verify-time is given or a bound is not in UTC)
+   does verification fall back to `ssh-keygen -Y verify`, when ssh-keygen
+   is there. A verdict is true, false, or nil when neither
    reader could judge: ssh-keygen is missing, cannot be started or overran
    its deadline. nil is falsy, so a caller treating the verdict as a
    boolean fails closed, and a caller that tells \"unchecked\" from
    \"forged\" can.
+
+   The verifying functions take :verify-time, a java.time.Instant, and
+   judge an allowed-signers line's `valid-after`/`valid-before` window at
+   that time, floored to the second, in both readers: ssh-keygen gets it
+   as `-Overify-time`, in UTC. Without it ssh-keygen judges a window at
+   the current time. An ssh-keygen too old to know the option fails, which
+   reads as false. The window is only as trustworthy as the :verify-time:
+   a time the signer chose lets whoever still holds a retired key date a
+   signature back into its window.
 
    The signing namespace (`-n`) is an explicit argument of every function,
    so a signature made for one purpose never verifies for another by a
@@ -53,6 +63,9 @@
            (java.nio.file FileAlreadyExistsException Files LinkOption OpenOption Path StandardOpenOption)
            (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.security MessageDigest)
+           (java.time Instant ZoneOffset)
+           (java.time.format DateTimeFormatter)
+           (java.time.temporal ChronoUnit)
            (java.util Base64)))
 
 (set! *warn-on-reflection* true)
@@ -116,6 +129,22 @@
       (when-not (valid? (get opts k))
         (refuse! ::invalid-options (str k " must be " wanted) {:option k})))
     opts))
+
+(defn- verify-options
+  "The options of a verifying function as [opts verify-time]: opts as
+   `options` answers them, without :verify-time, and the verify time
+   floored to the second, nil when none is given. Refuses with
+   ::invalid-options a value briko.sshsig would refuse. :verify-time is
+   not in `defaults`, so signing and key functions refuse it."
+  [opts]
+  (if (and (map? opts) (contains? opts :verify-time))
+    (let [t (:verify-time opts)]
+      (when-not (sshsig/verify-time? t)
+        (refuse! ::invalid-options
+                 ":verify-time must be an Instant from 1970-01-01T00:00:01Z to 9999-12-31T23:59:59Z"
+                 {:option :verify-time}))
+      [(options (dissoc opts :verify-time)) (.truncatedTo ^Instant t ChronoUnit/SECONDS)])
+    [(options opts) nil]))
 
 (defn- path-string
   "A file argument as a string: a non-blank string, a File or a Path."
@@ -528,27 +557,47 @@
 
 ;; Verifying
 
+(def ^:private ^DateTimeFormatter verify-time-stamp
+  "The form of ssh-keygen's `-Overify-time`, in UTC whatever the local
+   time zone."
+  (.withZone (DateTimeFormatter/ofPattern "uuuuMMddHHmmss'Z'") ZoneOffset/UTC))
+
+(defn- verify-time-args
+  "The ssh-keygen arguments that set the verify time, none for nil."
+  [verify-time]
+  (when verify-time
+    [(str "-Overify-time=" (.format verify-time-stamp verify-time))]))
+
+(defn- in-process-options
+  "The briko.sshsig options for a verify time, nil for none."
+  [verify-time]
+  (when verify-time {:verify-time verify-time}))
+
 (defn- ssh-keygen-verify
-  "ssh-keygen's verdict, or nil when it did not get to answer."
-  [opts allowed-signers ^bytes message ^bytes signature principal namespace]
+  "ssh-keygen's verdict at verify-time (nil for the current time), or nil
+   when it did not get to answer."
+  [opts verify-time allowed-signers ^bytes message ^bytes signature principal namespace]
   (with-private-directory
     (fn [dir]
       (let [sig (write-private! dir "signature" signature)
-            result (ssh-keygen opts ["-Y" "verify" "-f" allowed-signers "-I" principal
-                                     "-n" namespace "-s" (str sig)]
+            result (ssh-keygen opts (into ["-Y" "verify" "-f" allowed-signers "-I" principal
+                                           "-n" namespace "-s" (str sig)]
+                                          (verify-time-args verify-time))
                                message)]
         (when (judged? result)
           (zero? (long (:exit result))))))))
 
 (defn- ssh-keygen-principals
-  "The principals ssh-keygen's `-Y find-principals` names for signature,
-   [] when it finds none, or nil when it did not get to answer."
-  [opts allowed-signers ^bytes message ^bytes signature namespace]
+  "The principals ssh-keygen's `-Y find-principals` names for signature at
+   verify-time (nil for the current time), [] when it finds none, or nil
+   when it did not get to answer."
+  [opts verify-time allowed-signers ^bytes message ^bytes signature namespace]
   (with-private-directory
     (fn [dir]
       (let [sig (write-private! dir "signature" signature)
-            result (ssh-keygen opts ["-Y" "find-principals" "-f" allowed-signers
-                                     "-n" namespace "-s" (str sig)]
+            result (ssh-keygen opts (into ["-Y" "find-principals" "-f" allowed-signers
+                                           "-n" namespace "-s" (str sig)]
+                                          (verify-time-args verify-time))
                                message)]
         (when (judged? result)
           (if (zero? (long (:exit result)))
@@ -601,7 +650,9 @@
    allowed-signers file as text) grants to `principal`: true, false, or
    nil when neither reader could judge. briko.sshsig judges in process;
    only a signature it cannot judge is handed to ssh-keygen, which reads
-   the text from a private temporary copy."
+   the text from a private temporary copy. Beside `defaults`, opts takes
+   :verify-time, the java.time.Instant at which a line's validity window
+   is judged, passed to ssh-keygen as `-Overify-time`."
   ([allowed-signers-text message signature principal namespace]
    (verify-text allowed-signers-text message signature principal namespace nil))
   ([allowed-signers-text message signature principal namespace opts]
@@ -610,15 +661,16 @@
    (check-bytes! :message message)
    (check-signature! signature)
    (check-namespace! namespace)
-   (let [opts (options opts)
-         in-process (sshsig/verify allowed-signers-text message signature principal namespace)]
+   (let [[opts verify-time] (verify-options opts)
+         in-process (sshsig/verify allowed-signers-text message signature principal namespace
+                                   (in-process-options verify-time))]
      (cond
        (boolean? in-process) in-process
        (not (ssh-keygen-available? opts)) nil
        :else (with-private-directory
                (fn [dir]
                  (let [signers (write-private! dir "allowed-signers" (.getBytes ^String allowed-signers-text "UTF-8"))]
-                   (ssh-keygen-verify opts (str signers) message (signature-bytes signature)
+                   (ssh-keygen-verify opts verify-time (str signers) message (signature-bytes signature)
                                       principal namespace))))))))
 
 (defn verify-bytes
@@ -628,7 +680,9 @@
    false, or nil when neither reader could judge. briko.sshsig judges in
    process; a signature it cannot judge, or a path where nothing
    exists, is handed to ssh-keygen. An unreadable registry is refused
-   with ::io-failed."
+   with ::io-failed. Beside `defaults`, opts takes :verify-time, the
+   java.time.Instant at which a line's validity window is judged, passed
+   to ssh-keygen as `-Overify-time`."
   ([allowed-signers message signature principal namespace]
    (verify-bytes allowed-signers message signature principal namespace nil))
   ([allowed-signers message signature principal namespace opts]
@@ -636,16 +690,17 @@
      (check-bytes! :message message)
      (check-signature! signature)
      (check-namespace! namespace)
-     (let [opts (options opts)
+     (let [[opts verify-time] (verify-options opts)
            text (registry-text allowed-signers)
-           in-process (when text (sshsig/verify text message signature principal namespace))]
+           in-process (when text (sshsig/verify text message signature principal namespace
+                                                (in-process-options verify-time)))]
        (cond
          (boolean? in-process) in-process
          ;; a missing principal never stands for any principal
          (not (non-blank? principal)) false
          (not (ssh-keygen-available? opts)) nil
          :else (with-registry-copy text allowed-signers
-                 #(ssh-keygen-verify opts % message (signature-bytes signature) principal namespace)))))))
+                 #(ssh-keygen-verify opts verify-time % message (signature-bytes signature) principal namespace)))))))
 
 (defn find-principals
   "The principals the allowed-signers file at `allowed-signers` names on
@@ -654,7 +709,9 @@
    could judge. In process the signature is verified first. The
    ssh-keygen fallback (`-Y find-principals`) matches the signature's key
    against the registry without checking the signature over the message;
-   use `verify-bytes` for a verdict on the message."
+   use `verify-bytes` for a verdict on the message. Beside `defaults`,
+   opts takes :verify-time, the java.time.Instant at which a line's
+   validity window is judged, passed to ssh-keygen as `-Overify-time`."
   ([allowed-signers message signature namespace]
    (find-principals allowed-signers message signature namespace nil))
   ([allowed-signers message signature namespace opts]
@@ -662,11 +719,12 @@
      (check-bytes! :message message)
      (check-signature! signature)
      (check-namespace! namespace)
-     (let [opts (options opts)
+     (let [[opts verify-time] (verify-options opts)
            text (registry-text allowed-signers)
-           in-process (judged (when text (sshsig/find-principals text message signature namespace)))]
+           in-process (judged (when text (sshsig/find-principals text message signature namespace
+                                                                 (in-process-options verify-time))))]
        (cond
          (some? in-process) in-process
          (not (ssh-keygen-available? opts)) nil
          :else (with-registry-copy text allowed-signers
-                 #(ssh-keygen-principals opts % message (signature-bytes signature) namespace)))))))
+                 #(ssh-keygen-principals opts verify-time % message (signature-bytes signature) namespace)))))))

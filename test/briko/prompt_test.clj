@@ -86,6 +86,12 @@
     (is (= "last" (String. ^bytes (:bytes (prompt/read-line-bytes in 10)) "UTF-8")))
     (is (= {:eof true} (prompt/read-line-bytes in 10)))))
 
+(deftest read-line-bytes-accepts-a-crlf-answer-of-exactly-the-limit
+  (let [in (ByteArrayInputStream. (bytes-of "abc\r\nabcd\r\nabc\r"))]
+    (is (= "abc" (String. ^bytes (:bytes (prompt/read-line-bytes in 3)) "UTF-8")))
+    (is (= {:too-long true} (prompt/read-line-bytes in 3)))
+    (is (= {:too-long true} (prompt/read-line-bytes in 3)))))
+
 (deftest ask-secret-reads-hidden
   (let [o (opts ["hunter2"])]
     (is (= "hunter2" (prompt/ask-secret "Passphrase?" o)))

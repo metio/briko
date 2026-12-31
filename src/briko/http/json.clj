@@ -31,8 +31,10 @@
    on one line, at most 200 code points, with hidden code points shown as
    \\uXXXX escapes, so a server's answer cannot move a terminal's cursor
    or hide text in a log. A body that is not JSON is refused with
-   ::decode. Refusals of `briko.http/request` and of `briko.json` that
-   are not about the body pass through unchanged.
+   ::decode. Refusals of `briko.http/request` pass through unchanged;
+   briko.json options under :json that briko.json refuses are refused
+   with ::invalid-options before any request is sent, the briko.json
+   refusal as its cause.
 
    500, 502, 503, 504 and the rate-limited statuses are transient: the
    request is repeated after each pause of :retry-pauses-ms, or after the
@@ -96,7 +98,8 @@
    goes to `briko.http/request`, whose :as this namespace sets.
 
    - :json, options of `briko.json/parse-bytes`: {:keys :keyword}, with
-     :max-bytes that of the request unless given.
+     :max-bytes that of the request unless given, checked before anything
+     is sent.
    - :retry-pauses-ms, the pause before each repeat of a transient
      answer, each an int from 0 to `briko.clock/max-sleep-ms`; its length
      is how many repeats a request gets, at most 10: [2000 10000].
@@ -151,6 +154,19 @@
   "The options only `get-pages` takes."
   #{:items :page-param :max-pages :links})
 
+(defn- check-json-options!
+  "Refuses with ::invalid-options the briko.json options json when
+   `briko.json/parse-bytes` refuses them. An empty input makes briko.json
+   check every option and read no value, so neither a :keys function nor
+   :expect is called."
+  [json]
+  (try
+    (json/parse-bytes (byte-array 0) json)
+    (catch clojure.lang.ExceptionInfo e
+      (when (= ::json/invalid-options (:type (ex-data e)))
+        (refuse! ::invalid-options (str ":json holds options briko.json refuses: " (ex-message e))
+                 {:option :json} e)))))
+
 (defn- split-options
   "opts split into [the options of this namespace merged over `defaults`,
    the options for `briko.http/request`], refusing with ::invalid-options
@@ -174,6 +190,7 @@
     (doseq [[k [valid? wanted]] option-checks]
       (when-not (valid? (get own k))
         (refuse! ::invalid-options (str k " must be " wanted) {:option k})))
+    (check-json-options! (:json own))
     [own (cond-> (merge {:decompress? true}
                         (apply dissoc opts (keys defaults))
                         {:as :bytes})
@@ -324,7 +341,7 @@
         (json/parse-bytes body (merge {:max-bytes (:max-bytes http-opts (:max-bytes http/defaults))}
                                       (:json own)))
         (catch clojure.lang.ExceptionInfo e
-          (if (and (json/refusal? e) (not= ::json/invalid-options (:type (ex-data e))))
+          (if (json/refusal? e)
             (refuse! ::decode (str label " " (http/redacted-url url) " answered no JSON that can be read: " (ex-message e))
                      {:url (http/redacted-url url) :reason (:type (ex-data e))} e)
             (throw e)))))))
@@ -340,23 +357,34 @@
    (let [[own http-opts] (split-options opts :get-json)]
      (parse "GET" (fetch :get url own http-opts) own http-opts))))
 
+(defn- json-headers
+  "headers with Content-Type and Accept set to application/json unless a
+   string or keyword key names them in any case. Anything that is not a
+   map is answered as it is, and keys of other types are left in place,
+   so briko.http refuses them as it refuses them for any request."
+  [headers]
+  (if-not (map? headers)
+    headers
+    (let [given (into #{} (keep (fn [k] (when (or (string? k) (keyword? k)) (str/lower-case (name k))))) (keys headers))]
+      (cond-> headers
+        (not (given "content-type")) (assoc "Content-Type" "application/json")
+        (not (given "accept")) (assoc "Accept" "application/json")))))
+
 (defn post-json
   "The parsed JSON answer to a POST of body, any value
    `briko.json/write-string` writes, to url as `application/json`. opts
    are those of `get-json` plus :idempotent? (see `defaults`); the
    request carries `Content-Type: application/json` and `Accept:
    application/json` unless :headers names them. Refuses as `get-json`
-   does. A transient answer is repeated only with {:idempotent? true},
-   and :retry-pauses-ms is refused without it, so a call that is not
-   safe to repeat is never sent twice."
+   does, a :headers that briko.http refuses included. A transient
+   answer is repeated only with {:idempotent? true}, and
+   :retry-pauses-ms is refused without it, so a call that is not safe
+   to repeat is never sent twice."
   ([url body] (post-json url body nil))
   ([url body opts]
    (let [[own http-opts] (split-options opts :post-json)
-         given (set (map (comp str/lower-case name) (keys (:headers http-opts))))
          http-opts (-> http-opts
-                       (update :headers (fn [hs] (cond-> (or hs {})
-                                                   (not (given "content-type")) (assoc "Content-Type" "application/json")
-                                                   (not (given "accept")) (assoc "Accept" "application/json"))))
+                       (assoc :headers (json-headers (get http-opts :headers {})))
                        (assoc :body (.getBytes ^String (json/write-string body) StandardCharsets/UTF_8)))]
      (parse "POST" (fetch :post url own http-opts) own http-opts))))
 

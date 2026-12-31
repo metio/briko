@@ -233,6 +233,11 @@
   (is (= ::text/invalid-options (refusal #(text/closest nil ["a"]))))
   (is (= ::text/invalid-options (refusal #(text/closest "a" ["a" :b]))))
   (is (= ::text/too-long (refusal #(text/closest (str/join (repeat 4097 "a")) ["a"]))))
+  (testing "a candidate within reach by length is bounded too, and the refusal names it"
+    (let [e (try (text/closest (str/join (repeat 4096 "a")) ["b" (str/join (repeat 4097 "a"))]) nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+      (is (= ::text/too-long (:type (ex-data e))))
+      (is (= 1 (:index (ex-data e))))))
   (doseq [opts [{:limit -1} {:max-distance 1.5} {:n 3} []]]
     (is (= ::text/invalid-options (refusal #(text/closest "a" ["a"] opts))) (pr-str opts))))
 

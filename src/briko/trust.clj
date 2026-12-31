@@ -89,12 +89,14 @@
     opts))
 
 (defn- path-of
-  "The absolute, normalised Path p names, or an ::invalid-input refusal."
+  "The absolute Path p names, or an ::invalid-input refusal. It keeps any
+   .. as given: the real path resolves it after the links before it, as
+   the OS does for a reader of p."
   ^Path [p]
   (when-not (or (and (string? p) (not (str/blank? p)) (not (str/includes? p "\u0000")))
                 (instance? Path p) (instance? java.io.File p))
     (refuse! ::invalid-input "a file must be a non-blank string, a Path or a File" {}))
-  (.normalize (.toAbsolutePath ^Path (fs/path p))))
+  (.toAbsolutePath ^Path (fs/path p)))
 
 (defn- files-of
   "files, a path or a non-empty sequence of paths with the subject first,

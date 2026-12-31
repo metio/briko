@@ -69,6 +69,7 @@
   (:require [briko.protocol :as protocol]
             [babashka.fs :as fs]
             [briko.exit :as exit]
+            [clojure.set :as set]
             [clojure.string :as str])
   (:import (java.io IOException)
            (java.nio ByteBuffer)
@@ -76,7 +77,7 @@
            (java.nio.charset StandardCharsets)
            (java.nio.file CopyOption FileAlreadyExistsException Files LinkOption OpenOption Path
                           StandardCopyOption StandardOpenOption)
-           (java.nio.file.attribute FileAttribute PosixFilePermission PosixFilePermissions)
+           (java.nio.file.attribute BasicFileAttributes FileAttribute PosixFilePermission PosixFilePermissions)
            (java.util Arrays HashSet Set UUID)))
 
 (set! *warn-on-reflection* true)
@@ -148,7 +149,8 @@
      the followed file must lie in: nil, anywhere.
    - :replace-file?, for `replace-symlink!` only, whether a regular file
      at the path may be replaced by the link: false.
-   - :on-narrowed, for `atomic-write!` and `atomic-create!`, what happens
+   - :on-narrowed, for `atomic-write!`, `atomic-create!` and
+     `write-if-changed!`, what happens
      when :mode holds permissions the umask removed and they cannot be
      added back safely: nil, the write is refused with ::not-posix. A
      function keeps the narrower mode the umask allowed and is called
@@ -213,12 +215,19 @@
     opts))
 
 (defn- path-of
-  "The absolute path p names, a non-blank string, a Path or a File, or an
-   ::invalid-input refusal."
-  ^Path [p]
-  (when-not (or (and (string? p) (not (str/blank? p))) (instance? Path p) (instance? java.io.File p))
-    (refuse! ::invalid-input "the path must be a non-blank string, a Path or a File" {}))
-  (.toAbsolutePath (fs/path p)))
+  "The absolute path p names, a non-blank string, a Path or a File, or a
+   refusal of type (default ::invalid-input) naming it what, with data.
+   A name holding NUL or one the platform cannot encode is refused too;
+   the refusal never quotes it."
+  (^Path [p] (path-of p ::invalid-input "the path" {}))
+  (^Path [p type what data]
+   (when-not (or (and (string? p) (not (str/blank? p))) (instance? Path p) (instance? java.io.File p))
+     (refuse! type (str what " must be a non-blank string, a Path or a File") data))
+   (try
+     (.toAbsolutePath (fs/path p))
+     ;; InvalidPathException, which babashka does not expose
+     (catch IllegalArgumentException e
+       (refuse! type (str what " is not a valid path name") data e)))))
 
 (defn- bytes-of
   "The bytes of content, a string written as UTF-8 or a byte array, or an
@@ -514,9 +523,10 @@
    died before the rename. A caller that lists a directory it writes into
    skips these, and may delete those older than any write can take. A
    file whose mode is set by name (see :on-narrowed in `defaults`) can be
-   staged in a directory above the one it is written to."
+   staged in a directory above the one it is written to. Refuses with
+   ::invalid-input when path is no path."
   [path]
-  (boolean (re-matches #"\..+\.briko-[0-9a-f]{32}\.tmp" (str (.getFileName (fs/path path))))))
+  (boolean (re-matches #"\..+\.briko-[0-9a-f]{32}\.tmp" (str (.getFileName (path-of path))))))
 
 (defn- atomic-move-unsupported?
   "Whether e is java.nio.file.AtomicMoveNotSupportedException, named by
@@ -1192,20 +1202,59 @@
        (refuse! ::invalid-options ":type must be :directory or :file" {:option :type}))
      (attributes-problem (-attributes inspect (path-of path)) type (-user inspect)))))
 
+(defn- file-key
+  "The file key of p, not following a link, or nil when there is none."
+  [^Path p]
+  (try
+    (.fileKey (Files/readAttributes p BasicFileAttributes ^"[Ljava.nio.file.LinkOption;" no-follow))
+    (catch IOException _ nil)))
+
+(defn- closed-name
+  "The name of the directory p below its real parent when no other user
+   can change what that name leads to (the parent is the directory
+   `staging-dir` chooses for itself), else nil."
+  ^Path [^Path p]
+  (let [p (.toAbsolutePath p)]
+    (when-let [^Path parent (when-let [^Path d (.getParent p)] (try (.toRealPath d follow) (catch IOException _ nil)))]
+      (when (and (.getFileName p) (= parent (staging-dir parent)))
+        (.resolve parent (.getFileName p))))))
+
+(defn- narrow-directory-by-name!
+  "Gives the directory p, which this process has open as the file with
+   key, exactly perms by a chmod by name, where its parent is closed to
+   other users so the name still leads to the opened directory."
+  [^Path p key ^Set perms]
+  (let [named (or (closed-name p)
+                  (refuse! ::not-posix (str p " cannot be narrowed to rwx------: the open directory cannot be"
+                                            " reached through /proc/self/fd, and its parent is open to other"
+                                            " users, where a chmod by name is not safe")
+                           {:file (str p)}))
+        same? #(and (some? key) (Files/isDirectory named no-follow) (= key (file-key named)))]
+    (when-not (same?)
+      (refuse! ::failed (str p " is no longer the directory that was opened") {:file (str p)}))
+    (Files/setPosixFilePermissions named perms)
+    (when-not (same?)
+      (refuse! ::failed (str p " is no longer the directory that was opened") {:file (str p)}))))
+
 (defn- narrow-directory!
   "Gives the directory p exactly rwx------ through an open descriptor,
    so a link swapped in after the check cannot pass the mode on. Opening
-   with NOFOLLOW_LINKS fails on a link."
+   with NOFOLLOW_LINKS fails on a link. Without /proc/self/fd, as on
+   macOS, the mode is set by name, and only where no other user can
+   change what the name leads to."
   [^Path p]
   (let [perms (PosixFilePermissions/fromString private-dir)
         options (doto (HashSet.) (.add StandardOpenOption/READ) (.add LinkOption/NOFOLLOW_LINKS))]
     (try
       (with-open [_ (FileChannel/open p ^Set options (make-array FileAttribute 0))]
-        (let [entry (or (descriptor-path p)
-                        (refuse! ::not-posix (str p " cannot be narrowed to rwx------: the open directory cannot be"
-                                                  " reached through /proc/self/fd")
-                                 {:file (str p)}))]
-          (Files/setAttribute entry "posix:permissions" perms follow)))
+        (let [key (file-key p)]
+          (if-let [entry (and (descriptors?) (descriptor-path p))]
+            (Files/setAttribute entry "posix:permissions" perms follow)
+            (if (descriptors?)
+              (refuse! ::not-posix (str p " cannot be narrowed to rwx------: the open directory cannot be"
+                                        " reached through /proc/self/fd")
+                       {:file (str p)})
+              (narrow-directory-by-name! p key perms)))))
       (catch UnsupportedOperationException e (unsupported-attrs! p e))
       (catch IOException e
         (refuse! ::failed (str p " cannot be narrowed to rwx------: " (io-message e)) {:file (str p)} e)))))
@@ -1326,14 +1375,18 @@
    always holds afterwards. A symbolic link at path is compared and
    replaced as `atomic-write!` treats it: as a link, unless `:symlink
    :follow`. Takes and refuses what `atomic-write!` takes and refuses.
+   With :on-narrowed, where `atomic-write!` would keep a mode the umask
+   narrowed, a file holding the same bytes with no permission beyond the
+   mode asked for counts as the same, and is not written again; the
+   function is called only for a file this call writes.
 
    Reading the file and replacing it are two steps: a writer in between
    is overwritten when the content differs and kept when it is the same,
    as with any read-then-write."
   ([path content] (write-if-changed! path content nil))
   ([path content opts]
-   (let [{:keys [private? mode symlink root] :as checked}
-         (options opts #{:fsync? :private? :mode :symlink :root :ops} #{:fsync? :private?})
+   (let [{:keys [private? mode symlink root on-narrowed] :as checked}
+         (options opts #{:fsync? :private? :mode :symlink :root :on-narrowed :ops} #{:fsync? :private?})
          _ (check-write-options! checked)
          bs (bytes-of content)
          given (path-of path)
@@ -1345,7 +1398,13 @@
                       :else (mode-of mode))
          same? (try
                  (and (holds? target bs)
-                      (or (nil? wanted) (= (set wanted) (set (permissions-of target)))))
+                      (or (nil? wanted)
+                          (let [actual (set (permissions-of target))]
+                            (or (= (set wanted) actual)
+                                (and on-narrowed
+                                     (set/subset? actual (set wanted))
+                                     (not (descriptors?))
+                                     (nil? (staging-dir (.getParent target))))))))
                  (catch IOException _ false))]
      (if same?
        false
@@ -1372,7 +1431,7 @@
   "Creates a fresh directory rwx------ in dir (default java.io.tmpdir)
    whose name starts with prefix, and returns its Path."
   ^Path [dir prefix]
-  (let [^Path parent (if dir (path-of dir) (fs/path (System/getProperty "java.io.tmpdir")))
+  (let [^Path parent (if dir (path-of dir ::invalid-options ":dir" {:option :dir}) (fs/path (System/getProperty "java.io.tmpdir")))
         ^String prefix (or prefix "briko-")
         perms (PosixFilePermissions/fromString private-dir)
         ^Path p (try

@@ -481,3 +481,14 @@
       (is (zero? (:exit r)) (:err r))
       (is (= ["false" (pr-str "{\"a\":1}")] (str/split-lines (:out r)))
           "the first line shows the var interned unbound before briko.json runs"))))
+
+(deftest parse-file-refuses-what-is-no-path-as-invalid-input
+  (doseq [p [nil 42 :a-keyword "/tmp/briko-a\u0000b" (java.io.File. "/tmp/briko-a\u0000b")]]
+    (testing (pr-str p)
+      (is (= ::json/invalid-input (refusal #(json/parse-file p))))
+      (is (not (str/includes? (str (try (json/parse-file p) (catch Exception e (ex-message e)))) "\u0000")))))
+  (let [p "/tmp/briko-a\ud800b"]
+    (when (try (fs/path p) false (catch IllegalArgumentException _ true))
+      (is (= ::json/invalid-input (refusal #(json/parse-file p))))))
+  (testing "a blank path stays no regular file"
+    (is (= ::json/not-a-file (refusal #(json/parse-file ""))))))
