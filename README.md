@@ -400,6 +400,43 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
              {:guard (constantly nil) :inflight registry :sessions sessions :signal disconnect-token})
 ```
 
+- `briko.mcp.client` is a client of an MCP server over Streamable HTTP, for every revision `briko.mcp` serves. `connect!` opens the session of a legacy revision, `request!` and `notify!` send one message, and `close!` ends the session. Every message has a deadline and a size limit, and a `:signal` token cancels a request. `:headers` is a function called before every HTTP request, retries included, with the exact body bytes, so it can sign them or refresh a short-lived credential. A message is sent again at most once after a 401 and once after its session ended, in a new session that concurrent requests share.
+
+```clojure
+(require '[briko.mcp.client :as client])
+
+(def c (client/client {:url "https://notes.example/mcp"
+                       :client-info {:name "demo" :version "1"}
+                       :headers (fn [{:keys [body]}] {"Authorization" (str "Bearer " (fresh-token))
+                                                      "X-Signature" (sign body)})}))
+(client/connect! c)
+(client/request! c "tools/call" {:name "search" :arguments {:q "x"}} {:timeout-ms 20000})
+;; => {:response {"jsonrpc" "2.0" "id" 2 "result" {...}} :text "{...}" :status 200 :ran :yes}
+;; => {:failed :unreachable :status nil :ran :no}
+(client/close! c)
+```
+
+  A result never throws for what the server or the network did. `:ran` tells whether the server ran the request (`:yes`, `:no`, or `:unknown` when in doubt, as after a timeout, a cancellation or a broken connection), so a caller knows what is safe to send again.
+
+- `briko.mcp.proxy` serves an MCP server behind a Streamable HTTP endpoint over stdio, so a process in an agent's own account can add the credential or the signature the agent's MCP client cannot make. A `:handler` runs for every request but `initialize`: it forwards the message, changed or not, answers it itself, or refuses it with `briko.mcp/rpc-error!`, and may call the endpoint first through the `:call` of its context. `request-transform` wraps a plain function of the message, and `merge-meta` adds to its `_meta`.
+
+```clojure
+(require '[briko.mcp.proxy :as proxy])
+
+(proxy/serve {:url "https://notes.example/mcp" :headers sign-headers})
+(proxy/serve {:url "https://notes.example/mcp"
+              :headers sign-headers
+              :handler (fn [{:keys [call]} message]
+                         (let [{:keys [response]} (call {"method" "tools/call" "params" {"name" "head"}})]
+                           {:forward (proxy/merge-meta message {"example/base" (get-in response ["result" "head"])})}))})
+```
+
+  Events are written as they arrive, requests run at once up to `:max-requests` (16) and are answered in the order they finish, and `notifications/cancelled` ends the calls of the request it names; a cancelled request may still have run. An unchanged message travels as its original text; one a handler changed is written anew, where a decimal loses the digits a double does not hold. A request without a response answers -32603 with data naming the `reason`, the HTTP `status` and `ran`.
+
+  Neither namespace sends the `Mcp-Param-*` headers, so a server of revision 2026-07-28 refuses a call of a tool with annotated parameters with -32020. Neither opens the GET stream of a legacy session, so list changes a server sends outside a request are not seen. A request of the server is not relayed: `ping` is answered and any other gets -32601. A replayed session has lost its log level and its resource subscriptions.
+
+- `briko.mcp.sse` reads the `message` events of a `text/event-stream` body from its lines, each event's data within `:max-event-bytes`.
+
 - `briko.mcp.cancel` is the cancellation token a request runs under: cancelled by `cancel!` with the first reason kept, by its deadline, or by its parent. A handler reads `briko.mcp/cancelled?` between steps; `briko.mcp/notify!` and `briko.mcp/progress!` (which sends `notifications/progress` for the request's `progressToken`, refusing a progress that does not increase) stop sending once it is cancelled.
 - `briko.mcp.inflight` is the bounded registry of running requests the transports share (`:max-requests`, `:deadline-ms`), each keyed `[scope id]` by its session, by nil for a stdio connection, or by a `private-scope` no notification can name; `feature` handles `notifications/cancelled` by cancelling the request it names on the session it arrived on, ignoring an unknown one. `start!` runs a request and its `:on-outcome` on threads of their own with the dynamic bindings of the caller, as `future` does.
 - `briko.mcp.session` is the bounded registry of legacy sessions (`:max-sessions`, least recently used ended first, kept in a `briko.lru` cache) where features keep per-session state.
@@ -659,6 +696,8 @@ A function that cannot do its job cleanly throws an `ex-info` whose data carries
 ;; => {:status 200 :headers {...} :body nil :url "..." :lines-read 412 :truncated :deadline}
 (http/request :get release-url {:as {:file dest} :timeout-ms (* 4 60 60 1000) :idle-timeout-ms 60000})
 ```
+
+`:on-response` is a function called with the status, headers and URL of the final answer before any of its body is read, in every body mode. It returns nil, or `{:max-bytes n}` to lower the limit for this body, so a caller that admits a long stream can hold an error answer to a small one. A function that throws refuses the request with `::on-response-failed`. `{:on-malformed :refuse}`, with `:as :lines`, refuses a line that is not valid UTF-8 with `::malformed-line` instead of replacing its malformed bytes.
 
 `:decompress? true` asks for gzip and deflate and decodes such a body as it is read, in every body mode, with `:max-bytes` bounding the decoded and the received bytes alike; another encoding or a body that does not decode is refused with `::bad-encoding`, and a decoded answer drops `Content-Encoding` and `Content-Length`. `redacted-url` gives the scheme, host, port and path of a URL, as refusals name it.
 
