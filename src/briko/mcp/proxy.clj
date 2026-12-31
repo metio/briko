@@ -63,8 +63,9 @@
    message and data naming the :reason, one of briko.mcp.client/failures,
    the HTTP :status and :ran (\"yes\", \"no\" or \"unknown\"). A handler that
    throws, or returns anything else, is answered -32603 with the reason
-   \"handler\". No answer quotes an exception, a header or the body of a
-   response.
+   \"handler\". These answers quote no exception, no header and no body of a
+   response. A JSON-RPC error of the endpoint is a response and reaches
+   the client whole, whatever its HTTP status.
 
    Cancellation. `notifications/cancelled` is not forwarded: it cancels
    the token of the request it names, which ends the calls running for
@@ -74,8 +75,9 @@
 
    Bounds. At most :max-requests requests run at once, each holding a
    message of :max-message-bytes a few times over (as bytes, as text and
-   as a value), so the defaults allow about 1 GiB in the worst case; a
-   caller whose messages are small lowers the limit. A
+   as a value), so the defaults allow about 1 GiB, and more where messages
+   are made of very many tiny values; a caller whose messages are small
+   lowers the limit. A
    `subscriptions/listen` has no deadline and holds one of the requests
    while it is open. It ends when the endpoint closes it, after 2 GiB, or
    after 24.8 days, and the client has to listen again.
@@ -441,9 +443,9 @@
    cannot be delivered is dropped and reported to :on-failure.
 
    Once the input ends, running requests get :shutdown-ms to finish and
-   are then cancelled, waiting notifications get one second, and the
-   session is ended with a DELETE. Nothing is written once serve
-   returns."
+   are then cancelled, and waiting notifications get one second. The
+   cancellations sent to the endpoint and the DELETE that ends the
+   session get two seconds more. Nothing is written once serve returns."
   [opts]
   (let [{:keys [port handler max-requests deadline-ms shutdown-ms initialize-timeout-ms on-failure] c :clock :as opts}
         (check-options! opts)

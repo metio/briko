@@ -37,6 +37,12 @@
   (is (= ["a\nb"] (events ["data: a\rdata: b\r"  ""])))
   (is (= ["a" "b"] (events ["data: a\r\rdata: b\r\r"])) "two events in one line are both returned"))
 
+(deftest empty-data-lines-count-their-line-feeds
+  (is (= ["\n\n"] (events 2 ["data" "data:" "data: " ""])))
+  (is (= ["\n\n"] (events 2 ["data\rdata:\rdata: \r"])))
+  (is (= ::sse/event-too-large
+         (try (events 2 (repeat 4 "data")) (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+
 (deftest an-event-the-stream-ends-inside-is-dropped
   (is (= ["a"] (events ["data: a" "" "data: b"]))))
 

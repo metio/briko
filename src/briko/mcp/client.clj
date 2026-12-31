@@ -39,8 +39,9 @@
      the header function failed                        :headers           :no
      401, also after the retry                         :unauthorized      :no
      403                                               :forbidden         :no
-     the session ended and no new one could be opened  :session-ended     :no
-     404, 405, 413                                     :http-status       :no
+     the session ended and no new one could be opened,
+     or the new one was answered 404 as well          :session-ended     :no
+     any other 404, 405, 413                           :http-status       :no
      429                                               :rate-limited      :no
      3xx, other 4xx, 5xx                               :http-status       :unknown
      the TLS handshake failed                          :tls               :unknown
@@ -194,8 +195,9 @@
 ;; state holds what the last initialize set up: :session (the session id
 ;; or nil), :version (the negotiated revision), :initialize ({:message
 ;; :body}, to replay it), and :renewal, the promise of a replay in
-;; progress.
-(defrecord Client [options state ids])
+;; progress. close! removes :session, while a server without sessions
+;; leaves it nil. asides holds a promise for each thread `aside!` runs.
+(defrecord Client [options state ids asides])
 
 (defn client?
   "Whether `x` is a client from `client`."
@@ -250,7 +252,7 @@
       (when-not ok?
         (invalid! (str k " must be " wanted) {:option k})))
     (check-http-options! url options)
-    (->Client options (atom {}) (atom 0))))
+    (->Client options (atom {}) (atom 0) (atom #{}))))
 
 (defn- check-client!
   "Refuses `c` when it did not come from `client`."
@@ -276,6 +278,18 @@
   (doto (Thread. ^Runnable (bound-fn* f) ^String thread-name)
     (.setDaemon true)
     (.start)))
+
+(defn- aside!
+  "`spawn!` for work no caller waits for but `close!`, which gives it time
+   to finish."
+  [c thread-name f]
+  (let [done (promise)
+        asides (:asides c)]
+    (swap! asides conj done)
+    (spawn! thread-name #(try (f)
+                              (finally (swap! asides disj done)
+                                       (deliver done true)))))
+  nil)
 
 ;; Deadlines and tokens
 
@@ -451,10 +465,12 @@
                                          :idle-timeout-ms (when-not endless? idle-timeout-ms)
                                          :timeout-ms (if deadline (max 1 (clock/remaining-ms deadline)) longest-ms)}))
             {:keys [status events?]} @answered
-            ;; The text of an answer that is no 2xx has malformed bytes
-            ;; replaced, so one that shows a replacement is not relayed.
             whole (if (success? status) (str text) (str (:body answer)))
-            judged (when-not (or events? (str/includes? whole "\uFFFD")) (judge (parse whole) whole id status))]
+            ;; briko.http replaces the malformed bytes of an answer that is
+            ;; no 2xx, so one that shows a replacement is not relayed. A 2xx
+            ;; refuses them, and there the character is the server's own.
+            altered? (and (not (success? status)) (str/includes? whole "\uFFFD"))
+            judged (when-not (or events? altered?) (judge (parse whole) whole id status))]
         (put! {:end (cond
                       (= :deadline (:truncated answer)) (failed :timeout status :unknown)
                       (and (nil? id) (success? status)) (accepted status)
@@ -548,16 +564,15 @@
    sent in `session` is cancelled, since it does not take a closed
    connection for one."
   [c id session]
-  (spawn! "briko-mcp-cancelled"
+  (aside! c "briko-mcp-cancelled"
           (fn []
             (let [message {"jsonrpc" "2.0" "method" "notifications/cancelled" "params" {"requestId" id}}]
               (try
                 (post! c message (.getBytes ^String (mcp/write-json message) StandardCharsets/UTF_8)
                        {:era :legacy :session session :deadline (deadline-of c aside-ms)})
-                ;; nobody waits for this message
+                ;; its failure changes no result
                 #_{:splint/disable [lint/catch-throwable]}
-                (catch Throwable e (report! c :headers :headers e))))))
-  nil)
+                (catch Throwable e (report! c :headers :headers e)))))))
 
 (defn- post-authorized!
   "`post!`, sent once more with headers asked for anew after a 401. `call`
@@ -586,20 +601,53 @@
   "The notification that ends the handshake."
   {"jsonrpc" "2.0" "method" "notifications/initialized"})
 
+(defn- end-session!
+  "Sends the DELETE that ends `opened`, a {:session :version}, by
+   `deadline`, and ignores the answer."
+  [c {:keys [session version] :as opened} deadline]
+  (let [{:keys [url transport] :as options} (:options c)]
+    (try
+      (let [asked (asked-headers c {:method :delete :url url :session session :version version
+                                    :body nil :retry nil})]
+        (when-not (or (= ::failed asked) (stopped nil deadline))
+          (http/request :delete url
+                        (merge (select-keys options http-options)
+                               {:headers (merge asked (protocol-headers {} :legacy opened))
+                                :transport transport
+                                :timeout-ms (max 1 (clock/remaining-ms deadline))}))))
+      ;; the server ends the session by itself in time
+      #_{:splint/disable [lint/catch-throwable]}
+      (catch Throwable e (report! c :request :close e))))
+  nil)
+
+(defn- abandon!
+  "Ends the session `opened`, which no request will use, on a thread of
+   its own."
+  [c opened]
+  (when (:session opened)
+    (aside! c "briko-mcp-abandon" #(end-session! c opened (deadline-of c close-ms)))))
+
 (defn- replay!
   "Opens a new session by sending the `initialize` in `state` again, then
    `notifications/initialized`, within :initialize-timeout-ms. Returns
    the new {:session :version}, or nil when a step failed or the server
-   chose another revision."
+   chose another revision; a session opened by then is ended."
   [c {:keys [initialize version]}]
   (try
     (let [deadline (deadline-of c (:initialize-timeout-ms (:options c)))
           [r authorized?] (post-authorized! c (:message initialize) (:body initialize) {:era :legacy :deadline deadline})
           opened (session-of r)]
-      (when (= version (:version opened))
-        (let [[r] (post-authorized! c initialized (.getBytes ^String (mcp/write-json initialized) StandardCharsets/UTF_8)
-                                    {:era :legacy :session opened :deadline deadline :authorized? authorized?})]
-          (when (:accepted r) opened))))
+      (if (and (= version (:version opened))
+               (try
+                 (let [[r] (post-authorized! c initialized (.getBytes ^String (mcp/write-json initialized) StandardCharsets/UTF_8)
+                                             {:era :legacy :session opened :deadline deadline :authorized? authorized?})]
+                   (:accepted r))
+                 (catch clojure.lang.ExceptionInfo e
+                   (when-not (mcp/rpc-error? e) (throw e))
+                   (report! c :headers :session-ended e)
+                   nil)))
+        opened
+        (abandon! c opened)))
     ;; The waiting requests must learn of every end.
     #_{:splint/disable [lint/catch-throwable]}
     (catch Throwable e
@@ -610,19 +658,27 @@
   "Waits until the session `dead` is replaced, starting the one replay
    that does so unless it runs already or is done. Returns nil once
    another session is in place, else the :failed result of the request
-   that waited under `signal` and `deadline`."
+   that waited under `signal` and `deadline`; a closed client opens no
+   other. A session the replay opened for nobody is ended."
   [c dead signal deadline]
   (let [p (promise)
         {:keys [renewal session] :as state}
         (swap! (:state c) #(if (and (= dead (:session %)) (nil? (:renewal %))) (assoc % :renewal p) %))]
     (when (identical? p renewal)
-      (spawn! "briko-mcp-session"
+      (aside! c "briko-mcp-session"
               (fn []
-                (let [opened (replay! c state)]
-                  (swap! (:state c) #(cond-> (dissoc % :renewal)
-                                       (and opened (= dead (:session %))) (merge opened)))
-                  (deliver p (some? opened))))))
-    (when (= dead session)
+                (let [opened (replay! c state)
+                      ;; close! or another initialize may have come first
+                      [found] (swap-vals! (:state c) #(cond-> %
+                                                        (identical? p (:renewal %)) (dissoc :renewal)
+                                                        (and opened (= dead (:session %))) (merge opened)))
+                      dead? (= dead (:session found))]
+                  (deliver p (if dead? (some? opened) (contains? found :session)))
+                  (when-not (or dead? (= (:session opened) (:session found)))
+                    (abandon! c opened))))))
+    (cond
+      (not (contains? state :session)) (failed :session-ended 404 :no)
+      (= dead session)
       (loop []
         (let [done (deref renewal look-ms ::waiting)]
           (cond
@@ -704,6 +760,9 @@
              (do (reset! (:state c) (assoc opened :initialize {:message message :body body}))
                  r)
              (failed :invalid-response (:status r) :unknown))
+
+           (and renewed? (= 404 (:status r)) (= :http-status (:failed r)))
+           (assoc r :failed :session-ended)
 
            :else
            (do (when (and (= :legacy era) (#{:timeout :cancelled} (:failed r)) (= :unknown (:ran r))
@@ -789,33 +848,28 @@
           :else (let [noted (exchange! c initialized limits)]
                   (if (:failed noted) noted r)))))))
 
+(defn- settle!
+  "Waits until the threads of `aside!` are done or `deadline` passed."
+  [c deadline]
+  (loop []
+    (when-let [done (first @(:asides c))]
+      (when-not (stopped nil deadline)
+        (deref done look-ms nil)
+        (recur)))))
+
 (defn close!
   "Ends the legacy session, if there is one, with a DELETE the server may
-   refuse: it waits at most 2 s, the header function included, and
-   ignores the answer. Returns nil."
+   refuse and whose answer is ignored. Cancellations still being sent go
+   out first, and a session that a replay is opening is ended too. All of
+   it, the header function included, gets at most 2 s. Returns nil."
   [c]
   (check-client! c)
-  (let [[{:keys [session version]}] (swap-vals! (:state c) dissoc :session)
-        {:keys [url transport] :as options} (:options c)
-        done (promise)]
+  (let [[{:keys [session] :as state}] (swap-vals! (:state c) dissoc :session)
+        deadline (deadline-of c close-ms)]
+    ;; half of the time, so a server that takes no cancellation still
+    ;; sees the DELETE
+    (settle! c (deadline-of c (quot (long close-ms) 2)))
     (when session
-      (let [deadline (deadline-of c close-ms)
-            _ (spawn! "briko-mcp-close"
-                      (fn []
-                        (try
-                          (let [asked (asked-headers c {:method :delete :url url :session session :version version
-                                                        :body nil :retry nil})]
-                            (when-not (or (= ::failed asked) (stopped nil deadline))
-                              (http/request :delete url
-                                            (merge (select-keys options http-options)
-                                                   {:headers (merge asked (protocol-headers {} :legacy {:session session :version version}))
-                                                    :transport transport
-                                                    :timeout-ms (max 1 (clock/remaining-ms deadline))}))))
-                               ;; the session ends at the server by itself
-                          #_{:splint/disable [lint/catch-throwable]}
-                          (catch Throwable e (report! c :request :close e))
-                          (finally (deliver done true)))))]
-        (loop []
-          (when-not (or (deref done look-ms false) (stopped nil deadline))
-            (recur)))))
+      (aside! c "briko-mcp-close" #(end-session! c (select-keys state [:session :version]) deadline)))
+    (settle! c deadline)
     nil))

@@ -2,12 +2,15 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.mcp-proxy-cancel-test
-  (:require [briko.http.fake-server :as fake-server]
+  (:require [briko.clock.fake :as fake-clock]
+            [briko.http.fake-server :as fake-server]
             [briko.json :as json]
             [briko.mcp :as mcp]
+            [briko.mcp.cancel :as cancel]
             [briko.mcp.proxy :as proxy]
             [briko.mcp.stdio.fake :as fake]
             [briko.mcp-upstream-fixture :as up :refer [await! message]]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
 
 (def ^:private eras
@@ -63,12 +66,17 @@
           stage [:before-headers :inside-the-stream]]
     (testing (str era " " stage)
       (let [reached (promise)
-            gone (promise)]
-        (with-pipe (held stage reached gone) {}
+            gone (promise)
+            token (promise)]
+        (with-pipe (held stage reached gone)
+          {:handler (fn [{:keys [signal]} m] (deliver token signal) {:forward m})}
           (fn [pipe server]
             (fake/feed! pipe (request 1 "slow" params))
             (is (deref reached 5000 false))
             (fake/feed! pipe (cancelled 1))
+            ;; from here on nothing may be written for the request, so the
+            ;; upstream answers only after it
+            (is (await! #(cancel/cancelled? @token)))
             (when (= :legacy era)
               (is (await! #(some #{"notifications/cancelled"} (up/sent server))))
               (is (= [1] (keep #(get-in (message %) ["params" "requestId"]) (fake-server/requests server)))))
@@ -163,9 +171,11 @@
 
 (deftest a-deadline-passes-while-the-header-function-runs
   (let [go (promise)
-        returned (promise)]
+        returned (promise)
+        clock (fake-clock/clock)]
     (with-pipe {} {:deadline-ms 250
-                   :headers (fn [_] (deref go 5000 nil) (deliver returned true) {})}
+                   :clock clock
+                   :headers (fn [_] (fake-clock/advance! clock 250) (deref go 5000 nil) (deliver returned true) {})}
       (fn [pipe server]
         (fake/feed! pipe (request 1 "x" {}))
         (let [a (json/parse-string (first (fake/await-written pipe seq 5000)))]
@@ -179,10 +189,13 @@
 
 (deftest a-deadline-tells-a-legacy-server
   (let [reached (promise)
-        gone (promise)]
-    (with-pipe (held :inside-the-stream reached gone) {:deadline-ms 300}
+        gone (promise)
+        clock (fake-clock/clock)]
+    (with-pipe (held :inside-the-stream reached gone) {:deadline-ms 300 :clock clock}
       (fn [pipe server]
         (fake/feed! pipe (request 1 "slow" {}))
+        (is (deref reached 5000 false))
+        (fake-clock/advance! clock 300)
         (is (= "timeout" (get-in (json/parse-string (first (fake/await-written pipe seq 5000))) ["error" "data" "reason"])))
         (is (await! #(some #{"notifications/cancelled"} (up/sent server))))
         (deliver gone true)))))
@@ -198,3 +211,30 @@
         (is (deref reached 5000 false))))
     (deliver gone true)
     (is (= [] (fake/written @port)))))
+
+(deftest the-end-of-the-input-waits-for-the-cancellations-it-causes
+  (let [reached (promise)
+        gone (promise)
+        script (held :inside-the-stream reached gone)]
+    (fake-server/with-server (fn [r] (or (up/handshake r "s1") (script r)))
+      (fn [server]
+        (let [pipe (fake/pipe)
+              deleting (promise)
+              overtaken? (promise)
+              ;; holds the cancellation back and sees whether the DELETE
+              ;; is made in the meantime
+              headers (fn [{:keys [method ^bytes body]}]
+                        (cond
+                          (= :delete method) (deliver deleting true)
+                          (str/includes? (String. body "UTF-8") "notifications/cancelled")
+                          (deliver overtaken? (deref deleting 200 false)))
+                        nil)
+              serving (future (proxy/serve {:url (:url server) :port pipe :shutdown-ms 50 :headers headers}))]
+          (fake/feed! pipe (request 0 "initialize" {:protocolVersion "2025-11-25"}))
+          (fake/feed! pipe (request 1 "slow" {}))
+          (is (deref reached 5000 false))
+          (fake/end! pipe)
+          (is (nil? (deref serving 9000 ::hangs)))
+          (is (false? (deref overtaken? 0 nil)))
+          (is (= ["initialize" "slow" "notifications/cancelled" :delete] (up/sent server)))
+          (deliver gone true))))))

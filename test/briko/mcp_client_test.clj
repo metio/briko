@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.mcp-client-test
-  (:require [briko.http.fake-server :as fake-server]
+  (:require [briko.clock.fake :as fake-clock]
+            [briko.http.fake-server :as fake-server]
             [briko.http-fixture :as http-fixture]
             [briko.json :as json]
             [briko.mcp :as mcp]
@@ -106,6 +107,19 @@
   (let [s (http-fixture/start! (fn [_ _] nil) {:tls? true})]
     (try (is (= [:tls :unknown nil] (summary (client/exchange! (client/client {:url (:base s)}) ask))))
          (finally ((:stop s))))))
+
+(deftest a-replacement-character-of-the-server-arrives
+  (doseq [[what script] [["JSON" #(up/result % {:text "a\uFFFDb"})]
+                         ["a stream" (fn [r] (up/stream #(up/write! % (up/event {:jsonrpc "2.0" :id (get (message r) "id") :result {:text "a\uFFFDb"}}))))]]]
+    (testing what
+      (fake-server/with-server script
+        (fn [server]
+          (let [r (client/exchange! (client-of server {}) ask)]
+            (is (= [:response :yes 200] (summary r)))
+            (is (= "a\uFFFDb" (get-in r [:response "result" "text"]))))))))
+  (testing "an error text that may have been altered is not relayed"
+    (fake-server/with-server (up/json-answer 400 (assoc-in (rpc-error 7) [:error :message] "a\uFFFDb"))
+      (fn [server] (is (= [:http-status :unknown 400] (summary (client/exchange! (client-of server {}) ask))))))))
 
 (deftest a-null-id-error-keeps-its-data
   (fake-server/with-server (up/json-answer 429 (rpc-error nil))
@@ -225,6 +239,11 @@
           (and (ended?) (= "s1" sid)) {:status 404}
           :else (up/result r {:sid sid}))))))
 
+(defn- deleted
+  "The session ids `server` was sent a DELETE for."
+  [server]
+  (keep #(when (= "DELETE" (:method %)) (get-in % [:headers "mcp-session-id"])) (fake-server/requests server)))
+
 (deftest concurrent-requests-of-an-ended-session-share-one-replay
   (let [arrived (CountDownLatch. 6)
         script (expiring (constantly true) "2025-11-25")]
@@ -256,16 +275,41 @@
           (is (= [:unauthorized :no 401] (summary (client/request! c "tools/list" nil))))
           (is (= 3 @n)))))))
 
-(deftest a-second-404-is-the-answer
-  (fake-server/with-server
-    (fn [r] (or (up/handshake r "s") {:status 404}))
-    (fn [server]
-      (let [c (client-of server {})]
-        (client/connect! c)
-        ;; the server hands out one id for good, so its new session has
-        ;; the name of the old one
-        (is (= [:http-status :no 404] (summary (client/request! c "tools/list" nil))))
-        (is (= 2 (count (filter #{"tools/list"} (up/sent server)))))))))
+(deftest a-404-in-the-new-session-ends-the-request
+  (doseq [[answer wanted] [[(constantly {:status 404}) [:session-ended :no 404]]
+                           [#(up/json-answer 404 (rpc-error (get (message %) "id"))) [:response :no 404]]]]
+    (fake-server/with-server
+      (fn [r] (or (up/handshake r "s") (answer r)))
+      (fn [server]
+        (let [c (client-of server {})]
+          (client/connect! c)
+          ;; the server hands out one id for good, so its new session has
+          ;; the name of the old one
+          (is (= wanted (summary (client/request! c "tools/list" nil))))
+          (is (= 2 (count (filter #{"tools/list"} (up/sent server))))))))))
+
+(deftest a-client-closed-during-a-replay-ends-the-new-session
+  (let [replaying (promise)
+        go (promise)
+        n (atom 0)
+        script (expiring (constantly true) "2025-11-25")]
+    (fake-server/with-server
+      (fn [r]
+        (cond
+          (= "DELETE" (:method r)) (do (deliver go true) {:status 204})
+          (and (= "initialize" (get (message r) "method")) (= 2 (swap! n inc)))
+          (do (deliver replaying true) (deref go 5000 nil) (script r))
+          :else (script r)))
+      (fn [server]
+        (let [c (client-of server {})]
+          (client/connect! c)
+          (let [waiting (future (client/request! c "tools/list" nil))]
+            (is (deref replaying 5000 false))
+            ;; the DELETE of the old session lets the replay go on
+            (client/close! c)
+            (is (= [:session-ended :no 404] (summary (deref waiting 5000 nil))))
+            (is (await! #(= ["s1" "s2"] (deleted server))))
+            (is (= 1 (count (filter #{"tools/list"} (up/sent server)))) "nothing is sent without a session")))))))
 
 (deftest a-replay-that-fails-ends-the-requests
   (doseq [version ["2025-06-18" "no\nversion"]]
@@ -274,7 +318,22 @@
         (let [c (client-of server {})]
           (client/connect! c)
           (is (= [:session-ended :no 404] (summary (client/request! c "tools/list" nil))))
-          (is (= 1 (count (filter #{"tools/list"} (up/sent server))))))))))
+          (is (= 1 (count (filter #{"tools/list"} (up/sent server)))))
+          (when (= "2025-06-18" version)
+            (is (await! #(= ["s2"] (deleted server))) "the session nobody will use is ended")))))))
+
+(deftest a-replay-whose-second-step-is-refused-ends-the-requests
+  (let [n (atom 0)]
+    (fake-server/with-server (expiring (constantly true) "2025-11-25")
+      (fn [server]
+        (let [c (client-of server {:on-failure (constantly true)
+                                   :headers (fn [{:keys [^bytes body]}]
+                                              (when (and body (str/includes? (String. body "UTF-8") "notifications/initialized")
+                                                         (= 2 (swap! n inc)))
+                                                (mcp/rpc-error! -32001 "no credential")))})]
+          (client/connect! c)
+          (is (= [:session-ended :no 404] (summary (client/request! c "tools/list" nil))))
+          (is (await! #(= ["s2"] (deleted server)))))))))
 
 (deftest cancelling-one-waiter-leaves-the-replay-to-the-others
   (let [replaying (promise)
@@ -337,11 +396,15 @@
               (deliver gone true))))))))
 
 (deftest a-deadline-inside-a-stream-is-a-timeout
-  (let [done (promise)]
+  (let [done (promise)
+        clock (fake-clock/clock)]
     (fake-server/with-server
       (up/stream (fn [out] (up/write! out (up/event {:jsonrpc "2.0" :method "notifications/message" :params {}})) (deref done 5000 nil)))
       (fn [server]
-        (is (= [:timeout :unknown 200] (summary (client/exchange! (client-of server {}) ask {:timeout-ms 300}))))
+        ;; the deadline passes once the stream has begun
+        (is (= [:timeout :unknown 200]
+               (summary (client/exchange! (client-of server {:clock clock}) ask
+                                          {:timeout-ms 300 :on-message (fn [_ _] (fake-clock/advance! clock 300))}))))
         (deliver done true)))))
 
 ;; Requests of the server

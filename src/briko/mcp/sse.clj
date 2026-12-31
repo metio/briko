@@ -53,14 +53,16 @@
   (when-not (and (map? opts) (= #{:max-event-bytes} (set (keys opts)))
                  (int? max-event-bytes) (pos? (long max-event-bytes)))
     (throw (ex-info "an event reader takes :max-event-bytes, a positive int" {:type ::invalid-arguments})))
-  (let [fresh {:data [] :size -1 :type nil}
-        event (volatile! fresh)
+  ;; :data is one buffer, so what an event holds grows with its bytes and not
+  ;; with the number of its lines; :size is -1 until its first data line
+  (let [fresh (fn [] {:data (StringBuilder.) :size -1 :type nil})
+        event (volatile! (fresh))
         first? (volatile! true)
         end! (fn []
                (let [{:keys [data size type]} @event]
-                 (vreset! event fresh)
+                 (vreset! event (fresh))
                  (when (and (pos? (long size)) (contains? #{nil "" "message"} type))
-                   (str/join "\n" data))))
+                   (str data))))
         take! (fn [line]
                 (if (= "" line)
                   (end!)
@@ -71,13 +73,22 @@
                                (when (< (long max-event-bytes) size)
                                  (throw (ex-info (format "an event holds more than %d bytes of data" max-event-bytes)
                                                  {:type ::event-too-large :limit max-event-bytes})))
-                               (vswap! event #(-> % (update :data conj v) (assoc :size size))))
+                               (let [^StringBuilder data (:data @event)]
+                                 (when-not (neg? (long (:size @event))) (.append data "\n"))
+                                 (.append data ^String v))
+                               (vswap! event assoc :size size))
                       "event" (vswap! event assoc :type v)
                       nil)
                     nil)))]
     (fn [^String line]
       (let [line (if (and @first? (str/starts-with? line "\uFEFF")) (subs line 1) line)]
         (vreset! first? false)
-        (if (neg? (.indexOf line "\r"))
-          (some-> (take! line) vector)
-          (not-empty (into [] (keep take!) (str/split line #"\r" -1))))))))
+        ;; one piece at a time, since a line may hold millions of them
+        (loop [from 0
+               events []]
+          (let [end (.indexOf line "\r" from)
+                data (take! (subs line from (if (neg? end) (count line) end)))
+                events (if data (conj events data) events)]
+            (if (neg? end)
+              (not-empty events)
+              (recur (inc end) events))))))))

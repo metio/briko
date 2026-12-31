@@ -2,7 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns briko.mcp-proxy-test
-  (:require [briko.http.fake-server :as fake-server]
+  (:require [briko.clock.fake :as fake-clock]
+            [briko.http.fake-server :as fake-server]
             [briko.json :as json]
             [briko.mcp :as mcp]
             [briko.mcp.proxy :as proxy]
@@ -289,11 +290,24 @@
                               [{:status 403} {} {"reason" "forbidden" "status" 403 "ran" "no"}]
                               [{:status 500} {} {"reason" "http-status" "status" 500 "ran" "unknown"}]
                               [{:reset? true} {} {"reason" "broken" "ran" "unknown"}]
-                              [{:silent? true} {:deadline-ms 200} {"reason" "timeout" "ran" "unknown"}]
                               [(up/stream (fn [_])) {} {"reason" "ended-early" "status" 200 "ran" "unknown"}]]]
     (let [{:strs [id error]} (answer script opts)]
       (is (= [1 mcp/internal-error data] [id (get error "code") (get error "data")]))
       (is (str/starts-with? (get error "message") "internal error: ")))))
+
+(deftest a-deadline-is-answered-as-a-timeout
+  (let [clock (fake-clock/clock)
+        gone (promise)]
+    (fake-server/with-server
+      ;; the deadline passes once the endpoint has the request
+      (fn [r] (when (get (message r) "id") (fake-clock/advance! clock 200) (deref gone 5000 nil)) {:status 202})
+      (fn [server]
+        (with-pipe server {:deadline-ms 200 :clock clock}
+          (fn [pipe]
+            (fake/feed! pipe (text-of (request-line 1 "tools/list")))
+            (let [{:strs [id error]} (json/parse-string (first (wait-for pipe 1)))]
+              (is (= [1 mcp/internal-error {"reason" "timeout" "ran" "unknown"}] [id (get error "code") (get error "data")])))
+            (deliver gone true)))))))
 
 (deftest an-error-with-a-null-id-gets-the-id-of-the-request
   (is (= {"jsonrpc" "2.0" "id" 1 "error" {"code" -32000 "message" "slow down" "data" {"retry_after_seconds" 7}}}
