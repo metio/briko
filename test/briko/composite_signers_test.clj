@@ -379,6 +379,25 @@
   (testing "comments and OpenSSH lines name no composite key"
     (is (= {} (signers/named-keys (str "# " (line "a" "x" pk-a) "\n\nalice ssh-ed25519 AAAA\n"))))))
 
+(deftest a-principal-spelled-as-the-key-type-hides-no-key
+  (let [text (line signers/key-type "app-event" pk-a)
+        id (signers/fingerprint pk-a)]
+    (is (= [id] (map :fingerprint (:signers (read-text text)))) "the reader grants the key")
+    (is (= {id [1]} (signers/named-keys text)))
+    (is (true? (signers/names-key? text pk-a)))
+    (is (= [{:fingerprint id :lines {:a [1] :b [1]}}]
+           (signers/shared-keys {:a text :b (line "bob" "other" pk-a)})))))
+
+(deftest a-line-no-reader-grants-still-names-its-key
+  (doseq [[what text] {"no namespaces option" (str "alice mldsa87-p384 " (b64 pk-a))
+                       "another option" (str "alice valid-after=\"20260101\" namespaces=\"app-event\" mldsa87-p384 " (b64 pk-a))
+                       "the key type inside a namespaces list with whitespace" (line "alice" "a mldsa87-p384 b" pk-a)
+                       "no principal, and a comment that starts with mldsa" (str "mldsa87-p384 " (b64 pk-a) " mldsa-note")
+                       "two keys, of which the first counts" (str "alice mldsa87-p384 " (b64 pk-a) " mldsa87-p384 " (b64 pk-b))}]
+    (testing what
+      (is (= [] (:signers (read-text text))))
+      (is (= {(signers/fingerprint pk-a) [1]} (signers/named-keys text))))))
+
 (deftest shared-keys-refuses-what-is-no-map-of-texts
   (doseq [bad [nil "text" ["a" "b"] {:a nil} {:a 1}]]
     (is (= ::signers/invalid-input (:type (refusal #(signers/shared-keys bad)))) (pr-str bad)))

@@ -341,22 +341,24 @@
 (defn- named-key
   "The fingerprint of the composite key the line `line` names, whatever
    its principal and namespaces, or nil when it names none that decodes:
-   the canonical base64 token right after the first `key-type` token."
+   the first canonical base64 token right after a `key-type` token. A
+   principal may itself be spelled `key-type`, so a `key-type` token that
+   no key follows is passed over. On a line `parse-line` grants, this is
+   the granted key."
   [line]
   (when (composite-line? line)
-    (let [tokens (str/split (str/trim (str line)) #"\s+")]
-      (some->> tokens
-               (drop-while #(not= key-type %))
-               second
-               decode-public-key
-               fingerprint))))
+    (some->> (str/split (str/trim (str line)) #"\s+")
+             (partition 2 1)
+             (some (fn [[t b64]] (when (= key-type t) (decode-public-key b64))))
+             fingerprint)))
 
 (defn named-keys
   "Every composite key the text `text` names, as a map from fingerprint
    to the 1-based lines naming it, in file order. A line counts whatever
    its principal and namespaces, under no context set, so a key that a
-   reader with other contexts would refuse still shows up; a line whose
-   key does not decode names none."
+   reader with other contexts would refuse still shows up. A line names
+   the first key that decodes right after a `key-type` token, and none
+   when no such key does."
   [text]
   (reduce (fn [m [i l]]
             (if-let [key-id (named-key l)]

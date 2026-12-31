@@ -77,6 +77,13 @@
               (and (every? #(= 1 (count (signers/keys-for s principal %))) namespaces)
                    (= (contains? namespaces probe) (= 1 (count (signers/keys-for s principal probe)))))))))
 
+(deftest a-granted-line-names-its-key
+  (holds? 200
+          (prop/for-all [{:keys [contexts namespaces public-key comment]} grant
+                         principal (gen/one-of [plain-name (gen/return signers/key-type)])]
+            (let [l (signers/signers-line principal namespaces public-key contexts comment)]
+              (= {(signers/fingerprint public-key) [1]} (signers/named-keys l))))))
+
 (deftest a-shrunken-context-set-never-widens-a-grant
   (holds? 200
           (prop/for-all [{:keys [contexts namespaces principal public-key]} grant
