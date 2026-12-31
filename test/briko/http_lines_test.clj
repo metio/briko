@@ -97,6 +97,18 @@
   (with-server [s (f/start! (pieces 0 (byte-array [97 (unchecked-byte 0xff) 10])) {})]
     (is (= ["a�"] (:body (http/request :get (:base s) {:as :lines}))))))
 
+(deftest malformed-utf-8-is-refused-on-request
+  (with-server [s (f/start! (pieces 0 "ok " (utf8 "ä") "\n" (byte-array [97 (unchecked-byte 0xff) 10]) "later\n") {})]
+    (let [seen (atom [])
+          e (caught #(http/request :get (:base s) {:as :lines :on-malformed :refuse :on-line (fn [l] (swap! seen conj l))}))]
+      (is (http/refusal? e))
+      (is (= ::http/malformed-line (:type (ex-data e))))
+      (is (= 2 (:line (ex-data e))))
+      (is (= ["ok ä"] @seen))))
+  (with-server [s (f/start! (pieces 0 (utf8 "aää\n")) {})]
+    (is (= ["aä"] (:body (http/request :get (:base s) {:as :lines :on-malformed :refuse :on-long-line :truncate :max-line-bytes 4})))
+        "a cut falls between characters")))
+
 (deftest lines-arrive-while-the-stream-is-open
   (let [first-line (promise)
         seen (atom [])]
