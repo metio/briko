@@ -8,6 +8,9 @@ on:
     branches: [main]
 permissions:
   contents: read
+# The build and test jobs run once per change, in the merge group. On a pull
+# request they are skipped, which Verify counts as passed, because the full
+# local gate runs before a push.
 jobs:
   clojure:
     # The shared Clojure pipeline of the metio repositories (kaocha on the
@@ -15,6 +18,7 @@ jobs:
     # clj-watson), with the toolchain .breto.edn names. Pinned to a release
     # SHA, which Renovate bumps through the version comment.
     name: Clojure
+    if: github.event_name == 'merge_group'
     uses: metio/ci/.github/workflows/clojure.yml@033d76741f56737a4b8d2708552bafbbadab65af # 2026.12.4230305
     with:
       kondo-paths: src test dev
@@ -22,6 +26,7 @@ jobs:
     # briko must run under babashka as well as on the JVM, and babashka
     # exposes fewer classes than the JVM, so the same suite runs here too.
     name: Babashka
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -37,6 +42,7 @@ jobs:
     # fails at run time, so loading the sources must print no compiler
     # warning.
     name: Reflection
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -69,6 +75,7 @@ jobs:
     # and under babashka. PRUVO_REQUIRE_SOLVER turns a missing solver into
     # a failure instead of a skip.
     name: Harness (${{ matrix.runtime }})
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -96,6 +103,7 @@ jobs:
     # BRIKO_EXPECT_LIBCRYPTO fails the job when the process fell back to
     # the JDK or found another version.
     name: libcrypto (${{ matrix.openssl }})
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
